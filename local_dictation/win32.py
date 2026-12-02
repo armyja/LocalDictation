@@ -64,6 +64,8 @@ user32.SetWindowsHookExW.restype = w.HHOOK
 user32.CallNextHookEx.argtypes = (w.HHOOK, c.c_int, w.WPARAM, w.LPARAM)
 user32.CallNextHookEx.restype = w.LPARAM
 user32.UnhookWindowsHookEx.argtypes = (w.HHOOK,)
+user32.GetForegroundWindow.restype = w.HWND
+user32.GetWindowThreadProcessId.argtypes = (w.HWND, c.POINTER(w.DWORD))
 kernel32.GetModuleHandleW.argtypes = (w.LPCWSTR,)
 kernel32.GetModuleHandleW.restype = w.HMODULE
 
@@ -79,6 +81,13 @@ def root_window(hwnd):
     return user32.GetAncestor(hwnd, 2)  # GA_ROOT
 
 
+def foreground_process_id():
+    process = w.DWORD()
+    if window := user32.GetForegroundWindow():
+        user32.GetWindowThreadProcessId(window, c.byref(process))
+    return process.value
+
+
 def _install_hook(kind, callback):
     handle = user32.SetWindowsHookExW(kind, callback, kernel32.GetModuleHandleW(None), 0)
     if not handle:
@@ -90,11 +99,12 @@ def _install_hook(kind, callback):
     return unhook
 
 
-def install_hotkey(name, publish, extra_hotkeys=None):
+def install_hotkey(name, publish, extra_hotkeys=None, *, capture_side=None):
     import keyboard
 
     mouse, ctrl, scans = {}, {}, {}
     held = {}
+    captured = set()
     for action, key in {"": name, **(extra_hotkeys or {})}.items():
         key = key.strip().lower()
         button = {"mouse4": 1, "xbutton1": 1, "mouse5": 2, "xbutton2": 2}.get(key)
@@ -143,8 +153,15 @@ def install_hotkey(name, publish, extra_hotkeys=None):
             if message in (0x20B, 0x20C):  # WM_XBUTTONDOWN / UP
                 event = c.cast(address, c.POINTER(_MouseEvent)).contents
                 button = event.data >> 16
+                down = message == 0x20B
+                if not down and button in captured:
+                    captured.discard(button)
+                    return 1
+                if down and capture_side and button in (1, 2) and capture_side(f"MOUSE{button + 3}"):
+                    captured.add(button)
+                    return 1
                 if button in mouse:
-                    transition(mouse[button], button, message == 0x20B)
+                    transition(mouse[button], button, down)
                     return 1
             if message in (0x201, 0x204, 0x207, 0x20B):  # Button down, including the other side key.
                 publish("interrupt")

@@ -2,9 +2,9 @@
 
 ## 启动
 
-把整个 ZIP 解压到一个文件夹，打开 `LocalDictation.exe`。程序自带 Python 运行时和中英 X-ASR INT8 模型，语音在本机 CPU 处理。切到编辑器按住 F8 说话。当前源码构建的便携包用差分键盘输入把临时稿直接打在光标处，松手定稿。托盘、F9 选区纠错、数字与缩写转写、松手补录这些默认行为与源码运行一致，配置在 `%LOCALAPPDATA%\LocalDictation\settings.toml`。
+把整个 ZIP 解压到一个文件夹，打开 `LocalDictation.exe`。程序自带 Python 运行时和中英 X-ASR INT8 模型，语音在本机 CPU 处理。首次启动会打开 MyGo 听写键设置。按一下鼠标侧键并保存，也可直接选择默认的 MOUSE5 或键盘备选。当前源码构建的便携包用差分键盘输入把临时稿直接打在光标处，松手定稿。托盘、F9 选区纠错、数字与缩写转写、松手补录这些默认行为与源码运行一致，配置在 `%LOCALAPPDATA%\LocalDictation\settings.toml`。
 
-请将 `LocalDictation.exe`、`_internal` 和 `model` 放在同一目录。在 PowerShell 运行下列命令可回放内置 WAV 并检查语音运行库：
+请将 `LocalDictation.exe`、`_internal`、`LocalDictationSettings.exe` 和 `model` 放在同一目录。在 PowerShell 运行下列命令可回放内置 WAV 并检查语音运行库：
 
 ```powershell
 .\LocalDictation.exe --self-test
@@ -16,14 +16,14 @@ PyInstaller 将程序与 Windows x64 Python、Tk 和 PortAudio 一起冻结为�
 
 ## 构建与验收
 
-在仓库根目录准备 README 中的虚拟环境。把 `-ModelDir` 指向解压后的 X-ASR 模型目录。
+安装 Go 1.27.3 或更新版本，并在仓库根目录准备 README 中的虚拟环境。把 `-ModelDir` 指向解压后的 X-ASR 模型目录。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r packaging\windows\requirements-build.txt
 powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build.ps1 -ModelDir '.\models\<模型目录>'
 ```
 
-脚本在 `dist` 生成 ZIP，解压到带空格的验证路径，并从另一个工作目录启动自测。自测覆盖 Tcl 初始化、Tk、PortAudio 和键盘库导入，以及本地 WAV 的流式预览和完整定稿。自测使用临时配置，不会改动用户的 `settings.toml`。需要在 Windows 交互桌面用实际麦克风验证按住 F8、松手上屏和切换窗口时保留结果。
+脚本在 `dist` 生成 ZIP，解压到带空格的验证路径，并从另一个工作目录启动自测。自测覆盖 Tcl 初始化、Tk、PortAudio 和键盘库导入，以及本地 WAV 的流式预览和完整定稿。自测使用临时配置，不会改动用户的 `settings.toml`。需要在 Windows 交互桌面用实际麦克风验证按住 MOUSE5、松手上屏和切换窗口时保留结果。
 
 ## 参考资料
 

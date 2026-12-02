@@ -62,7 +62,7 @@ def main() -> int:
     wav.add_argument("--raw-previews", action="store_true", help="Disable revision smoothing for comparison")
     wav.add_argument("--snippets", action="store_true", help="Only output a matching configured voice snippet")
     live = commands.add_parser("live", help="Windows microphone, live preview and final insertion")
-    live.add_argument("--hotkey", help="Override the configured dictation key (F8, right ctrl, MOUSE5)")
+    live.add_argument("--hotkey", help="Override the configured dictation key (MOUSE5, F8, right ctrl)")
     live.add_argument("--correct-hotkey", help="Open the correction dialog with the selected word")
     live.add_argument("--snippet-hotkey", help="Hold to say a configured voice snippet trigger")
     settings_command = commands.add_parser("config", help="Show or initialize the local settings path")
@@ -76,7 +76,9 @@ def main() -> int:
             return 0
         if args.model is None:
             parser.error("--model is required for wav and live")
+        first_run = False
         if args.mode == "live":
+            first_run = not args.settings.exists() and not args.settings.with_suffix(".json").exists()
             initialize_settings(args.settings)
         settings = Personalization(args.settings)
 
@@ -90,7 +92,8 @@ def main() -> int:
             raise RuntimeError("Live input is currently supported only on Windows.")
         from .windows import run
 
-        run(engine, settings, build_engine, (args.hotkey, args.correct_hotkey, args.snippet_hotkey))
+        run(engine, settings, build_engine, (args.hotkey, args.correct_hotkey, args.snippet_hotkey),
+            first_run=first_run and args.hotkey is None)
         return 0
     except (ValueError, OSError, RuntimeError, wave.Error) as error:
         parser.exit(1, f"Error: {error}\n")

@@ -23,9 +23,20 @@ try {
         --python-option 'X utf8' (Join-Path $PSScriptRoot 'entry.py')
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller build failed.' }
 
+    Push-Location (Join-Path $Root 'gui')
+    try {
+        & go build -ldflags '-H windowsgui' -o (Join-Path $Bundle 'LocalDictationSettings.exe') .
+        if ($LASTEXITCODE -ne 0) { throw 'MyGo settings build failed.' }
+        $MyGoDir = & go list -m -f '{{.Dir}}' github.com/egoist/mygo
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot locate MyGo license.' }
+    } finally {
+        Pop-Location
+    }
+
     Copy-Item -LiteralPath $ModelDir -Destination (Join-Path $Bundle 'model') -Recurse
     Copy-Item -LiteralPath (Join-Path $Root 'docs') -Destination $Bundle -Recurse
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'licenses') -Destination $Bundle -Recurse
+    Copy-Item -LiteralPath (Join-Path $MyGoDir 'LICENSE') -Destination (Join-Path $Bundle 'licenses\MyGo.txt')
     $PythonHome = & $Python -c 'import sys; print(sys.base_prefix)'
     if ($LASTEXITCODE -ne 0) { throw 'Cannot find the Python runtime.' }
     Copy-Item -LiteralPath (Join-Path $PythonHome 'LICENSE.txt') -Destination (Join-Path $Bundle 'licenses\Python.txt')

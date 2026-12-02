@@ -1,8 +1,11 @@
 """Windows prototype for push-to-talk, microphone capture and text insertion."""
 
+from contextlib import suppress
 import os
+from pathlib import Path
 import queue
 import subprocess
+import sys
 import threading
 import tkinter as tk
 from time import monotonic
@@ -11,12 +14,13 @@ from .core import Dictation, SAMPLE_RATE, Transcript
 from .correction_dialog import CorrectionDialog
 from .personalization import Personalization
 from .selection import Selection, read_selection
-from .settings import SettingsWatcher, initialize_settings
+from .settings import SettingsWatcher, initialize_settings, save_hotkey
 from .stability import StablePreview
 from .tail import BYTES_PER_MS, TailGate
 from .tray import TrayIcon
 from .typing_delta import typing_delta
-from .win32 import NativeEditGuard, focused_target, install_hotkey, root_window, send_typing_delta
+from .win32 import (NativeEditGuard, focused_target, foreground_process_id, install_hotkey,
+                    root_window, send_typing_delta)
 
 
 def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=monotonic):
@@ -75,7 +79,7 @@ def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=m
         publish(error)
 
 
-def run(engine, personalization, build_engine, overrides):
+def run(engine, personalization, build_engine, overrides, *, first_run=False):
     root = tk.Tk()
     root.withdraw()
     status = tk.StringVar()
@@ -99,6 +103,11 @@ def run(engine, personalization, build_engine, overrides):
     tray = None
     unhook = None
     binding = None
+    settings_process = None
+    gui_dir = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+               else Path(__file__).resolve().parents[1] / "gui")
+    settings_exe = gui_dir / "LocalDictationSettings.exe"
+    has_trigger_settings = overrides[0] is None and settings_exe.is_file()
 
     def ready():
         status.set(f"待命 · 按住 {binding[0].upper()} 说话")
@@ -109,14 +118,26 @@ def run(engine, personalization, build_engine, overrides):
         else:
             events.put(event)
 
+    def capture_side(key):
+        if settings_process is not None and foreground_process_id() == settings_process.pid:
+            events.put(("settings-side", key))
+            return True
+        return False
+
+    def bind_hotkeys(keys):
+        primary, correct, snippet = keys
+        extra = {name: key for name, key in (("learn", correct), ("snippet", snippet)) if key}
+        if has_trigger_settings:
+            return install_hotkey(primary, publish, extra, capture_side=capture_side)
+        return install_hotkey(primary, publish, extra)
+
     def apply_settings(settings, recognizer):
         nonlocal unhook, binding, personalization, engine
         primary, correct, snippet = (override if override is not None else value for override, value in zip(
             overrides, (settings.hotkey, settings.correct_hotkey, settings.snippet_hotkey), strict=True))
         requested = (primary, correct, snippet)
         if requested != binding:
-            extra = {name: key for name, key in (("learn", correct), ("snippet", snippet)) if key}
-            replacement = install_hotkey(primary, publish, extra)
+            replacement = bind_hotkeys(requested)
             if unhook:
                 unhook()
             unhook, binding = replacement, requested
@@ -127,7 +148,7 @@ def run(engine, personalization, build_engine, overrides):
 
     def check_settings():
         nonlocal loading, next_check
-        if worker is not None or learning or monotonic() < next_check:
+        if worker is not None or learning or settings_process is not None or monotonic() < next_check:
             return
         next_check = monotonic() + 0.4
         try:
@@ -189,9 +210,29 @@ def run(engine, personalization, build_engine, overrides):
             selected = Selection()
         events.put(selected)
 
+    def open_trigger_settings():
+        nonlocal settings_process
+        if worker is not None or learning or loading or settings_process is not None:
+            return
+        try:
+            process = subprocess.Popen([str(settings_exe), binding[0]], stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                                       creationflags=subprocess.CREATE_NO_WINDOW)
+        except OSError as error:
+            status.set(str(error))
+            return
+        settings_process = process
+
+        def read_choice():
+            with process.stdout:
+                choice = process.stdout.read()
+            events.put(("settings-choice", (process.wait(), choice.strip())))
+
+        threading.Thread(target=read_choice, daemon=True).start()
+
     def tray_command():
         nonlocal learning
-        command = tray.menu(status.get())
+        command = tray.menu(status.get(), has_trigger_settings=has_trigger_settings)
         try:
             if command == 1:
                 personalization.path.parent.mkdir(parents=True, exist_ok=True)
@@ -199,11 +240,13 @@ def run(engine, personalization, build_engine, overrides):
             elif command == 2:
                 initialize_settings(personalization.path)
                 subprocess.Popen(["notepad.exe", str(personalization.path)])
-            elif command == 3 and worker is None and not learning:
+            elif command == 3 and worker is None and not learning and settings_process is None:
                 learning = True
                 root.after_idle(show_correction, Selection())
             elif command == 4:
                 root.quit()
+            elif command == 5:
+                open_trigger_settings()
         except (OSError, ValueError) as error:
             status.set(str(error))
 
@@ -217,7 +260,7 @@ def run(engine, personalization, build_engine, overrides):
             typed = normalized
 
     def poll():
-        nonlocal worker, target, guard, typed, interrupted, mode, preview, learning
+        nonlocal worker, target, guard, typed, interrupted, mode, preview, learning, settings_process
         if worker is not None and not interrupted and not still_focused():
             cancel("输入焦点已变化，已停止上屏")
         latest = None
@@ -225,6 +268,28 @@ def run(engine, personalization, build_engine, overrides):
             event = events.get_nowait()
             if event == "traymenu":
                 tray_command()
+                continue
+            if isinstance(event, tuple) and event[0] == "settings-side":
+                if settings_process is not None:
+                    try:
+                        settings_process.stdin.write(event[1] + "\n")
+                        settings_process.stdin.flush()
+                    except OSError:
+                        pass
+                continue
+            if isinstance(event, tuple) and event[0] == "settings-choice":
+                with suppress(OSError):
+                    settings_process.stdin.close()
+                settings_process = None
+                code, key = event[1]
+                if code:
+                    status.set("无法打开听写键设置")
+                elif key in {"MOUSE4", "MOUSE5", "F8", "right ctrl"} and key != binding[0]:
+                    try:
+                        bind_hotkeys((key, *binding[1:]))()  # Check collisions before saving.
+                        save_hotkey(personalization.path, key)
+                    except (OSError, ValueError) as error:
+                        status.set(str(error))
                 continue
             if isinstance(event, tuple) and event[0] == "note":
                 if not interrupted and not learning:
@@ -234,14 +299,14 @@ def run(engine, personalization, build_engine, overrides):
                 root.after_idle(show_correction, event)
                 continue
             if isinstance(event, tuple) and event[0] == "learn":
-                if worker is None and not learning:
+                if worker is None and not learning and settings_process is None:
                     learning = True
                     status.set("正在读取选区")
                     clipboard_owner = tray.window if personalization.selection_clipboard else None
                     threading.Thread(target=capture_selection, args=(event[1], clipboard_owner), daemon=True).start()
                 continue
             if isinstance(event, str):
-                if learning:
+                if learning or settings_process is not None:
                     continue
                 if event == "interrupt":
                     if worker is not None and not interrupted:
@@ -310,11 +375,16 @@ def run(engine, personalization, build_engine, overrides):
         status.trace_add("write", lambda *_: tray.status(status.get()))
         apply_settings(personalization, engine)
         ready()
+        if first_run and has_trigger_settings:
+            root.after_idle(open_trigger_settings)
         root.after(35, poll)
         root.mainloop()
     finally:
         if unhook is not None:
             unhook()
+        if settings_process is not None:
+            with suppress(OSError):
+                settings_process.stdin.close()
         if tray is not None:
             tray.close()
         stop.set()

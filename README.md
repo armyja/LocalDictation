@@ -1,6 +1,16 @@
-# Local Dictation
+# Local Dictation · 按住鼠标侧键，说话就上屏
 
-Windows x64 上运行的 CPU 离线听写工具。按住 F8 说话时显示流式预览，松手后把定稿送入原来的编辑器。当前实时听写支持 Windows，核心的 PCM 数据和文字事件与平台无关。
+浏览网页、回消息或写邮件时，把光标放进输入框，**按住鼠标侧键 MOUSE5 说话**。文字边说边出现在光标处，松手后定稿。
+
+- **本地离线，轻量运行。** Windows x64 上用 CPU 运行一个内置选定的中英模型，模型约 134 MB，开箱就能用。语音和听写文字在本机处理。
+- **一次按住就能输入。** 在当前输入框直接听写，日常不用切窗口、按回车或复制粘贴。
+- **确认过的错词，下次少错一次。** 在纠错窗口确认一次后，词条保存在本机，后续听写会应用。常用人名和术语可以逐步积累成自己的词表。
+
+## 快速开始
+
+1. 解压 [Windows 便携包](docs/windows-portable.md)，打开 `LocalDictation.exe`。
+2. 首次启动时，在「听写键设置」中按一下鼠标侧键，确认识别出的键并保存。侧键布局因鼠标而异，也可直接选 MOUSE5。
+3. 把光标放进输入框，按住选定侧键说话，松手定稿。
 
 ## Windows 从源码运行
 
@@ -23,15 +33,21 @@ $model = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\downl
 & $python -m local_dictation --model $model live
 ```
 
-把光标放进输入框，按住 **F8** 说话。临时识别文字直接打在光标处。模型改词时，只退格撤回变化的尾部并补打新文字，松手后用同一方式定稿。打字或点击、切换焦点会中止本轮上屏。程序常驻 Windows 托盘，右键菜单可以打开配置和退出。松手后还会再读一小段真实音频，短句最多 0.8 秒，避免「新歌」只剩「新」。安装依赖和首次下载模型需要联网，语音识别在本机运行。运行源码无需构建 EXE。
+源码启动后默认用 **MOUSE5** 听写。打字、点击或切换焦点会中止本轮上屏。安装依赖和首次下载模型需要联网。要使用 MyGo 听写键窗口，可在仓库根目录用 Go 1.27.3 或更新版本执行：
+
+```powershell
+Push-Location gui
+go build -ldflags '-H windowsgui' -o LocalDictationSettings.exe .
+Pop-Location
+```
 
 ### 更换按住说话的键
 
-从托盘打开配置，将 `hotkey` 改成 `"MOUSE5"`、`"MOUSE4"` 或 `"right ctrl"` 等单键，保存后空闲时生效。程序打开时会接管所选键，`ctrl` 会占用两侧 Ctrl 并影响组合键。命令行 `--hotkey` 适合临时覆盖，会优先于文件中的同一项。详细行为见 [Windows 听写交互](docs/windows-dictation.md)。
+从托盘打开「听写键设置」，可换用另一个鼠标侧键 MOUSE4，或选 F8、右 Ctrl。程序运行时会拦截选定的侧键，避免浏览器或资源管理器同时执行导航。已有配置继续使用已保存的键。也可以改 `settings.toml` 中的 `hotkey`，或用 `live --hotkey F8` 临时覆盖。详见 [Windows 听写交互](docs/windows-dictation.md)。
 
 ### 本地纠错、上下文与模板
 
-选中错词按 **F9**，纠错窗口会填入原词，正确词可手填或从候选选择。托盘右键的「打开配置文件」会打开带注释的 `settings.toml`。把 `snippet_hotkey` 设为 `"F10"` 并添加模板后，按住 **F10** 说「插入日报模板」，松手时匹配并填入。字段与示例见 [离线个性化与长句稳字](docs/offline-personalization.md)。
+日常遇到重复错词，可从托盘打开「手动添加纠错」，也可选中错词按 **F9**。确认「记住纠错」后，后续听写会使用该词条。经常输入的段落可以配置成语音模板，模板键可选用 F10。字段与示例见 [离线个性化与长句稳字](docs/offline-personalization.md)，侧键交互的后续设计见 [产品路线图](docs/mouse-first.md)。
 
 英文缩写默认会被拼回去：说「我用 H T M L 写页面」得到 `我用 HTML 写页面`，缩写表同时交给解码器，多数情况直接就不拆。想一律拼接把 `join_letters` 设为 `"always"`，想自己补充缩写用 `letter_words`。见 [英文缩写](docs/english-letters.md)。
 

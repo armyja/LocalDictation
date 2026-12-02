@@ -5,7 +5,7 @@ import re
 from unicodedata import category, normalize
 
 from . import letters, numbers
-from .settings import read_settings, save_correction
+from .settings import DEFAULT_HOTKEY, read_settings, save_correction
 
 
 _cjk = r"[\u3400-\u9fff]"
@@ -23,7 +23,7 @@ class Personalization:
         self.data = read_settings(path)
         if not isinstance(self.data, dict):
             raise ValueError("配置文件必须包含键值设置")
-        self.hotkey = self._key("hotkey", "F8")
+        self.hotkey = self._key("hotkey", DEFAULT_HOTKEY)
         self.correct_hotkey = self._key("correct_hotkey", "F9")
         self.snippet_hotkey = self._key("snippet_hotkey", "")
         if not self.hotkey:

@@ -7,11 +7,12 @@ from tempfile import NamedTemporaryFile
 import tomllib
 
 
-DEFAULTS = '''# LocalDictation 本地设置。用 UTF-8 保存，修改在空闲时自动加载。
+DEFAULT_HOTKEY = "MOUSE5"
+DEFAULTS = f'''# LocalDictation 本地设置。用 UTF-8 保存，修改在空闲时自动加载。
 # 字符串放在双引号内；行首的 # 是注释。示例行去掉 # 后才会生效。
 
 # 普通听写键。可以使用 F8、MOUSE5、MOUSE4 或 right ctrl。
-hotkey = "F8"
+hotkey = "{DEFAULT_HOTKEY}"
 # 选中错词后按此键。留空可关闭全局纠错键，托盘仍可手动添加。
 correct_hotkey = "F9"
 # true：原生接口读不到选区时，可临时复制文字并恢复系统剪贴板。
@@ -100,6 +101,21 @@ def initialize_settings(path):
         pass
 
 
+def save_hotkey(path, key):
+    if uses_json(path):
+        document = read_settings(path)
+        document["hotkey"] = key
+        text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    else:
+        import tomlkit
+
+        initialize_settings(path)
+        document = tomlkit.parse(path.read_text(encoding="utf-8-sig"))
+        document["hotkey"] = key
+        text = tomlkit.dumps(document)
+    _replace_settings(path, text)
+
+
 def save_correction(path, wrong, right):
     if uses_json(path):
         document = read_settings(path)
@@ -114,6 +130,10 @@ def save_correction(path, wrong, right):
             document.add("corrections", tomlkit.table())
         document["corrections"][wrong] = right
         text = tomlkit.dumps(document)
+    _replace_settings(path, text)
+
+
+def _replace_settings(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     file = NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", newline="\n", delete=False)
     temporary = Path(file.name)

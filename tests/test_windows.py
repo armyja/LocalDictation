@@ -116,6 +116,24 @@ class WindowsTests(unittest.TestCase):
                 win32.install_hotkey("MOUSE5", events.append, {"snippet": "xbutton2"})
         self.assertEqual(events, ["learndown", "learnup", "snippetdown", "snippetup"])
 
+    def test_trigger_settings_capture_a_side_press_and_its_release(self):
+        events = []
+        capture = unittest.mock.Mock(side_effect=[True, False, False])
+        with patch.object(win32, "_install_hook") as install, \
+             patch.object(win32.user32, "CallNextHookEx", return_value=0):
+            win32.install_hotkey("MOUSE5", events.append, capture_side=capture)
+            mouse = install.call_args.args[1]
+            side4 = win32._MouseEvent(data=1 << 16)
+            side5 = win32._MouseEvent(data=2 << 16)
+            self.assertEqual(mouse(0, 0x020B, c.addressof(side4)), 1)
+            self.assertEqual(mouse(0, 0x020C, c.addressof(side4)), 1)
+            self.assertEqual(mouse(0, 0x020B, c.addressof(side4)), 0)
+            self.assertEqual(mouse(0, 0x020C, c.addressof(side4)), 0)
+            self.assertEqual(mouse(0, 0x020B, c.addressof(side5)), 1)
+            self.assertEqual(mouse(0, 0x020C, c.addressof(side5)), 1)
+        self.assertEqual([call.args[0] for call in capture.call_args_list], ["MOUSE4", "MOUSE4", "MOUSE5"])
+        self.assertEqual(events, ["interrupt", "down", "up"])
+
     @unittest.skipUnless(os.getenv("LOCAL_DICTATION_TEST_INPUT") == "1", "requires an interactive desktop")
     def test_actual_sendinput_revises_text_in_an_edit_control(self):
         hwnd = self.make_edit("前后", visible=True)
@@ -286,7 +304,7 @@ class WindowsTests(unittest.TestCase):
         root = tk.Tk()
         bindings, reloaded, notices = [], [], []
 
-        def install(name, *_):
+        def install(name, *_, **_options):
             bindings.append(name)
             return lambda: None
 
@@ -298,10 +316,10 @@ class WindowsTests(unittest.TestCase):
              patch.object(windows, "install_hotkey", side_effect=install), \
              patch.object(windows.TrayIcon, "status", side_effect=notices.append):
             root.after(100, lambda: path.write_text('hotkey = [', encoding="utf-8"))
-            root.after(750, lambda: path.write_text('hotkey = "MOUSE5"\ncontext_hotwords = true\n', encoding="utf-8"))
+            root.after(750, lambda: path.write_text('hotkey = "F8"\ncontext_hotwords = true\n', encoding="utf-8"))
             root.after(2000, root.quit)
             windows.run(object(), profile, build, (None, None, None))
-        self.assertEqual(bindings, ["F8", "MOUSE5"])
+        self.assertEqual(bindings, ["MOUSE5", "F8"])
         self.assertEqual(reloaded, [1.5])
         self.assertTrue(any("仍使用上次配置" in notice for notice in notices))
         self.assertTrue(any("配置已生效" in notice for notice in notices))

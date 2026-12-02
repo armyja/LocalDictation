@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from local_dictation.personalization import Personalization
-from local_dictation.settings import SettingsWatcher, initialize_settings
+from local_dictation.settings import SettingsWatcher, initialize_settings, save_hotkey
 
 
 class SettingsTests(unittest.TestCase):
@@ -18,6 +18,7 @@ class SettingsTests(unittest.TestCase):
         with self.path.open("a", encoding="utf-8") as file:
             file.write("# 我的注释\n")
         profile = Personalization(self.path)
+        self.assertEqual(profile.hotkey, "MOUSE5")
         self.assertEqual(profile.correct_hotkey, "F9")
         profile.remember("秦海洋", "覃海洋")
         text = self.path.read_text(encoding="utf-8")
@@ -49,3 +50,14 @@ class SettingsTests(unittest.TestCase):
         other.write_text('hotkey = "MOUSE4"\n', encoding="utf-8")
         other.replace(self.path)
         self.assertTrue(watcher.changed())
+
+    def test_trigger_settings_preserve_comments_and_existing_choice(self):
+        self.assertEqual(Personalization(self.path).hotkey, "MOUSE5")
+        self.path.write_text('hotkey = "F8" # 保留我的键\n[corrections]\n"甲" = "乙"\n', encoding="utf-8")
+        initialize_settings(self.path)
+        self.assertEqual(Personalization(self.path).hotkey, "F8")
+        save_hotkey(self.path, "MOUSE4")
+        updated = Personalization(self.path)
+        self.assertEqual(updated.hotkey, "MOUSE4")
+        self.assertEqual(updated.corrections, {"甲": "乙"})
+        self.assertIn("# 保留我的键", self.path.read_text(encoding="utf-8"))
