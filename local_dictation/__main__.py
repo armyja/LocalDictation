@@ -13,7 +13,7 @@ from .stability import REVISION_DELAY, StablePreview
 
 def transcribe_wav(engine, settings, args) -> int:
     path = args.file
-    stream = engine.open(settings.terms_for(args.context) if not args.snippets else ())
+    stream = engine.open(settings.session_terms(args.context) if not args.snippets else ())
     preview = StablePreview(0 if args.raw_previews else REVISION_DELAY)
     with wave.open(str(path), "rb") as audio:
         if (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) != (SAMPLE_RATE, 1, 2):

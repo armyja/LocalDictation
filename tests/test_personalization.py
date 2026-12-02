@@ -28,6 +28,20 @@ class PersonalizationTests(unittest.TestCase):
                          "100加三等于103，增长了76%")
         self.assertEqual(self.settings({"number_style": "off"}).format(spoken), spoken)
 
+    def test_spelled_letters_follow_the_configured_join_mode(self):
+        spoken = "我用 H T M L 写页面"
+        self.assertEqual(self.settings({}).format(spoken), "我用 HTML 写页面")
+        self.assertEqual(self.settings({"join_letters": "always"}).format("X Y Z 未知"), "XYZ 未知")
+        self.assertEqual(self.settings({"join_letters": "off"}).format(spoken), spoken)
+        self.assertEqual(self.settings({"letter_words": ["KVM"]}).format("用 K V M 跑"), "用 KVM 跑")
+
+    def test_glossary_terms_join_the_session_hotwords(self):
+        self.assertEqual(self.settings({}).session_terms("")[:0], ())
+        self.assertIn("HTML", self.settings({}).session_terms(""))
+        self.assertNotIn("HTML", self.settings({"letter_hotwords": False}).session_terms(""))
+        with self.assertRaises(ValueError):
+            self.settings({"join_letters": "maybe"})
+
     def test_invalid_number_style_is_rejected(self):
         with self.assertRaises(ValueError):
             self.settings({"number_style": "roman"})

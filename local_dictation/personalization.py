@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 from unicodedata import category, normalize
 
-from . import numbers
+from . import letters, numbers
 from .settings import read_settings, save_correction
 
 
@@ -31,12 +31,16 @@ class Personalization:
         self.context_enabled = self.data.get("context_hotwords", False)
         self.punctuation = self.data.get("final_punctuation", True)
         self.number_style = self._style()
+        self.join_letters = self._joined_letters()
+        self.letter_words = self._terms("letter_words")
+        self.letter_hotwords = self.data.get("letter_hotwords", True)
         self.selection_clipboard = self.data.get("selection_clipboard", True)
         self.short_hold_ms = self._milliseconds("short_hold_ms", 1500)
         self.tail_grace_ms = self._milliseconds("tail_grace_ms", 800)
         self.hotword_score = self.data.get("hotword_score", 1.5)
-        if not all(isinstance(value, bool) for value in (self.context_enabled, self.punctuation, self.selection_clipboard)):
-            raise ValueError("context_hotwords、final_punctuation 和 selection_clipboard 必须是布尔值")
+        if not all(isinstance(value, bool) for value in
+                   (self.context_enabled, self.punctuation, self.selection_clipboard, self.letter_hotwords)):
+            raise ValueError("context_hotwords、final_punctuation、selection_clipboard 和 letter_hotwords 必须是布尔值")
         if type(self.hotword_score) not in (int, float) or not 0.1 <= self.hotword_score <= 5:
             raise ValueError("'hotword_score' must be between 0.1 and 5")
         self.hotwords = self._terms("hotwords")
@@ -62,6 +66,12 @@ class Personalization:
             raise ValueError(f"'{key}' 必须是 0 到 5000 之间的毫秒整数")
         return value
 
+    def _joined_letters(self):
+        value = self.data.get("join_letters", "known")
+        if value not in ("off", "known", "always"):
+            raise ValueError("'join_letters' 只能是 off、known 或 always")
+        return value
+
     def _style(self):
         value = self.data.get("number_style", "math")
         if value not in ("off", "arabic", "math"):
@@ -83,7 +93,7 @@ class Personalization:
 
     @property
     def uses_hotwords(self):
-        return bool(self.context_enabled or self.hotwords)
+        return bool(self.context_enabled or self.hotwords or self.letter_hotwords)
 
     def _compile_corrections(self):
         alternatives = []
@@ -108,6 +118,7 @@ class Personalization:
     def format(self, text, final=False):
         if self.pattern:
             text = self.pattern.sub(lambda match: self.corrections[match[0]], text)
+        text = letters.join(text, self.join_letters, self.letter_words)
         if self.number_style != "off":
             text = numbers.to_arabic(text, self.number_style == "math")
         if self.punctuation:
@@ -128,6 +139,12 @@ class Personalization:
         dynamic = self._nearby_terms(context)[:8] if self.context_enabled else []
         terms = dict.fromkeys([*self.hotwords, *dynamic])
         return tuple(term for term in terms if _allowed_hotword.fullmatch(term))[:24]
+
+    def session_terms(self, context):
+        terms = self.terms_for(context)
+        if not self.letter_hotwords:
+            return terms
+        return tuple(dict.fromkeys((*terms, *letters.hotwords(self.letter_words))))
 
     def suggestions(self, wrong, context):
         from pypinyin import Style, pinyin

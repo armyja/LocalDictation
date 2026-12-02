@@ -9,6 +9,9 @@ hotwords = [] # 每场都尝试加权的词
 hotword_score = 1.5 # 热词强度，0.1–5
 final_punctuation = true # 定稿时补中文句号
 number_style = "math" # off 保留汉字；arabic 只转数字；math 连 + - × ÷ = 一起转
+join_letters = "known" # H T M L → HTML；always 一律拼，off 不动
+letter_words = [] # 追加缩写，例如 ["KVM", "GitHub"]
+letter_hotwords = true # 让模型直接吐 HTML 而不是拆成单字母
 short_hold_ms = 1500 # 低于这个按住时长算短句，松手后会补录尾音；0 关闭
 tail_grace_ms = 800 # 短句补录最多再等多少毫秒，检测到安静会提前结束
 

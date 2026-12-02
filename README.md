@@ -33,6 +33,8 @@ $model = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\downl
 
 选中错词按 **F9**，纠错窗口会填入原词，正确词可手填或从候选选择。托盘右键的「打开配置文件」会打开带注释的 `settings.toml`。把 `snippet_hotkey` 设为 `"F10"` 并添加模板后，按住 **F10** 说「插入日报模板」，松手时匹配并填入。字段与示例见 [离线个性化与长句稳字](docs/offline-personalization.md)。
 
+英文缩写默认会被拼回去：说「我用 H T M L 写页面」得到 `我用 HTML 写页面`，缩写表同时交给解码器，多数情况直接就不拆。想一律拼接把 `join_letters` 设为 `"always"`，想自己补充缩写用 `letter_words`。见 [英文缩写](docs/english-letters.md)。
+
 数字默认已经转成阿拉伯写法：说「一百加三等于一百零三」得到 `100+3=103`，说「百分之七十六」得到 `76%`，说「一九二点一六八点一点一」得到 `192.168.1.1`。想保留汉字就把 `number_style` 设为 `"off"`，只转数字而保留「加」「等于」就设为 `"arabic"`。规则和边界见 [数字与算式转写](docs/numbers.md)。
 
 ## 模型与源码目录
@@ -46,6 +48,7 @@ $model = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\downl
 | [`local_dictation/windows.py`](local_dictation/windows.py) | Windows 录音、听写状态和差分上屏的协调 |
 | [`local_dictation/tail.py`](local_dictation/tail.py) | 松手后的补录时长与安静判断 |
 | [`local_dictation/numbers.py`](local_dictation/numbers.py) | 把汉字数字、百分比、地址和算式转成阿拉伯写法 |
+| [`local_dictation/letters.py`](local_dictation/letters.py) | 缩写表，拼接被拆开的英文单字母 |
 | [`local_dictation/win32.py`](local_dictation/win32.py) | Windows 热键、焦点检查和模拟键盘输入 |
 | [`scripts/download-model.ps1`](scripts/download-model.ps1) | 下载、校验、解压固定版本模型 |
 | [`docs/architecture.md`](docs/architecture.md) | Mermaid 架构、技术参考和验证记录 |

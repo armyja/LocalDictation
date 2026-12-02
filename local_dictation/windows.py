@@ -269,7 +269,7 @@ def run(engine, personalization, build_engine, overrides):
                     interrupted = False
                     status.set("正在听取模板口令" if mode == "snippet" else "正在听写")
                     context = guard.nearby_text() if guard else ""
-                    hotwords = personalization.terms_for(context) if mode != "snippet" else ()
+                    hotwords = personalization.session_terms(context) if mode != "snippet" else ()
                     gate = TailGate(personalization.short_hold_ms, personalization.tail_grace_ms)
                     worker = threading.Thread(target=_listen, args=(engine, hotwords, stop, events.put, gate),
                                               daemon=True)
