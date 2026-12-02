@@ -15,3 +15,5 @@ Windows x64 优先的 CPU 离线听写实验。仓库独立于 CapsWriter、CyIM
 WAV 模式读取 16 kHz 单声道 PCM16，输出中间结果、最终稿和耗时。交互原型在独立窗口显示预览。切到编辑器后按住 F8，说完松手。应用检测到焦点不匹配时，会把结果留在预览窗口，避免发送到另一个窗口。
 
 [架构与验收](docs/architecture.md)记录现有结构、后续 TSF 设计和验证方式。
+
+[Windows 便携包](docs/windows-portable.md)记录解压运行、构建和自测方法。

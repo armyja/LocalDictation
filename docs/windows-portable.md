@@ -1,0 +1,32 @@
+# Windows x64 便携包
+
+## 启动
+
+把整个 ZIP 解压到一个文件夹，打开 `LocalDictation.exe`。程序自带 Python 运行时和中英 X-ASR INT8 模型，语音在本机 CPU 处理。切到记事本等普通编辑器，按住 F8 说话。独立窗口显示预览，松手后向原来的焦点控件提交文字。
+
+请将 `LocalDictation.exe`、`_internal` 和 `model` 放在同一目录。在 PowerShell 运行下列命令可回放内置 WAV 并检查语音运行库：
+
+```powershell
+.\LocalDictation.exe --self-test
+```
+
+## 为什么这样打包
+
+PyInstaller 将程序与 Windows x64 Python、Tk 和 PortAudio 一起冻结为目录。模型与可执行文件并排，便于核对文件和单独更新模型。程序按自身位置找模型，整包可移动到其他磁盘或含空格的目录。
+
+## 构建与验收
+
+在 `F:\LocalDictation` 的仓库根目录准备 README 中的虚拟环境。把 `-ModelDir` 指向解压后的 X-ASR 模型目录。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r packaging\windows\requirements-build.txt
+powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build.ps1 -ModelDir '.\models\<模型目录>'
+```
+
+脚本在 `dist` 生成 ZIP，解压到带空格的验证路径，并从另一个工作目录启动自测。自测覆盖 Tcl 初始化、Tk、PortAudio 和键盘库导入，以及本地 WAV 的流式预览和完整定稿。需要在 Windows 交互桌面用实际麦克风验证按住 F8、松手上屏和切换窗口时保留结果。
+
+## 参考资料
+
+- [PyInstaller 使用文档](https://www.pyinstaller.org/en/stable/usage.html)说明目录分发和二进制资源打包参数。
+- [Sherpa-ONNX X-ASR](https://k2-fsa.github.io/sherpa/onnx/x-asr/index.html#streaming-models)提供 `480ms-punct-int8` 模型及验证样例。
+- [X-ASR 上游许可证](https://github.com/Gilgamesh-J/X-ASR/blob/main/LICENSE)随 ZIP 放在 `licenses/X-ASR.txt`。
