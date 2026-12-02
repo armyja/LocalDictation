@@ -304,6 +304,14 @@ class NativeEditGuard:
         if not self.matches(replacement):
             raise RuntimeError("输入框未接受完整的重说结果")
 
+    def revised_text(self):
+        text, start, end = self._snapshot()
+        right = len(text) - len(self.suffix)
+        if (right < len(self.prefix) or not text.startswith(self.prefix) or
+                not text.endswith(self.suffix) or not self.start <= start <= end <= right // 2):
+            return None
+        return text[len(self.prefix):right].decode("utf-16-le", errors="replace")
+
     def selected_text(self):
         text, start, end = self.initial
         return text[start * 2:end * 2].decode("utf-16-le", errors="replace")

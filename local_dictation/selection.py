@@ -15,6 +15,7 @@ class Selection:
     text: str = ""
     nearby: str = ""
     notice: str = ""
+    replacement: str = ""
 
 
 _uia_query = r"""

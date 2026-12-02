@@ -56,6 +56,16 @@ flowchart TD
 
 重说目前支持能通过 Win32 核对整段文本和光标的 Unicode Edit 与 Rich Edit。浏览器、自绘编辑器和其他未知控件仍可使用普通听写。重说仅在能复核范围的控件中启用。
 
+## Windows 兼容性与验收范围
+
+| 输入场景 | 普通上屏 | 重说和手动改字候选 |
+| --- | --- | --- |
+| Win32 Unicode Edit | Windows 交互桌面通过真实 SendInput 的插入和尾部修订 | 原生控件回归验证了指定范围替换、改字候选，以及原文或范围变化时拒绝 |
+| 可读的 Rich Edit | 使用原生文本和光标核对 | 按控件核对能力开放，仍需在目标办公软件实测 |
+| 自绘、浏览器、聊天输入框 | Tk 自绘测试通过，浏览器和聊天软件的实体侧键与麦克风联测待完成 | 目前仅对可核对范围的 Win32 原生控件开放 |
+
+这轮共 80 项 Windows 桌面回归测试通过。测试使用软件注入和独立测试输入框，实体鼠标导航冲突与日常录音仍需实际设备验收。
+
 ## 参考资料
 
 - [Aura 的 `diff_and_type` 上屏逻辑](https://github.com/malashkadev/aura/blob/main/src-tauri/src/lib.rs)和[键盘模拟层](https://github.com/malashkadev/aura/blob/main/src-tauri/src/keyboard_simulator.rs)展示了流式稿和已打文字的差分、退格与 Unicode 输入。

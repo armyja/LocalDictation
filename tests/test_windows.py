@@ -14,6 +14,25 @@ if sys.platform == "win32":
 
 @unittest.skipUnless(sys.platform == "win32", "requires Windows controls")
 class WindowsTests(unittest.TestCase):
+    def focus_window(self, hwnd):
+        user32 = win32.user32
+        user32.SetForegroundWindow.argtypes = (w.HWND,)
+        user32.AttachThreadInput.argtypes = (w.DWORD, w.DWORD, w.BOOL)
+        previous = user32.GetForegroundWindow()
+        if not previous or previous == hwnd:
+            user32.SetForegroundWindow(hwnd)
+            return
+        self.addCleanup(user32.SetForegroundWindow, previous)
+        if user32.SetForegroundWindow(hwnd):
+            return
+        foreground_thread = user32.GetWindowThreadProcessId(previous, None)
+        current_thread = win32.kernel32.GetCurrentThreadId()
+        if foreground_thread != current_thread and user32.AttachThreadInput(current_thread, foreground_thread, True):
+            try:
+                user32.SetForegroundWindow(hwnd)
+            finally:
+                user32.AttachThreadInput(current_thread, foreground_thread, False)
+
     def make_edit(self, text, visible=False):
         create = win32.user32.CreateWindowExW
         create.argtypes = (w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, c.c_int, c.c_int,
@@ -171,6 +190,88 @@ class WindowsTests(unittest.TestCase):
             guard.replace_last("新稿", "无效", lambda: True)
         self.assertEqual(guard._snapshot()[0].decode("utf-16-le"), "前手改后")
 
+    def test_manual_edit_requires_the_original_surrounding_text_and_range(self):
+        hwnd = self.make_edit("前😀旧后")
+        win32._send(hwnd, 0xB1, 3, 4)
+        guard = win32.NativeEditGuard.open(hwnd)
+        self.assertEqual(guard.revised_text(), "旧")
+        replacement = c.create_unicode_buffer("改字")
+        win32._send(hwnd, 0xC2, 1, c.addressof(replacement))
+        self.assertEqual(guard.revised_text(), "改字")
+        win32._send(hwnd, 0xB1, 0, 0)
+        self.assertIsNone(guard.revised_text())
+
+    def test_manual_edit_reaches_the_tray_and_only_confirmation_changes_the_lexicon(self):
+        import tkinter as tk
+        from local_dictation import windows
+        from local_dictation.core import Transcript
+        from local_dictation.personalization import Personalization
+        from local_dictation.settings import initialize_settings
+
+        hwnd = self.make_edit("前后")
+        win32._send(hwnd, 0xB1, 1, 1)
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "settings.toml"
+        initialize_settings(path)
+        profile = Personalization(path)
+        root = tk.Tk()
+        actions, offered, confirmed = [], [], []
+        notices = []
+
+        def bind(_name, publish, *_args, **_kwargs):
+            actions.append(publish)
+            return lambda: None
+
+        def insert(_backspaces, suffix, _focused):
+            value = c.create_unicode_buffer(suffix)
+            win32._send(hwnd, 0xC2, 1, c.addressof(value))
+
+        def manually_edit():
+            win32._send(hwnd, 0xB1, 2, 5)
+            insert(0, "Redis", None)
+            actions[0]("interrupt")
+
+        def tray_menu(_status, **visibility):
+            offered.append((visibility["has_candidate"], profile.lexicon_path.exists()))
+            return 7
+
+        def confirm(_root, selection, settings):
+            confirmed.append((selection.text, selection.replacement))
+            settings.remember(selection.text, selection.replacement)
+            root.after_cancel(timeout)
+            root.quit()
+            return type("DialogResult", (), {"result": True})()
+
+        with patch.object(windows.tk, "Tk", return_value=root), \
+             patch.object(windows, "install_hotkey", side_effect=bind), \
+             patch.object(windows, "focused_target", return_value=(hwnd, hwnd)), \
+             patch.object(windows, "send_typing_delta", side_effect=insert), \
+             patch.object(windows, "_listen", side_effect=lambda _, __, ___, publish, ____:
+                          publish(Transcript("用瑞迪斯缓存", True))), \
+             patch.object(windows, "TrayIcon") as tray, \
+             patch.object(windows, "CorrectionDialog", side_effect=confirm):
+            tray.return_value.menu.side_effect = tray_menu
+            tray.return_value.status.side_effect = notices.append
+            root.after(120, lambda: actions[0]("down"))
+            root.after(400, manually_edit)
+            root.after(1100, lambda: actions[0]("traymenu"))
+            timeout = root.after(3000, root.quit)
+            windows.run(object(), profile, lambda _: object(), (None, None, None))
+        self.assertEqual(offered, [(True, False)], notices)
+        self.assertEqual(confirmed, [("瑞迪斯", "Redis")])
+        self.assertEqual(Personalization(path).learned, {"瑞迪斯": "Redis"})
+
+    def test_manual_edit_rejects_surrounding_text_changes(self):
+        hwnd = self.make_edit("前😀旧后")
+        win32._send(hwnd, 0xB1, 3, 4)
+        guard = win32.NativeEditGuard.open(hwnd)
+        replacement = c.create_unicode_buffer("改字")
+        win32._send(hwnd, 0xB1, 0, 1)
+        win32._send(hwnd, 0xC2, 1, c.addressof(replacement))
+        win32._send(hwnd, 0xB1, 4, 4)
+        self.assertIsNone(guard.revised_text())
+
     @unittest.skipUnless(os.getenv("LOCAL_DICTATION_TEST_INPUT") == "1", "requires an interactive desktop")
     def test_actual_sendinput_revises_text_in_an_edit_control(self):
         hwnd = self.make_edit("前后", visible=True)
@@ -179,10 +280,7 @@ class WindowsTests(unittest.TestCase):
         user32.SetForegroundWindow.argtypes = (w.HWND,)
         user32.SetFocus.argtypes = (w.HWND,)
         user32.SetFocus.restype = w.HWND
-        previous = user32.GetForegroundWindow()
-        if previous and previous != hwnd:
-            self.addCleanup(user32.SetForegroundWindow, previous)
-        user32.SetForegroundWindow(hwnd)
+        self.focus_window(hwnd)
         user32.SetFocus(hwnd)
         self.assertEqual(win32.focused_target(), (hwnd, hwnd))
         win32._send(hwnd, 0xB1, 1, 1)
@@ -207,9 +305,6 @@ class WindowsTests(unittest.TestCase):
         user32 = win32.user32
         user32.GetForegroundWindow.restype = w.HWND
         user32.SetForegroundWindow.argtypes = (w.HWND,)
-        previous = user32.GetForegroundWindow()
-        if previous:
-            self.addCleanup(user32.SetForegroundWindow, previous)
         root = tk.Tk()
         self.addCleanup(root.destroy)
         entry = ttk.Entry(root)
@@ -218,7 +313,7 @@ class WindowsTests(unittest.TestCase):
         entry.icursor(1)
         root.update()
         hwnd = win32.root_window(root.winfo_id())
-        user32.SetForegroundWindow(hwnd)
+        self.focus_window(hwnd)
         entry.focus_force()
         root.update()
         target = win32.focused_target()
@@ -257,16 +352,13 @@ class WindowsTests(unittest.TestCase):
         user32 = win32.user32
         user32.GetForegroundWindow.restype = w.HWND
         user32.SetForegroundWindow.argtypes = (w.HWND,)
-        previous = user32.GetForegroundWindow()
-        if previous:
-            self.addCleanup(user32.SetForegroundWindow, previous)
         root = tk.Tk()
         self.addCleanup(root.destroy)
         widget = tk.Text(root, height=4)
         widget.pack()
         root.update()
         hwnd = win32.root_window(root.winfo_id())
-        user32.SetForegroundWindow(hwnd)
+        self.focus_window(hwnd)
         widget.focus_force()
         root.update()
         target = win32.focused_target()
@@ -292,7 +384,7 @@ class WindowsTests(unittest.TestCase):
         hwnd = self.make_edit("前言秦海洋后记", visible=True)
         user32 = win32.user32
         user32.SetFocus.argtypes = (w.HWND,)
-        user32.SetForegroundWindow(hwnd)
+        self.focus_window(hwnd)
         user32.SetFocus(hwnd)
         win32._send(hwnd, 0xB1, 2, 5)
         selection = read_selection((hwnd, hwnd))
@@ -337,6 +429,7 @@ class WindowsTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         path = Path(folder.name) / "settings.toml"
         initialize_settings(path)
+        path.write_text('letter_hotwords = false\n', encoding="utf-8")
         profile = Personalization(path)
         root = tk.Tk()
         bindings, reloaded, notices = [], [], []
@@ -353,7 +446,8 @@ class WindowsTests(unittest.TestCase):
              patch.object(windows, "install_hotkey", side_effect=install), \
              patch.object(windows.TrayIcon, "status", side_effect=notices.append):
             root.after(100, lambda: path.write_text('hotkey = [', encoding="utf-8"))
-            root.after(750, lambda: path.write_text('hotkey = "F8"\ncontext_hotwords = true\n', encoding="utf-8"))
+            root.after(750, lambda: path.write_text(
+                'hotkey = "F8"\nletter_hotwords = false\ncontext_hotwords = true\n', encoding="utf-8"))
             root.after(2000, root.quit)
             windows.run(object(), profile, build, (None, None, None))
         self.assertEqual(bindings, ["MOUSE5", "F8"])

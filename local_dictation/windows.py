@@ -1,6 +1,7 @@
 """Windows prototype for push-to-talk, microphone capture and text insertion."""
 
 from contextlib import suppress
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ from time import monotonic
 
 from .core import Dictation, SAMPLE_RATE, Transcript
 from .correction_dialog import CorrectionDialog
+from .edit_learning import correction_candidate
 from .lexicon import forget, load_corrections
 from .personalization import Personalization
 from .selection import Selection, read_selection
@@ -23,6 +25,16 @@ from .tray import TrayIcon
 from .typing_delta import typing_delta
 from .win32 import (NativeEditGuard, focused_target, foreground_process_id, install_hotkey,
                     root_window, send_typing_delta)
+
+
+@dataclass
+class _EditWatch:
+    target: tuple
+    guard: NativeEditGuard
+    text: str
+    expires: float
+    verified: bool = False
+    check_at: float | None = None
 
 
 def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=monotonic):
@@ -101,6 +113,10 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
     mode = None
     last_dictation = None
     retry_original = None
+    edit_watch = None
+    pending_correction = None
+    pending_until = 0.0
+    poll_timer = None
     preview = StablePreview()
     root.update_idletasks()
     own_window = root_window(root.winfo_id())
@@ -248,8 +264,9 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         threading.Thread(target=read_choice, daemon=True).start()
 
     def tray_command():
-        nonlocal learning
-        command = tray.menu(status.get(), has_trigger_settings=has_trigger_settings, has_lexicon=has_gui)
+        nonlocal learning, pending_correction
+        command = tray.menu(status.get(), has_trigger_settings=has_trigger_settings, has_lexicon=has_gui,
+                            has_candidate=pending_correction is not None)
         try:
             if command == 1:
                 personalization.path.parent.mkdir(parents=True, exist_ok=True)
@@ -266,6 +283,13 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 open_settings_window()
             elif command == 6:
                 open_settings_window(dictionary=True)
+            elif command == 7 and worker is None and not learning and settings_process is None:
+                if pending_correction is not None and personalization.learning_enabled:
+                    original, replacement = pending_correction
+                    pending_correction = None
+                    learning = True
+                    root.after_idle(show_correction, Selection(text=original, replacement=replacement,
+                                                               notice="来自上次听写后的手动改字"))
         except (OSError, ValueError) as error:
             status.set(str(error))
 
@@ -278,18 +302,50 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             send_typing_delta(backspaces, suffix, still_focused)
             typed = normalized
 
+    def observe_edit(now, focus):
+        nonlocal edit_watch, pending_correction, pending_until
+        if pending_correction is not None and (not personalization.learning_enabled or now >= pending_until):
+            pending_correction = None
+            if status.get() == "发现改字候选 · 右键托盘确认":
+                ready()
+        if edit_watch is None:
+            return
+        if (not personalization.learning_enabled or focus != edit_watch.target or
+                now >= edit_watch.expires):
+            edit_watch = None
+            return
+        try:
+            if not edit_watch.verified:
+                edit_watch.verified = edit_watch.guard.matches(edit_watch.text)
+            if edit_watch.check_at is None or now < edit_watch.check_at:
+                return
+            edit_watch.check_at = None
+            revised = edit_watch.guard.revised_text()
+            if revised is None:
+                edit_watch = None
+            elif match := correction_candidate(edit_watch.text, revised, personalization.pronunciations):
+                pending_correction, pending_until = match, now + 60
+                edit_watch = None
+                status.set("发现改字候选 · 右键托盘确认")
+        except RuntimeError:
+            edit_watch = None
+
     def poll():
         nonlocal worker, target, guard, typed, interrupted, mode, preview, learning, settings_process
-        nonlocal last_dictation, retry_original
+        nonlocal last_dictation, retry_original, edit_watch, pending_correction, poll_timer
+        focus = focused_target() if worker is not None or last_dictation is not None or edit_watch else None
+        now = monotonic()
         if worker is not None and not interrupted and not still_focused():
             cancel("输入焦点已变化，已停止上屏")
-        if last_dictation is not None and last_dictation[0] != focused_target():
+        if last_dictation is not None and last_dictation[0] != focus:
             last_dictation = None
+        observe_edit(now, focus)
         latest = None
         while not events.empty():
             event = events.get_nowait()
             if event == "traymenu":
                 last_dictation = None
+                edit_watch = None
                 tray_command()
                 continue
             if isinstance(event, tuple) and event[0] == "settings-side":
@@ -331,6 +387,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             if isinstance(event, tuple) and event[0] == "learn":
                 if worker is None and not learning and settings_process is None:
                     last_dictation = None
+                    edit_watch = None
                     learning = True
                     status.set("正在读取选区")
                     clipboard_owner = tray.window if personalization.selection_clipboard else None
@@ -342,12 +399,19 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 if event in ("interrupt", "shift"):
                     if event == "interrupt":
                         last_dictation = None
+                        if edit_watch is not None:
+                            if edit_watch.verified:
+                                edit_watch.check_at = now + 0.5
+                            else:
+                                edit_watch = None
                     if worker is not None and not interrupted:
                         cancel("检测到键盘或鼠标操作，已停止上屏")
                     continue
                 if worker is not None and event == mode + "up":
                     stop.set()
                 elif worker is None and event in ("down", "snippetdown", "retrydown"):
+                    edit_watch = None
+                    pending_correction = None
                     mode = event.removesuffix("down")
                     if mode == "snippet" and not personalization.snippets:
                         status.set("请先在本地设置中添加语音模板")
@@ -418,12 +482,14 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             if not interrupted and mode != "snippet":
                 if typed and guard is not None:
                     last_dictation = (target, guard, typed)
+                    if personalization.learning_enabled and len(typed) <= 512:
+                        edit_watch = _EditWatch(target, guard, typed, monotonic() + 12)
                 if mode == "retry":
                     status.set("已替换上一段" if typed else "没有识别到语音，已保留上一段")
                 else:
                     status.set("已在输入框定稿" if typed else "没有识别到语音")
         check_settings()
-        root.after(35, poll)
+        poll_timer = root.after(35, poll)
 
     try:
         tray = TrayIcon(events.put)
@@ -432,9 +498,11 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         ready()
         if first_run and has_trigger_settings:
             root.after_idle(open_settings_window)
-        root.after(35, poll)
+        poll_timer = root.after(35, poll)
         root.mainloop()
     finally:
+        if poll_timer is not None:
+            root.after_cancel(poll_timer)
         if unhook is not None:
             unhook()
         if settings_process is not None:

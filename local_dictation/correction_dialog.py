@@ -12,7 +12,7 @@ class CorrectionDialog(simpledialog.Dialog):
 
     def body(self, parent):
         self.wrong = tk.StringVar(value=self.selection.text)
-        self.right = tk.StringVar()
+        self.right = tk.StringVar(value=self.selection.replacement)
         self.feedback = tk.StringVar(value=self.selection.notice or
                                     ("" if self.selection.text else "没有读到选区，可手动填写原词。"))
         ttk.Label(parent, text="原词").grid(row=0, column=0, sticky="w", padx=(10, 8), pady=6)
