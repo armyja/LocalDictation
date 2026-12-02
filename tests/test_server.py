@@ -1,0 +1,318 @@
+import base64
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+from tempfile import TemporaryDirectory
+from threading import Thread
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+import zipfile
+
+from local_dictation.provider import AsrCapabilities, AsrTranscript, encode_wav_bytes
+from local_dictation.server import GatewayRuntime, create_server, ws_recv_frame
+from scripts.build_cyime_plugins import build_plugins
+
+
+class _MockSession:
+    def __init__(self, hotwords):
+        self.hotword_count = len(hotwords)
+        self._chunks = 0
+
+    def feed(self, pcm: bytes) -> str:
+        self._chunks += 1
+        return "我觉得瑞迪斯" if self._chunks == 1 else "我觉得瑞迪斯的性能"
+
+    def finish(self) -> str:
+        return "我觉得瑞迪斯的性能很好"
+
+
+class _MockProvider:
+    name = "mock-asr"
+    model_id = "mock-v1"
+    capabilities = AsrCapabilities(streaming=True, dynamic_hotwords=True)
+
+    def __init__(self, transcript_text="我觉得瑞迪斯的性能很好"):
+        self.transcript_text = transcript_text
+        self.seen_hotwords = ()
+
+    def open_session(self, hotwords=(), language="zh"):
+        self.seen_hotwords = hotwords
+        return _MockSession(hotwords)
+
+    def transcribe_pcm(self, pcm: bytes, hotwords=(), language="zh") -> AsrTranscript:
+        self.seen_hotwords = hotwords
+        return AsrTranscript(
+            text=self.transcript_text,
+            final=True,
+            audio_seconds=len(pcm) / 32000,
+            decode_seconds=0.01,
+            provider_name=self.name,
+            model_id=self.model_id,
+            hotword_count=len(hotwords),
+        )
+
+
+class GatewayServerTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.settings_path = Path(self.folder.name) / "settings.toml"
+        self.settings_path.write_text('hotwords = []\nletter_hotwords = false\n', encoding="utf-8")
+        self.provider = _MockProvider()
+        self.runtime = GatewayRuntime(
+            provider=self.provider,
+            settings_path=self.settings_path,
+            api_key="secret-token",
+        )
+        self.server = create_server("127.0.0.1", 0, self.runtime)
+        self.port = self.server.server_address[1]
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop_server)
+
+    def _stop_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def _request(self, method, path, *, body=None, headers=None):
+        req_headers = {"Authorization": "Bearer secret-token"}
+        if headers:
+            req_headers.update(headers)
+        req = Request(f"http://127.0.0.1:{self.port}{path}", data=body, headers=req_headers, method=method)
+        with urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def test_auth_health_and_multipart_transcription_with_correction_loop(self):
+        status, health = self._request("GET", "/healthz")
+        self.assertEqual(status, 200)
+        self.assertTrue(health["ok"])
+
+        unauthorized = Request(f"http://127.0.0.1:{self.port}/v1/lexicon", method="GET")
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(unauthorized, timeout=5)
+        self.assertEqual(ctx.exception.code, 401)
+
+        # 1. Submit semantic rewrite -> ignored
+        _, semantic = self._request(
+            "POST",
+            "/v1/corrections",
+            body=json.dumps({"original": "下午三点开会", "revised": "下午四点开会"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertIsNone(semantic["learned"])
+
+        # 2. Submit pronunciation correction -> learned
+        _, learned = self._request(
+            "POST",
+            "/v1/corrections",
+            body=json.dumps({
+                "original": "我觉得瑞迪斯的性能很好",
+                "revised": "我觉得 Redis 的性能很好",
+                "app_id": "com.tencent.mm",
+                "source": "cyime-lua-tool",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(learned["learned"], {"original": "瑞迪斯", "replacement": "Redis"})
+
+        # 3. Homophone suggestion works
+        _, sugg = self._request(
+            "POST",
+            "/v1/suggestions",
+            body=json.dumps({"word": "瑞迪思"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertIn("Redis", sugg["suggestions"])
+
+        # 4. Multipart /v1/audio/transcriptions (CyIME OnlineSpeechApi path) applies learned rule & hotword
+        wav = encode_wav_bytes(b"\x00\x00" * 1600)
+        boundary = "----TestBoundary123"
+        multipart = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nx-asr\r\n"
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n"
+            "Content-Type: audio/wav\r\n\r\n"
+        ).encode("utf-8") + wav + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        _, transcribed = self._request(
+            "POST",
+            "/v1/audio/transcriptions",
+            body=multipart,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        self.assertEqual(transcribed["text"], "我觉得Redis的性能很好。")
+        self.assertIn("Redis", self.provider.seen_hotwords)
+
+        # 5. JSON base64 /v1/audio/transcriptions (CyIME Lua speech plugin path)
+        b64 = base64.b64encode(wav).decode("ascii")
+        _, transcribed_json = self._request(
+            "POST",
+            "/v1/audio/transcriptions",
+            body=json.dumps({"audio_base64": b64, "language": "zh"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(transcribed_json["text"], "我觉得Redis的性能很好。")
+
+    def test_single_han_name_correction_expands_to_full_name_and_applies(self):
+        _, short_name = self._request(
+            "POST",
+            "/v1/corrections",
+            body=json.dumps({
+                "original": "林景晨。",
+                "revised": "林景辰。",
+                "source": "cyime-lua-tool",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(short_name["learned"], {"original": "林景晨", "replacement": "林景辰"})
+        self.assertEqual(self.runtime.profile.format("林景晨", final=True), "林景辰。")
+        self.assertIn("林景辰", self.runtime.profile.session_terms(""))
+
+        _, sentence_name = self._request(
+            "POST",
+            "/v1/corrections",
+            body=json.dumps({
+                "original": "李明元打进了一粒关键进球。",
+                "revised": "李明源打进了一粒关键进球。",
+                "source": "cyime-lua-tool",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(sentence_name["learned"], {"original": "李明元", "replacement": "李明源"})
+
+        _, pronoun = self._request(
+            "POST",
+            "/v1/corrections",
+            body=json.dumps({
+                "original": "他很开心。",
+                "revised": "她很开心。",
+                "source": "cyime-lua-tool",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(pronoun["learned"], {"original": "他", "replacement": "她"})
+        self.assertEqual(self.runtime.profile.format("他很开心", final=True), "他很开心。")
+
+    def test_websocket_streaming_emits_partial_and_final(self):
+        self.runtime.submit_correction({"wrong": "瑞迪斯", "right": "Redis"})
+
+        def send_client_frame(sock, opcode, payload):
+            mask = os.urandom(4)
+            header = bytearray([0x80 | opcode])
+            length = len(payload)
+            if length < 126:
+                header.append(0x80 | length)
+            elif length < 65536:
+                header.append(0x80 | 126)
+                header.extend(struct.pack("!H", length))
+            else:
+                header.append(0x80 | 127)
+                header.extend(struct.pack("!Q", length))
+            header.extend(mask)
+            masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+            sock.sendall(bytes(header) + masked)
+
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            handshake = (
+                f"GET /v1/audio/stream?language=zh&app_id=cyime-android HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Authorization: Bearer secret-token\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            sock.sendall(handshake.encode("ascii"))
+            raw_resp = b""
+            while b"\r\n\r\n" not in raw_resp:
+                raw_resp += sock.recv(1024)
+            self.assertIn(b"101 Switching Protocols", raw_resp)
+
+            send_client_frame(sock, 0x2, b"\x00\x00" * 640)
+            op1, p1 = ws_recv_frame(sock)
+            self.assertEqual(op1, 0x1)
+            self.assertEqual(json.loads(p1.decode("utf-8")), {"type": "partial", "text": "我觉得Redis"})
+
+            send_client_frame(sock, 0x2, b"\x00\x00" * 640)
+            op2, p2 = ws_recv_frame(sock)
+            self.assertEqual(op2, 0x1)
+            self.assertEqual(json.loads(p2.decode("utf-8")), {"type": "partial", "text": "我觉得Redis的性能"})
+
+            send_client_frame(sock, 0x1, b'{"type":"finish"}')
+            op3, p3 = ws_recv_frame(sock)
+            self.assertEqual(op3, 0x1)
+            final_msg = json.loads(p3.decode("utf-8"))
+            self.assertEqual(final_msg["type"], "final")
+            self.assertEqual(final_msg["text"], "我觉得Redis的性能很好。")
+
+    def test_suggestions_include_builtin_phonetic_tech_terms(self):
+        status, body = self._request(
+            "POST",
+            "/v1/suggestions",
+            body=json.dumps({"word": "我用瑞迪斯和克劳德口德"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        suggestions = body["suggestions"]
+        self.assertTrue(any("Redis" in item for item in suggestions))
+        self.assertTrue(any("Claude Code" in item for item in suggestions))
+
+    def test_ai_correct_endpoint_resolves_search_and_phonetic_candidates(self):
+        from unittest.mock import patch
+
+        fake_wiki = lambda query, **kwargs: (
+            [{"title": "董路", "snippet": "董路（1969年8月5日—），中国足球小将创始人。"}]
+            if "中国足球小将" in query
+            else []
+        )
+        with patch("local_dictation.smart_correct.search_wikipedia", side_effect=fake_wiki):
+            status, body = self._request(
+                "POST",
+                "/v1/ai-correct",
+                body=json.dumps({"original": "董鹿老师是中国足球小将"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(status, 200)
+        candidates = body["candidates"]
+        self.assertTrue(any(item["revised"] == "董路老师是中国足球小将" for item in candidates))
+        top = next(item for item in candidates if item["revised"] == "董路老师是中国足球小将")
+        self.assertEqual((top["wrong"], top["right"]), ("董鹿", "董路"))
+
+    def test_corrections_split_multi_term_pairs_cleanly(self):
+        status, body = self._request(
+            "POST",
+            "/v1/corrections",
+            body=json.dumps(
+                {
+                    "original": "我用克劳德口德和瑞迪斯写代码",
+                    "revised": "我用Claude Code和Redis写代码",
+                    "wrong": "克劳德口德 / 瑞迪斯",
+                    "right": "Claude Code / Redis",
+                    "confirm": True,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            body["learned_all"],
+            [
+                {"original": "克劳德口德", "replacement": "Claude Code"},
+                {"original": "瑞迪斯", "replacement": "Redis"},
+            ],
+        )
+
+    def test_cyime_plugin_packager_produces_valid_xipk_archives(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        archives = build_plugins(repo_root)
+        names = {path.name for path in archives}
+        self.assertIn("local-dictation-tool-0.3.0.xipk", names)
+        self.assertIn("local-dictation-asr-0.2.1.xipk", names)
+        for archive in archives:
+            with zipfile.ZipFile(archive, "r") as zf:
+                entries = set(zf.namelist())
+                self.assertIn("manifest.yaml", entries)
+                self.assertIn("main.lua", entries)

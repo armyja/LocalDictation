@@ -1,13 +1,78 @@
-"""Confirmed local corrections and their pronunciation index."""
+"""Portable personal language database (Issue #3) and pronunciation index."""
 
 from contextlib import closing, contextmanager
+import json
 import sqlite3
 from time import time_ns
 from unicodedata import normalize
 
 
+SCHEMA_VERSION = 2
+
+
 def lexicon_path(settings_path):
     return settings_path.with_suffix(".lexicon.sqlite3")
+
+
+def _ensure_schema(database):
+    database.execute("""
+        CREATE TABLE IF NOT EXISTS schema_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+    """)
+    database.execute("""
+        CREATE TABLE IF NOT EXISTS corrections (
+            original TEXT PRIMARY KEY,
+            replacement TEXT NOT NULL,
+            confirmed_at INTEGER NOT NULL
+        )
+    """)
+    database.execute("""
+        CREATE TABLE IF NOT EXISTS personal_entries (
+            term TEXT PRIMARY KEY,
+            aliases_json TEXT NOT NULL DEFAULT '[]',
+            domain TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'manual',
+            frequency INTEGER NOT NULL DEFAULT 1,
+            last_used_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            disabled INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    database.execute("""
+        CREATE TABLE IF NOT EXISTS correction_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type TEXT NOT NULL,
+            original TEXT NOT NULL,
+            revised TEXT NOT NULL,
+            wrong_span TEXT NOT NULL DEFAULT '',
+            right_span TEXT NOT NULL DEFAULT '',
+            app_id TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'manual',
+            asr_provider TEXT NOT NULL DEFAULT '',
+            audio_ms INTEGER NOT NULL DEFAULT 0,
+            decode_ms INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        )
+    """)
+    database.execute("""
+        CREATE TABLE IF NOT EXISTS ignored_apps (
+            app_id TEXT PRIMARY KEY,
+            disabled_at INTEGER NOT NULL
+        )
+    """)
+    database.execute(
+        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
+        (str(SCHEMA_VERSION),),
+    )
+
+
+def _has_table(database, name):
+    return database.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?",
+        (name,),
+    ).fetchone() is not None
 
 
 @contextmanager
@@ -18,13 +83,7 @@ def _connect(path, *, write=False):
         uri = path.resolve().as_uri() + ("?mode=rwc" if write else "?mode=ro")
         with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as database, database:
             if write:
-                database.execute("""
-                    CREATE TABLE IF NOT EXISTS corrections (
-                        original TEXT PRIMARY KEY,
-                        replacement TEXT NOT NULL,
-                        confirmed_at INTEGER NOT NULL
-                    )
-                """)
+                _ensure_schema(database)
             yield database
     except sqlite3.Error as error:
         raise OSError(f"本地词库：{error}") from error
@@ -34,30 +93,371 @@ def load_corrections(path):
     if not path.is_file():
         return {}
     with _connect(path) as database:
-        if not database.execute("SELECT 1 FROM sqlite_schema WHERE name = 'corrections'").fetchone():
+        if not _has_table(database, "corrections"):
             return {}
         return dict(database.execute(
             "SELECT original, replacement FROM corrections ORDER BY confirmed_at DESC, original"
         ))
 
 
-def confirm(path, original, replacement):
+def _upsert_entry(database, term, alias, *, source="manual", domain="", timestamp=None):
+    now = time_ns() if timestamp is None else timestamp
+    row = database.execute(
+        "SELECT aliases_json, frequency FROM personal_entries WHERE term = ?",
+        (term,),
+    ).fetchone()
+    aliases = []
+    frequency = 1
+    if row is not None:
+        try:
+            aliases = list(json.loads(row[0] or "[]"))
+        except ValueError:
+            aliases = []
+        frequency = int(row[1] or 0) + 1
+    if alias and alias != term and alias not in aliases:
+        aliases.append(alias)
+    database.execute(
+        """
+        INSERT INTO personal_entries (term, aliases_json, domain, source, frequency, last_used_at, created_at, disabled)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+        ON CONFLICT(term) DO UPDATE SET
+            aliases_json = excluded.aliases_json,
+            domain = CASE WHEN excluded.domain != '' THEN excluded.domain ELSE personal_entries.domain END,
+            source = excluded.source,
+            frequency = excluded.frequency,
+            last_used_at = excluded.last_used_at,
+            disabled = 0
+        """,
+        (term, json.dumps(aliases, ensure_ascii=False), domain, source, frequency, now, now),
+    )
+
+
+def add_hotword(path, term, *, alias="", domain="", app_id="", source="doubao-mac",
+                asr_provider="", original_text="", revised_text=""):
+    """Persist a personal hotword entry without creating an unconditional text replacement."""
+    now = time_ns()
     with _connect(path, write=True) as database:
-        database.execute("""
+        _upsert_entry(database, term, alias, source=source, domain=domain, timestamp=now)
+        if not _is_app_ignored(database, app_id):
+            database.execute(
+                """
+                INSERT INTO correction_events (
+                    event_type, original, revised, wrong_span, right_span,
+                    app_id, source, asr_provider, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("hotword", original_text or alias or term, revised_text or term,
+                 alias, term, app_id, source, asr_provider, now),
+            )
+
+
+def confirm(path, original, replacement, *, app_id="", source="manual", asr_provider="",
+            original_text="", revised_text=""):
+    now = time_ns()
+    with _connect(path, write=True) as database:
+        database.execute(
+            """
             INSERT INTO corrections VALUES (?, ?, ?)
             ON CONFLICT(original) DO UPDATE SET
                 replacement = excluded.replacement, confirmed_at = excluded.confirmed_at
-        """, (original, replacement, time_ns()))
+            """,
+            (original, replacement, now),
+        )
+        _upsert_entry(database, replacement, original, source=source, timestamp=now)
+        if not _is_app_ignored(database, app_id):
+            database.execute(
+                """
+                INSERT INTO correction_events (
+                    event_type, original, revised, wrong_span, right_span,
+                    app_id, source, asr_provider, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("confirm", original_text or original, revised_text or replacement,
+                 original, replacement, app_id, source, asr_provider, now),
+            )
 
 
-def forget(path, original, expected=None):
+def forget(path, original, expected=None, *, app_id="", source="manual"):
     if not path.is_file():
         return False
+    now = time_ns()
     with _connect(path, write=True) as database:
-        return database.execute(
+        row = database.execute(
+            "SELECT replacement FROM corrections WHERE original = ?",
+            (original,),
+        ).fetchone()
+        deleted = database.execute(
             "DELETE FROM corrections WHERE original = ? AND (? IS NULL OR replacement = ?)",
             (original, expected, expected),
         ).rowcount > 0
+        if deleted:
+            target = expected or (row[0] if row else "")
+            database.execute(
+                """
+                INSERT INTO correction_events (
+                    event_type, original, revised, wrong_span, right_span,
+                    app_id, source, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("forget", original, target, original, target, app_id, source, now),
+            )
+        return deleted
+
+
+def observe_teacher_pair(path, wrong_span, right_span, *, app_id="", source="doubao-mac",
+                         asr_provider="", original_text="", revised_text=""):
+    """Record a teacher observation and return distinct-utterance count for (wrong_span, right_span)."""
+    now = time_ns()
+    with _connect(path, write=True) as database:
+        if _is_app_ignored(database, app_id):
+            return 0
+        blocked = database.execute(
+            """
+            SELECT 1 FROM correction_events
+            WHERE wrong_span = ? AND event_type IN ('forget', 'undo')
+            LIMIT 1
+            """,
+            (wrong_span,),
+        ).fetchone()
+        if blocked:
+            return 0
+        dup = database.execute(
+            """
+            SELECT 1 FROM correction_events
+            WHERE event_type = 'teacher_observe' AND wrong_span = ? AND right_span = ? AND original = ?
+            LIMIT 1
+            """,
+            (wrong_span, right_span, original_text or wrong_span),
+        ).fetchone()
+        if dup is None:
+            database.execute(
+                """
+                INSERT INTO correction_events (
+                    event_type, original, revised, wrong_span, right_span,
+                    app_id, source, asr_provider, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("teacher_observe", original_text or wrong_span, revised_text or right_span,
+                 wrong_span, right_span, app_id, source, asr_provider, now),
+            )
+        count, choices = database.execute(
+            """
+            SELECT COUNT(DISTINCT original), COUNT(DISTINCT right_span)
+            FROM correction_events
+            WHERE event_type = 'teacher_observe' AND wrong_span = ?
+            """,
+            (wrong_span,),
+        ).fetchone()
+        return count if choices == 1 else 0
+
+
+def _is_app_ignored(database, app_id):
+    if not app_id or not _has_table(database, "ignored_apps"):
+        return False
+    return database.execute(
+        "SELECT 1 FROM ignored_apps WHERE app_id = ?",
+        (app_id,),
+    ).fetchone() is not None
+
+
+def is_app_history_disabled(path, app_id):
+    if not app_id or not path.is_file():
+        return False
+    with _connect(path) as database:
+        return _is_app_ignored(database, app_id)
+
+
+def set_app_history_enabled(path, app_id, enabled):
+    app_id = app_id.strip()
+    if not app_id:
+        raise ValueError("app_id cannot be empty")
+    with _connect(path, write=True) as database:
+        if enabled:
+            database.execute("DELETE FROM ignored_apps WHERE app_id = ?", (app_id,))
+        else:
+            database.execute(
+                "INSERT OR REPLACE INTO ignored_apps (app_id, disabled_at) VALUES (?, ?)",
+                (app_id, time_ns()),
+            )
+
+
+def delete_app_history(path, app_id):
+    if not app_id or not path.is_file():
+        return 0
+    with _connect(path, write=True) as database:
+        if not _has_table(database, "correction_events"):
+            return 0
+        return database.execute(
+            "DELETE FROM correction_events WHERE app_id = ?",
+            (app_id,),
+        ).rowcount
+
+
+def record_event(path, event_type, original, revised, *, wrong_span="", right_span="",
+                 app_id="", source="manual", asr_provider="", audio_ms=0, decode_ms=0):
+    now = time_ns()
+    with _connect(path, write=True) as database:
+        if _is_app_ignored(database, app_id):
+            return False
+        database.execute(
+            """
+            INSERT INTO correction_events (
+                event_type, original, revised, wrong_span, right_span,
+                app_id, source, asr_provider, audio_ms, decode_ms, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (event_type, original, revised, wrong_span, right_span,
+             app_id, source, asr_provider, int(audio_ms), int(decode_ms), now),
+        )
+        return True
+
+
+def list_events(path, limit=100):
+    if not path.is_file():
+        return []
+    with _connect(path) as database:
+        if not _has_table(database, "correction_events"):
+            return []
+        database.row_factory = sqlite3.Row
+        rows = database.execute(
+            "SELECT * FROM correction_events ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def list_entries(path):
+    if not path.is_file():
+        return []
+    with _connect(path) as database:
+        if not _has_table(database, "personal_entries"):
+            return []
+        database.row_factory = sqlite3.Row
+        rows = database.execute(
+            "SELECT * FROM personal_entries ORDER BY frequency DESC, last_used_at DESC, term"
+        ).fetchall()
+        items = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["aliases"] = json.loads(item.pop("aliases_json", "[]") or "[]")
+            except ValueError:
+                item["aliases"] = []
+            items.append(item)
+        return items
+
+
+def rebuild_from_events(path):
+    """Reconstruct active corrections and personal_entries from immutable events."""
+    if not path.is_file():
+        return {}
+    with _connect(path, write=True) as database:
+        rows = database.execute(
+            "SELECT event_type, wrong_span, right_span, source, created_at "
+            "FROM correction_events ORDER BY id ASC"
+        ).fetchall()
+        database.execute("DELETE FROM corrections")
+        database.execute("DELETE FROM personal_entries")
+        for event_type, wrong_span, right_span, source, created_at in rows:
+            if event_type == "confirm" and wrong_span and right_span:
+                database.execute(
+                    """
+                    INSERT INTO corrections VALUES (?, ?, ?)
+                    ON CONFLICT(original) DO UPDATE SET
+                        replacement = excluded.replacement, confirmed_at = excluded.confirmed_at
+                    """,
+                    (wrong_span, right_span, created_at),
+                )
+                _upsert_entry(database, right_span, wrong_span, source=source or "rebuild", timestamp=created_at)
+            elif event_type == "hotword" and right_span:
+                _upsert_entry(database, right_span, wrong_span, source=source or "rebuild", timestamp=created_at)
+            elif event_type in ("forget", "undo") and wrong_span:
+                database.execute("DELETE FROM corrections WHERE original = ?", (wrong_span,))
+        return dict(database.execute(
+            "SELECT original, replacement FROM corrections ORDER BY confirmed_at DESC, original"
+        ))
+
+
+def export_bundle(path):
+    if not path.is_file():
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "corrections": {},
+            "personal_entries": [],
+            "correction_events": [],
+            "ignored_apps": [],
+        }
+    with _connect(path) as database:
+        corrections = load_corrections(path)
+        entries = list_entries(path)
+        events = list_events(path, limit=10_000)
+        events.reverse()
+        ignored = []
+        if _has_table(database, "ignored_apps"):
+            ignored = [row[0] for row in database.execute("SELECT app_id FROM ignored_apps ORDER BY app_id")]
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "corrections": corrections,
+            "personal_entries": entries,
+            "correction_events": events,
+            "ignored_apps": ignored,
+        }
+
+
+def import_bundle(path, bundle, *, replace=False):
+    if not isinstance(bundle, dict):
+        raise ValueError("Bundle must be a JSON object")
+    with _connect(path, write=True) as database:
+        if replace:
+            database.execute("DELETE FROM corrections")
+            database.execute("DELETE FROM personal_entries")
+            database.execute("DELETE FROM correction_events")
+            database.execute("DELETE FROM ignored_apps")
+        now = time_ns()
+        for app_id in bundle.get("ignored_apps", ()):
+            if isinstance(app_id, str) and app_id.strip():
+                database.execute(
+                    "INSERT OR REPLACE INTO ignored_apps (app_id, disabled_at) VALUES (?, ?)",
+                    (app_id.strip(), now),
+                )
+        events = bundle.get("correction_events", ())
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            database.execute(
+                """
+                INSERT INTO correction_events (
+                    event_type, original, revised, wrong_span, right_span,
+                    app_id, source, asr_provider, audio_ms, decode_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(event.get("event_type", "confirm")),
+                    str(event.get("original", "")),
+                    str(event.get("revised", "")),
+                    str(event.get("wrong_span", "")),
+                    str(event.get("right_span", "")),
+                    str(event.get("app_id", "")),
+                    str(event.get("source", "import")),
+                    str(event.get("asr_provider", "")),
+                    int(event.get("audio_ms", 0) or 0),
+                    int(event.get("decode_ms", 0) or 0),
+                    int(event.get("created_at", now) or now),
+                ),
+            )
+        corrections = bundle.get("corrections", {})
+        if isinstance(corrections, dict):
+            for original, replacement in corrections.items():
+                if isinstance(original, str) and isinstance(replacement, str) and original and replacement:
+                    database.execute(
+                        """
+                        INSERT INTO corrections VALUES (?, ?, ?)
+                        ON CONFLICT(original) DO UPDATE SET
+                            replacement = excluded.replacement, confirmed_at = excluded.confirmed_at
+                        """,
+                        (original, replacement, now),
+                    )
+                    _upsert_entry(database, replacement, original, source="import", timestamp=now)
 
 
 def pronunciation(word):

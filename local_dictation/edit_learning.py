@@ -1,5 +1,6 @@
 """Recognize a possible ASR correction inside one verified recent dictation."""
 
+from difflib import SequenceMatcher
 from os.path import commonprefix
 import re
 
@@ -8,7 +9,12 @@ from .lexicon import pronunciation
 
 _HAN = re.compile(r"[\u3400-\u9fff]+")
 _MEANING_WORDS = re.compile(r"[0-9零〇一二三四五六七八九十百千万亿两幺不没未无]")
-_LATIN_TERM = re.compile(r"[A-Za-z][A-Za-z.-]{1,23}")
+_PARTICLE_EDGE = frozenset("的得地着了过吗呢吧啊呀哦嗯嘛")
+_FUNCTION_CHARS = _PARTICLE_EDGE | frozenset(
+    "我你他它她这那在再也都是有和与及或把被将从向为就才又却之其此每各该谁啥怎哪么还并即若虽但而因故且既"
+)
+_LATIN_TERM = re.compile(r"[A-Za-z][A-Za-z0-9.+-]{1,23}")
+_PUNCT_SPACE = re.compile(r"[\s\.,!?;:\"'`~\-—_()（）【】\[\]{}<>《》、。，！？；：“”‘’]+")
 _TRANSCRIPT_ALIASES = {"瑞迪斯": "redis", "瑞迪思": "redis"}
 
 
@@ -17,8 +23,8 @@ def correction_candidate(original, revised, known_pronunciations):
         return None
     prefix = len(commonprefix((original, revised)))
     tail = len(commonprefix((original[prefix:][::-1], revised[prefix:][::-1])))
-    wrong = original[prefix:len(original) - tail]
-    right = revised[prefix:len(revised) - tail]
+    wrong = original[prefix:len(original) - tail].strip()
+    right = revised[prefix:len(revised) - tail].strip()
     if not wrong or not right or max(len(wrong), len(right)) > 24 or not _HAN.fullmatch(wrong):
         return None
     if _MEANING_WORDS.search(wrong + right):
@@ -32,3 +38,176 @@ def correction_candidate(original, revised, known_pronunciations):
     ):
         return wrong, right
     return None
+
+
+def _pinyin_similarity(wrong: str, right: str) -> float:
+    p1 = "".join(pronunciation(wrong))
+    p2 = "".join(pronunciation(right))
+    if not p1 or not p2:
+        return 0.0
+    return SequenceMatcher(None, p1, p2).ratio()
+
+
+def _min_syllable_similarity(wrong: str, right: str) -> float:
+    s1 = pronunciation(wrong)
+    s2 = pronunciation(right)
+    if not s1 or len(s1) != len(s2):
+        return 0.0
+    return min(SequenceMatcher(None, a, b).ratio() for a, b in zip(s1, s2))
+
+
+def _merged_teacher_diffs(baseline: str, teacher: str) -> tuple[str, str, list[tuple[int, int, int, int]]]:
+    if not baseline or not teacher or baseline == teacher:
+        return "", "", []
+    clean_a = _PUNCT_SPACE.sub("", baseline)
+    clean_b = _PUNCT_SPACE.sub("", teacher)
+    if not clean_a or not clean_b or clean_a == clean_b:
+        return "", "", []
+    matcher = SequenceMatcher(None, clean_a, clean_b)
+    opcodes = [op for op in matcher.get_opcodes() if op[0] != "equal"]
+    if not opcodes:
+        return "", "", []
+    merged: list[list[int]] = []
+    for _, i1, i2, j1, j2 in opcodes:
+        if merged and i1 - merged[-1][1] <= 2 and j1 - merged[-1][3] <= 2:
+            merged[-1][1] = i2
+            merged[-1][3] = j2
+        else:
+            merged.append([i1, i2, j1, j2])
+    return clean_a, clean_b, [(a, b, c, d) for a, b, c, d in merged]
+
+
+def _is_content_han(ch: str) -> bool:
+    return bool(_HAN.fullmatch(ch)) and ch not in _FUNCTION_CHARS and not _MEANING_WORDS.search(ch)
+
+
+def _expand_context_phrase(
+    clean_a: str,
+    clean_b: str,
+    i1: int,
+    i2: int,
+    j1: int,
+    j2: int,
+) -> tuple[str, str]:
+    """Expand a 2-char diff with up to 2 adjacent matching content Han chars to avoid ambiguity."""
+    left = 0
+    while (
+        left < 2
+        and i1 - left - 1 >= 0
+        and j1 - left - 1 >= 0
+        and clean_a[i1 - left - 1] == clean_b[j1 - left - 1]
+        and _is_content_han(clean_a[i1 - left - 1])
+    ):
+        left += 1
+    right = 0
+    while (
+        right < 2
+        and i2 + right < len(clean_a)
+        and j2 + right < len(clean_b)
+        and clean_a[i2 + right] == clean_b[j2 + right]
+        and _is_content_han(clean_a[i2 + right])
+    ):
+        right += 1
+    # Prefer a full 2-char suffix or 2-char prefix (4 chars total) over taking 1 char on each side.
+    if right >= 2:
+        use_left, use_right = 0, 2
+    elif left >= 2:
+        use_left, use_right = 2, 0
+    elif right >= 1:
+        use_left, use_right = 0, right
+    else:
+        use_left, use_right = left, 0
+    return clean_a[i1 - use_left:i2 + use_right], clean_b[j1 - use_left:j2 + use_right]
+
+
+def extract_teacher_hotwords(
+    baseline: str,
+    teacher: str,
+    *,
+    protected_terms: set[str] | frozenset[str] = (),
+) -> list[tuple[str, str]]:
+    """Extract safe hotword candidates (English terms and near-homophone Chinese words) from a teacher diff."""
+    clean_a, clean_b, merged = _merged_teacher_diffs(baseline, teacher)
+    if not merged:
+        return []
+
+    results: list[tuple[str, str]] = []
+    seen_terms: set[str] = set()
+    protected = {t for t in protected_terms if t}
+    for i1, i2, j1, j2 in merged:
+        wrong = clean_a[i1:i2]
+        right = clean_b[j1:j2]
+        if not wrong or not right or len(right) > 24 or len(wrong) > 24:
+            continue
+        if any(term in wrong for term in protected):
+            continue
+        if wrong.casefold() == right.casefold():
+            continue
+        if _LATIN_TERM.fullmatch(right):
+            if (j1 > 0 and clean_b[j1 - 1].isascii() and clean_b[j1 - 1].isalpha()) or (
+                j2 < len(clean_b) and clean_b[j2].isascii() and clean_b[j2].isalpha()
+            ):
+                continue
+            key = right.casefold()
+            if key not in seen_terms:
+                seen_terms.add(key)
+                results.append((wrong, right))
+            continue
+        if _HAN.fullmatch(right) and _HAN.fullmatch(wrong):
+            if not (2 <= len(right) <= 8) or abs(len(wrong) - len(right)) > 1:
+                continue
+            if right[0] in _PARTICLE_EDGE or right[-1] in _PARTICLE_EDGE:
+                continue
+            if _MEANING_WORDS.search(wrong + right):
+                continue
+            if _pinyin_similarity(wrong, right) >= 0.68:
+                if right not in seen_terms:
+                    seen_terms.add(right)
+                    results.append((wrong, right))
+    return results
+
+
+def extract_teacher_safe_corrections(
+    baseline: str,
+    teacher: str,
+    *,
+    protected_terms: set[str] | frozenset[str] = (),
+) -> list[tuple[str, str]]:
+    """Extract near-sound phrases with a shared context anchor for repeated observation."""
+    clean_a, clean_b, merged = _merged_teacher_diffs(baseline, teacher)
+    if not merged:
+        return []
+
+    results: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    protected = {t for t in protected_terms if t}
+    for i1, i2, j1, j2 in merged:
+        wrong = clean_a[i1:i2]
+        right = clean_b[j1:j2]
+        if not wrong or not right or wrong == right or len(wrong) != len(right):
+            continue
+        if not (2 <= len(wrong) <= 6) or not _HAN.fullmatch(wrong) or not _HAN.fullmatch(right):
+            continue
+        if any(term in wrong for term in protected):
+            continue
+        if _MEANING_WORDS.search(wrong + right):
+            continue
+        if wrong[0] in _FUNCTION_CHARS or wrong[-1] in _FUNCTION_CHARS:
+            continue
+        if right[0] in _FUNCTION_CHARS or right[-1] in _FUNCTION_CHARS:
+            continue
+
+        cand_wrong, cand_right = _expand_context_phrase(clean_a, clean_b, i1, i2, j1, j2)
+        if not len(wrong) < len(cand_wrong) <= 8:
+            continue
+        if cand_wrong not in baseline or cand_right not in teacher:
+            continue
+        if any(term in cand_wrong for term in protected):
+            continue
+        # Score only the changed syllables, excluding the shared context.
+        if _min_syllable_similarity(wrong, right) < 2 / 3:
+            continue
+        if cand_wrong not in seen:
+            seen.add(cand_wrong)
+            results.append((cand_wrong, cand_right))
+    return results

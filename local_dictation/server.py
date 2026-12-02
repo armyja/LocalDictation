@@ -1,0 +1,1230 @@
+"""OpenAI-compatible personal speech gateway and correction feedback HTTP server."""
+
+import base64
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+from email.parser import BytesParser
+from email.policy import default as email_default_policy
+import hashlib
+import html
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from os.path import commonprefix
+from pathlib import Path
+import re
+import struct
+import sys
+from threading import Lock
+from time import perf_counter, time_ns
+from typing import Callable
+from urllib.parse import parse_qs, urlparse
+
+from . import doubao_bridge, edit_learning, lexicon, utterances
+from .core import Dictation, SAMPLE_RATE
+from .personalization import Personalization
+from .phonetic import PhoneticIndex
+from .provider import AsrProvider, decode_wav_bytes
+from .settings import SettingsWatcher
+from .smart_correct import LlmConfig, smart_correct
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_OUTER_PUNCT = " \t\r\n。，！？；：、,.!?;:\"“”'‘’（）()"
+_HAN_CHAR = re.compile(r"[\u3400-\u9fff]")
+_PHRASE_BOUNDARY_HAN = frozenset("的了着过在是我你他她它们这那和与及把被给用说打去来有没不很也都要会能想看听做")
+
+
+def _span_diff(original: str, revised: str) -> tuple[str, str]:
+    prefix = len(commonprefix((original, revised)))
+    tail = len(commonprefix((original[prefix:][::-1], revised[prefix:][::-1])))
+    wrong = original[prefix : len(original) - tail].strip()
+    right = revised[prefix : len(revised) - tail].strip()
+    return wrong, right
+
+
+def _expand_single_han_phrase(
+    original: str,
+    revised: str,
+    span_wrong: str,
+    span_right: str,
+) -> tuple[str, str]:
+    """Expand a 1-char Han replacement inside an explicit correction to its enclosing name/term."""
+    if len(span_wrong) != 1 or len(span_right) != 1:
+        return span_wrong, span_right
+    if not (_HAN_CHAR.fullmatch(span_wrong) and _HAN_CHAR.fullmatch(span_right)):
+        return span_wrong, span_right
+    if span_wrong in "他她它" and span_right in "他她它":
+        return span_wrong, span_right
+
+    clean_orig = original.strip(_OUTER_PUNCT)
+    clean_rev = revised.strip(_OUTER_PUNCT)
+    if len(clean_orig) != len(clean_rev) or not (2 <= len(clean_orig) <= 64):
+        return span_wrong, span_right
+    diffs = [i for i, (a, b) in enumerate(zip(clean_orig, clean_rev)) if a != b]
+    if len(diffs) != 1:
+        return span_wrong, span_right
+    if len(clean_orig) <= 6 and all(_HAN_CHAR.fullmatch(c) for c in clean_orig):
+        return clean_orig, clean_rev
+
+    idx = diffs[0]
+    left = idx
+    while left > 0 and idx - left < 2:
+        ch = clean_orig[left - 1]
+        if not _HAN_CHAR.fullmatch(ch) or ch in _PHRASE_BOUNDARY_HAN:
+            break
+        left -= 1
+    right = idx + 1
+    while right < len(clean_orig) and right - left < 4:
+        ch = clean_orig[right]
+        if not _HAN_CHAR.fullmatch(ch) or ch in _PHRASE_BOUNDARY_HAN:
+            break
+        right += 1
+    if right - left >= 2:
+        return clean_orig[left:right], clean_rev[left:right]
+    return span_wrong, span_right
+
+
+DEFAULT_SERVER_HOST = "127.0.0.1"
+DEFAULT_SERVER_PORT = 8765
+MAX_AUDIO_BYTES = 25 * 1024 * 1024
+MAX_JSON_BYTES = 32 * 1024 * 1024
+
+
+def parse_multipart_form(content_type: str, body: bytes) -> tuple[dict[str, str], dict[str, bytes]]:
+    """Parse multipart/form-data without deprecated cgi using stdlib email parser."""
+    if "multipart/form-data" not in content_type.lower():
+        raise ValueError("Expected multipart/form-data Content-Type.")
+    header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+    message = BytesParser(policy=email_default_policy).parsebytes(header + body)
+    if not message.is_multipart():
+        raise ValueError("Malformed multipart/form-data body.")
+    fields: dict[str, str] = {}
+    files: dict[str, bytes] = {}
+    for part in message.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        payload = part.get_payload(decode=True)
+        if payload is None:
+            payload = b""
+        filename = part.get_filename()
+        if filename is not None:
+            files[name] = payload
+        else:
+            fields[name] = payload.decode("utf-8", errors="replace")
+    return fields, files
+
+
+@dataclass
+class GatewayRuntime:
+    """Shared thread-safe runtime holding ASR provider, personalization, and SQLite lexicon."""
+
+    provider: AsrProvider
+    settings_path: Path
+    profile_factory: Callable[[Path], Personalization] = Personalization
+    api_key: str = ""
+    llm_config: LlmConfig | None = None
+    save_audio: bool = True
+    utterance_dir: Path | None = None
+    max_audio_mb: int = 500
+    live_doubao: bool = False
+
+    def __post_init__(self) -> None:
+        self._lock = Lock()
+        self._live_lock = Lock()
+        self._live_sessions: dict[str, doubao_bridge.DoubaoLiveSession] = {}
+        self.profile = self.profile_factory(self.settings_path)
+        self._watcher = SettingsWatcher(self.settings_path, self.profile.lexicon_path)
+
+    def start_live_doubao(self) -> doubao_bridge.DoubaoLiveSession | None:
+        if not self.live_doubao or sys.platform != "darwin":
+            return None
+        session = doubao_bridge.DoubaoLiveSession(
+            lock_path=self.settings_path.parent / "doubao-replay.lock",
+        )
+        return session if session.start() else None
+
+    def finish_live_doubao(
+        self,
+        session: doubao_bridge.DoubaoLiveSession | None,
+        utt_id: str,
+    ) -> None:
+        if session is None:
+            return
+        if not utt_id:
+            session.cancel()
+            return
+        with self._live_lock:
+            self._live_sessions[utt_id] = session
+
+        def _on_final(target_id: str, teacher_text: str, since_finish_ms: int) -> None:
+            try:
+                self.label_utterance(
+                    target_id,
+                    {
+                        "teacher_text": teacher_text,
+                        "teacher_source": "doubao-mac",
+                        "auto_learn": True,
+                    },
+                )
+                print(
+                    f"[doubao-live] utt={target_id[:8]} since_finish_ms={since_finish_ms} text={teacher_text}",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[doubao-live] label error for {target_id[:8]}: {exc}", flush=True)
+            finally:
+                with self._live_lock:
+                    self._live_sessions.pop(target_id, None)
+
+        session.finish(utt_id, on_final=_on_final)
+
+    def _reload_if_needed(self) -> None:
+        if self._watcher.changed():
+            self.profile = self.profile_factory(self.settings_path)
+
+    def authorize(self, headers) -> bool:
+        if not self.api_key:
+            return True
+        auth = headers.get("Authorization", "")
+        if auth.startswith("Bearer ") and auth[7:].strip() == self.api_key:
+            return True
+        if headers.get("api-key", "").strip() == self.api_key:
+            return True
+        return False
+
+    def health(self) -> dict:
+        with self._lock:
+            self._reload_if_needed()
+            caps = self.provider.capabilities
+            return {
+                "ok": True,
+                "provider": self.provider.name,
+                "model": self.provider.model_id,
+                "capabilities": {
+                    "streaming": caps.streaming,
+                    "dynamic_hotwords": caps.dynamic_hotwords,
+                },
+                "learning_enabled": self.profile.learning_enabled,
+                "learned_count": len(self.profile.learned),
+                "corrections_count": len(self.profile.corrections),
+            }
+
+    def _utterance_paths(self) -> tuple[Path, Path]:
+        return (
+            utterances.utterance_db_path(self.settings_path),
+            utterances.utterance_audio_root(self.settings_path, self.utterance_dir),
+        )
+
+    def record_utterance(
+        self,
+        *,
+        pcm: bytes,
+        raw_text: str,
+        final_text: str,
+        app_id: str = "",
+        asr_provider: str = "",
+        asr_model: str = "",
+        hotword_count: int = 0,
+        audio_ms: int = 0,
+        decode_ms: int = 0,
+    ) -> str:
+        if not raw_text and not final_text:
+            return ""
+        with self._lock:
+            self._reload_if_needed()
+            profile = self.profile
+            if not profile.learning_enabled or lexicon.is_app_history_disabled(profile.lexicon_path, app_id):
+                return ""
+            db_path, audio_root = self._utterance_paths()
+            save_audio = self.save_audio
+            max_audio_mb = self.max_audio_mb
+        return utterances.save_utterance(
+            db_path,
+            audio_root,
+            pcm=pcm,
+            raw_text=raw_text,
+            final_text=final_text,
+            app_id=app_id,
+            provider=asr_provider or self.provider.name,
+            model=asr_model or self.provider.model_id,
+            hotword_count=hotword_count,
+            audio_ms=audio_ms,
+            decode_ms=decode_ms,
+            save_audio=save_audio,
+            max_audio_mb=max_audio_mb,
+        )
+
+    def transcribe_wav(
+        self,
+        wav_bytes: bytes,
+        *,
+        language: str = "zh",
+        context: str = "",
+        app_id: str = "",
+    ) -> dict:
+        pcm, duration = decode_wav_bytes(wav_bytes)
+        with self._lock:
+            self._reload_if_needed()
+            profile = self.profile
+            hotwords = profile.session_terms(context)
+        transcript = self.provider.transcribe_pcm(pcm, hotwords=hotwords, language=language)
+        raw_text = transcript.text
+        final_text = profile.format(raw_text, final=True)
+        audio_ms = round(duration * 1000)
+        decode_ms = round(transcript.decode_seconds * 1000)
+        if profile.learning_enabled and raw_text:
+            lexicon.record_event(
+                profile.lexicon_path,
+                "transcribe",
+                raw_text,
+                final_text,
+                app_id=app_id,
+                source="gateway",
+                asr_provider=transcript.provider_name or self.provider.name,
+                audio_ms=audio_ms,
+                decode_ms=decode_ms,
+            )
+        utt_id = self.record_utterance(
+            pcm=pcm,
+            raw_text=raw_text,
+            final_text=final_text,
+            app_id=app_id,
+            asr_provider=transcript.provider_name or self.provider.name,
+            asr_model=transcript.model_id or self.provider.model_id,
+            hotword_count=transcript.hotword_count,
+            audio_ms=audio_ms,
+            decode_ms=decode_ms,
+        )
+        return {
+            "utterance_id": utt_id,
+            "text": final_text,
+            "raw_text": raw_text,
+            "provider": transcript.provider_name or self.provider.name,
+            "model": transcript.model_id or self.provider.model_id,
+            "hotwords": transcript.hotword_count,
+            "audio_s": round(transcript.audio_seconds, 3),
+            "decode_ms": round(transcript.decode_seconds * 1000, 1),
+        }
+
+    def submit_correction(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("Correction payload must be a JSON object.")
+        original = str(payload.get("original", "")).strip()
+        revised = str(payload.get("revised", "")).strip()
+        wrong = str(payload.get("wrong", "")).strip()
+        right = str(payload.get("right", "")).strip()
+        app_id = str(payload.get("app_id", "")).strip()
+        source = str(payload.get("source", "api")).strip() or "api"
+        asr_provider = str(payload.get("asr_provider", self.provider.name)).strip()
+        confirm = bool(payload.get("confirm", True))
+        force = bool(payload.get("force", False))
+        utterance_id = str(payload.get("utterance_id", "")).strip()
+
+        with self._lock:
+            self._reload_if_needed()
+            if not self.profile.learning_enabled:
+                raise ValueError("本地学习已暂停")
+
+            if wrong and right and " / " in wrong and " / " in right:
+                wrong_parts = [p.strip() for p in wrong.split(" / ") if p.strip()]
+                right_parts = [p.strip() for p in right.split(" / ") if p.strip()]
+                if wrong_parts and len(wrong_parts) == len(right_parts):
+                    learned_items = []
+                    for w_part, r_part in zip(wrong_parts, right_parts):
+                        if confirm:
+                            self.profile.remember(
+                                w_part,
+                                r_part,
+                                app_id=app_id,
+                                source=source,
+                                asr_provider=asr_provider,
+                                original_text=original,
+                                revised_text=revised,
+                            )
+                        learned_items.append({"original": w_part, "replacement": r_part})
+                    if confirm and original and revised:
+                        db_path, _ = self._utterance_paths()
+                        try:
+                            utterances.attach_correction_to_recent_utterance(
+                                db_path, original, revised, utterance_id=utterance_id
+                            )
+                        except OSError:
+                            pass
+                    return {
+                        "ok": True,
+                        "learned": learned_items[0],
+                        "learned_all": learned_items,
+                        "status": "explicit_multi_pair" if confirm else "observed",
+                        "learned_count": len(self.profile.learned),
+                    }
+            if wrong and right:
+                candidate = (wrong, right)
+                reason = "explicit_pair"
+            elif original and revised:
+                candidate = edit_learning.correction_candidate(
+                    original, revised, self.profile.pronunciations
+                )
+                reason = "pronunciation_diff" if candidate else "ignored_semantic_or_unrelated"
+                if candidate is None and force and original != revised:
+                    span_wrong, span_right = _span_diff(original, revised)
+                    if span_wrong and span_right and max(len(span_wrong), len(span_right)) <= 64:
+                        candidate = (span_wrong, span_right)
+                        reason = "forced_diff"
+            else:
+                raise ValueError("Provide either (wrong, right) or (original, revised).")
+
+            if candidate is None:
+                lexicon.record_event(
+                    self.profile.lexicon_path,
+                    "ignored_rewrite",
+                    original,
+                    revised,
+                    app_id=app_id,
+                    source=source,
+                    asr_provider=asr_provider,
+                )
+                if original and revised and original != revised:
+                    db_path, _ = self._utterance_paths()
+                    try:
+                        utterances.attach_correction_to_recent_utterance(
+                            db_path, original, revised, utterance_id=utterance_id
+                        )
+                    except OSError:
+                        pass
+                return {"ok": True, "learned": None, "status": reason}
+
+            span_wrong, span_right = candidate
+            if confirm and original and revised:
+                span_wrong, span_right = _expand_single_han_phrase(
+                    original, revised, span_wrong, span_right
+                )
+            if not confirm:
+                lexicon.record_event(
+                    self.profile.lexicon_path,
+                    "observe",
+                    original or span_wrong,
+                    revised or span_right,
+                    wrong_span=span_wrong,
+                    right_span=span_right,
+                    app_id=app_id,
+                    source=source,
+                    asr_provider=asr_provider,
+                )
+                return {
+                    "ok": True,
+                    "learned": None,
+                    "candidate": {"original": span_wrong, "replacement": span_right},
+                    "status": "observed",
+                }
+
+            self.profile.remember(
+                span_wrong,
+                span_right,
+                app_id=app_id,
+                source=source,
+                asr_provider=asr_provider,
+                original_text=original,
+                revised_text=revised,
+            )
+            if original and revised:
+                db_path, _ = self._utterance_paths()
+                try:
+                    utterances.attach_correction_to_recent_utterance(
+                        db_path, original, revised, utterance_id=utterance_id
+                    )
+                except OSError:
+                    pass
+            return {
+                "ok": True,
+                "learned": {"original": span_wrong, "replacement": span_right},
+                "status": reason,
+                "learned_count": len(self.profile.learned),
+            }
+
+    def list_utterances(self, *, status: str = "", error_category: str = "", limit: int = 50) -> dict:
+        db_path, _ = self._utterance_paths()
+        items = utterances.list_utterances(
+            db_path, status=status, error_category=error_category, limit=limit
+        )
+        return {"utterances": items, "count": len(items)}
+
+    def get_utterance_stats(self) -> dict:
+        db_path, _ = self._utterance_paths()
+        return utterances.utterance_stats(db_path)
+
+    def get_utterance_audio_bytes(self, utt_id: str) -> bytes:
+        db_path, audio_root = self._utterance_paths()
+        item = utterances.get_utterance(db_path, utt_id)
+        if item is None or not item["audio_relpath"]:
+            raise FileNotFoundError(f"Audio not found for utterance: {utt_id}")
+        target = audio_root / item["audio_relpath"]
+        if not target.is_file():
+            raise FileNotFoundError(f"Audio file missing on disk: {utt_id}")
+        return target.read_bytes()
+
+    def label_utterance(self, utt_id: str, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("Label payload must be a JSON object.")
+        db_path, _ = self._utterance_paths()
+        revised = payload.get("revised_text")
+        teacher = payload.get("teacher_text")
+        teacher_source = str(payload.get("teacher_source", "manual")).strip() or "manual"
+        updated = utterances.label_utterance(
+            db_path,
+            utt_id,
+            revised_text=None if revised is None else str(revised),
+            teacher_text=None if teacher is None else str(teacher),
+            teacher_source=teacher_source,
+        )
+        auto_learn = bool(payload.get("auto_learn", False))
+        learn_result = None
+        baseline = updated["final_text"] or updated["raw_text"]
+        target = str(revised if revised is not None else (teacher or "")).strip()
+        if auto_learn and baseline and target and baseline != target:
+            if revised is not None:
+                learn_result = self.submit_correction(
+                    {
+                        "original": baseline,
+                        "revised": target,
+                        "utterance_id": utt_id,
+                        "source": teacher_source,
+                        "confirm": True,
+                        "force": False,
+                    }
+                )
+            else:
+                with self._lock:
+                    self._reload_if_needed()
+                    profile = self.profile
+                    protected = set(profile.corrections) | set(profile.corrections.values())
+                    evidence = {
+                        "app_id": updated.get("app_id", ""),
+                        "source": teacher_source,
+                        "asr_provider": updated.get("provider", ""),
+                        "original_text": baseline,
+                        "revised_text": target,
+                    }
+                    added = []
+                    promoted = []
+                    if profile.learning_enabled and not lexicon.is_app_history_disabled(
+                        profile.lexicon_path, evidence["app_id"]
+                    ):
+                        for wrong_span, term in edit_learning.extract_teacher_hotwords(
+                            baseline, target, protected_terms=protected
+                        ):
+                            try:
+                                profile.remember_hotword(term, alias=wrong_span, **evidence)
+                            except ValueError:
+                                continue
+                            added.append({"alias": wrong_span, "term": term})
+                        if teacher_source == "doubao-mac" and not updated["revised_text"]:
+                            for wrong, right in edit_learning.extract_teacher_safe_corrections(
+                                baseline, target, protected_terms=protected
+                            ):
+                                count = lexicon.observe_teacher_pair(
+                                    profile.lexicon_path, wrong, right, **evidence
+                                )
+                                if count >= 2:
+                                    profile.remember(wrong, right, **evidence)
+                                    promoted.append({"original": wrong, "replacement": right})
+                learn_result = {
+                    "ok": True,
+                    "mode": "hotwords",
+                    "learned": None,
+                    "learned_hotwords": added,
+                    "learned_corrections": promoted,
+                    "hotwords_count": len(self.profile.learned_hotwords),
+                }
+        return {"ok": True, "utterance": updated, "learn_result": learn_result}
+
+    def suggest(self, payload: dict) -> dict:
+        word = str(payload.get("word", "")).strip()
+        context = str(payload.get("context", "")).strip()
+        with self._lock:
+            self._reload_if_needed()
+            if not word:
+                return {"word": "", "suggestions": [], "formatted": ""}
+            suggestions = list(self.profile.suggestions(word, context))
+            formatted = self.profile.format(word, final=False)
+            if formatted and formatted != word and formatted not in suggestions:
+                suggestions.insert(0, formatted)
+            index = PhoneticIndex(learned=dict(self.profile.learned))
+            for hit in index.suggest_for_word(word, min_score=0.72, limit=5):
+                if hit.replacement not in suggestions:
+                    suggestions.append(hit.replacement)
+            if len(word) >= 2:
+                for hit in index.scan_sentence(word, min_score=0.78, limit=5):
+                    revised = word.replace(hit.wrong_span, hit.replacement, 1)
+                    if revised != word and revised not in suggestions:
+                        suggestions.append(revised)
+            return {"word": word, "suggestions": suggestions[:8], "formatted": formatted}
+
+    def ai_correct(self, payload: dict) -> dict:
+        original = str(payload.get("original") or payload.get("text") or "").strip()
+        hint = str(payload.get("hint") or payload.get("context") or "").strip()
+        if not original:
+            raise ValueError("'original' is required.")
+        with self._lock:
+            self._reload_if_needed()
+            learned = dict(self.profile.learned)
+            manual_terms = tuple(self.profile.manual_corrections.values())
+        index = PhoneticIndex(extra_terms=manual_terms, learned=learned)
+        return smart_correct(original, hint=hint, phonetic_index=index, llm_config=self.llm_config)
+
+    @staticmethod
+    def _strip_punct(text: str) -> str:
+        return re.sub(r"[\s。，！？；：、,.!?;:\"'`~\-—_()（）【】]+", "", text or "")
+
+    @staticmethod
+    def _align_teacher_slice(query_text: str, full_baseline: str, full_teacher: str) -> str:
+        if not query_text or not full_teacher:
+            return ""
+        if GatewayRuntime._strip_punct(query_text) == GatewayRuntime._strip_punct(full_baseline):
+            return full_teacher
+        pos = full_baseline.find(query_text)
+        if pos < 0:
+            return full_teacher
+        end = pos + len(query_text)
+        matcher = SequenceMatcher(None, full_baseline, full_teacher)
+        mapped_start: int | None = None
+        mapped_end: int | None = None
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if i2 < pos or i1 > end:
+                continue
+            if tag == "equal":
+                s_off = max(0, pos - i1)
+                e_off = min(i2 - i1, end - i1)
+                cand_s = j1 + s_off
+                cand_e = j1 + e_off
+            else:
+                cand_s = j1
+                cand_e = j2
+            mapped_start = cand_s if mapped_start is None else min(mapped_start, cand_s)
+            mapped_end = cand_e if mapped_end is None else max(mapped_end, cand_e)
+        if mapped_start is None or mapped_end is None or mapped_end <= mapped_start:
+            return full_teacher
+        sliced = full_teacher[mapped_start:mapped_end].strip()
+        if not query_text[0] in _OUTER_PUNCT:
+            sliced = sliced.lstrip(_OUTER_PUNCT)
+        if not query_text[-1] in _OUTER_PUNCT:
+            sliced = sliced.rstrip(_OUTER_PUNCT)
+        return sliced.strip() or full_teacher
+
+    def _find_matching_utterance(self, db_path: Path, text: str, utterance_id: str = "") -> dict | None:
+        if utterance_id:
+            item = utterances.get_utterance(db_path, utterance_id)
+            if item is not None:
+                return item
+        clean_query = self._strip_punct(text)
+        if not clean_query:
+            return None
+        recent = utterances.list_utterances(db_path, limit=80)
+        cutoff_ns = time_ns() - 2 * 3600 * 1_000_000_000
+        for item in recent:
+            if int(item.get("created_at", 0) or 0) < cutoff_ns:
+                continue
+            base = item.get("final_text") or item.get("raw_text") or ""
+            if clean_query == self._strip_punct(base) or clean_query == self._strip_punct(item.get("teacher_text") or ""):
+                return item
+        for item in recent:
+            if int(item.get("created_at", 0) or 0) < cutoff_ns:
+                continue
+            base = item.get("final_text") or item.get("raw_text") or ""
+            clean_base = self._strip_punct(base)
+            if clean_query in clean_base or (len(clean_base) >= 4 and clean_base in clean_query):
+                return item
+        return None
+
+    def instant_candidates(self, payload: dict) -> dict:
+        """Return immediate candidates from cached/live Doubao teacher + phonetic/Wiki correction."""
+        original = str(payload.get("text") or payload.get("original") or "").strip()
+        context = str(payload.get("context") or payload.get("hint") or "").strip()
+        utterance_id = str(payload.get("utterance_id") or "").strip()
+        run_doubao = bool(payload.get("run_doubao", False))
+        run_wiki = bool(payload.get("run_wiki", True))
+        if not original:
+            return {
+                "ok": True,
+                "original": "",
+                "utterance_id": "",
+                "doubao_text": "",
+                "doubao_status": "empty",
+                "candidates": [],
+            }
+
+        db_path, audio_root = self._utterance_paths()
+        matched = self._find_matching_utterance(db_path, original, utterance_id=utterance_id)
+        matched_id = matched["id"] if matched else ""
+        teacher_text = (matched.get("teacher_text") or "").strip() if matched else ""
+        doubao_status = "none"
+
+        if matched and teacher_text:
+            doubao_status = "cached"
+        elif matched and matched.get("has_audio"):
+            with self._live_lock:
+                inflight = self._live_sessions.get(matched_id)
+            if inflight is not None:
+                inflight.done_event.wait(timeout=9.0 if run_doubao else 2.5)
+                refreshed = utterances.get_utterance(db_path, matched_id)
+                if refreshed and (refreshed.get("teacher_text") or "").strip():
+                    matched = refreshed
+                    teacher_text = refreshed["teacher_text"].strip()
+                    doubao_status = "live"
+                elif inflight.final_text:
+                    teacher_text = inflight.final_text
+                    doubao_status = "live"
+            lock_path = self.settings_path.parent / "doubao-replay.lock"
+            if teacher_text:
+                pass
+            elif run_doubao and int(matched.get("audio_ms", 0) or 0) <= 20_000:
+                audio_path = audio_root / matched["audio_relpath"]
+                if audio_path.is_file():
+                    live_text, status = doubao_bridge.replay_wav_with_doubao(
+                        audio_path.read_bytes(),
+                        utt_id=matched_id,
+                        lock_path=lock_path,
+                        idle_abort=False,
+                        min_idle_s=0.0,
+                        wait_lock_seconds=4.0,
+                    )
+                    if live_text:
+                        teacher_text = live_text
+                        doubao_status = "live"
+                        self.label_utterance(
+                            matched_id,
+                            {
+                                "teacher_text": live_text,
+                                "teacher_source": "doubao-mac",
+                                "auto_learn": True,
+                            },
+                        )
+                    else:
+                        doubao_status = status
+            else:
+                doubao_status = "pending"
+
+        candidates: list[dict] = []
+        seen: set[str] = {original}
+
+        def _add_candidate(revised: str, *, wrong: str = "", right: str = "", reason: str) -> None:
+            clean = revised.strip()
+            if not clean or clean in seen:
+                return
+            seen.add(clean)
+            candidates.append(
+                {
+                    "revised": clean,
+                    "wrong": wrong,
+                    "right": right,
+                    "reason": reason,
+                }
+            )
+
+        if matched and teacher_text:
+            full_base = matched.get("final_text") or matched.get("raw_text") or original
+            aligned = self._align_teacher_slice(original, full_base, teacher_text)
+            if aligned and aligned != original:
+                span_w, span_r = _span_diff(original, aligned)
+                _add_candidate(aligned, wrong=span_w, right=span_r, reason="豆包对照")
+            if teacher_text != original and teacher_text != aligned:
+                _add_candidate(teacher_text, reason="豆包整句")
+
+        sug = self.suggest({"word": original, "context": context})
+        for item in sug.get("suggestions", ()):
+            _add_candidate(str(item), reason="个人词库")
+
+        if run_wiki:
+            with self._lock:
+                self._reload_if_needed()
+                learned = dict(self.profile.learned)
+                manual_terms = tuple(self.profile.manual_corrections.values())
+            index = PhoneticIndex(extra_terms=manual_terms, learned=learned)
+            smart = smart_correct(original, hint=context, phonetic_index=index, llm_config=self.llm_config)
+            for item in smart.get("candidates", ()):
+                _add_candidate(
+                    str(item.get("revised", "")),
+                    wrong=str(item.get("wrong", "")),
+                    right=str(item.get("right", "")),
+                    reason=str(item.get("reason", "联网/音近")),
+                )
+
+        return {
+            "ok": True,
+            "original": original,
+            "utterance_id": matched_id,
+            "doubao_text": teacher_text,
+            "doubao_status": doubao_status,
+            "candidates": candidates[:8],
+        }
+
+    def get_lexicon(self) -> dict:
+        with self._lock:
+            self._reload_if_needed()
+            return {
+                "corrections": self.profile.learned,
+                "manual_corrections": self.profile.manual_corrections,
+                "entries": lexicon.list_entries(self.profile.lexicon_path),
+                "events": lexicon.list_events(self.profile.lexicon_path, limit=50),
+            }
+
+    def forget_term(self, payload: dict) -> dict:
+        original = str(payload.get("original", "")).strip()
+        expected = payload.get("expected")
+        if not original:
+            raise ValueError("'original' is required.")
+        with self._lock:
+            self._reload_if_needed()
+            removed = self.profile.forget(
+                original,
+                expected=expected.strip() if isinstance(expected, str) and expected.strip() else None,
+                app_id=str(payload.get("app_id", "")).strip(),
+                source=str(payload.get("source", "api")).strip() or "api",
+            )
+            return {"ok": True, "removed": removed, "learned_count": len(self.profile.learned)}
+
+    def rebuild_lexicon(self) -> dict:
+        with self._lock:
+            rebuilt = lexicon.rebuild_from_events(self.profile.lexicon_path)
+            self.profile = self.profile_factory(self.settings_path)
+            return {"ok": True, "learned_count": len(rebuilt), "corrections": rebuilt}
+
+    def export_lexicon(self) -> dict:
+        with self._lock:
+            self._reload_if_needed()
+            return lexicon.export_bundle(self.profile.lexicon_path)
+
+    def import_lexicon(self, payload: dict) -> dict:
+        replace = bool(payload.get("replace", False))
+        bundle = payload.get("bundle", payload)
+        with self._lock:
+            lexicon.import_bundle(self.profile.lexicon_path, bundle, replace=replace)
+            self.profile = self.profile_factory(self.settings_path)
+            return {"ok": True, "learned_count": len(self.profile.learned)}
+
+    def update_app_privacy(self, payload: dict) -> dict:
+        app_id = str(payload.get("app_id", "")).strip()
+        if not app_id:
+            raise ValueError("'app_id' is required.")
+        with self._lock:
+            deleted = 0
+            if "history_enabled" in payload:
+                lexicon.set_app_history_enabled(
+                    self.profile.lexicon_path, app_id, bool(payload["history_enabled"])
+                )
+            if payload.get("delete_history"):
+                deleted = lexicon.delete_app_history(self.profile.lexicon_path, app_id)
+            return {
+                "ok": True,
+                "app_id": app_id,
+                "history_disabled": lexicon.is_app_history_disabled(self.profile.lexicon_path, app_id),
+                "deleted_events": deleted,
+            }
+
+
+def _read_exact(sock, count: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < count:
+        chunk = sock.recv(count - len(buf))
+        if not chunk:
+            raise EOFError("WebSocket closed prematurely")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def ws_recv_frame(sock) -> tuple[int, bytes]:
+    """Read one RFC 6455 frame and return (opcode, unmasked_payload)."""
+    head = _read_exact(sock, 2)
+    opcode = head[0] & 0x0F
+    masked = bool(head[1] & 0x80)
+    length = head[1] & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", _read_exact(sock, 2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", _read_exact(sock, 8))[0]
+    if length > MAX_AUDIO_BYTES:
+        raise ValueError("WebSocket frame too large")
+    mask_key = _read_exact(sock, 4) if masked else b""
+    payload = _read_exact(sock, length)
+    if masked:
+        payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+def ws_send_frame(sock, opcode: int, payload: bytes = b"") -> None:
+    """Send one unmasked server-to-client RFC 6455 frame."""
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    length = len(payload)
+    if length < 126:
+        header.append(length)
+    elif length < 65536:
+        header.append(126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", length))
+    sock.sendall(bytes(header) + payload)
+
+
+def ws_send_json(sock, data: dict) -> None:
+    ws_send_frame(sock, 0x1, json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+
+def create_server(
+    host: str,
+    port: int,
+    runtime: GatewayRuntime,
+) -> ThreadingHTTPServer:
+    """Create a ThreadingHTTPServer bound to (host, port) backed by runtime."""
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, status: int, data: dict) -> None:
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_text(self, status: int, text: str) -> None:
+            raw = text.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_bytes(self, status: int, content_type: str, raw: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_body(self, limit: int) -> bytes:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                raise ValueError("Missing Content-Length header.")
+            length = int(raw_len)
+            if length < 0 or length > limit:
+                raise ValueError(f"Request body too large ({length} bytes).")
+            return self.rfile.read(length)
+
+        def _read_json(self) -> dict:
+            raw = self._read_body(MAX_JSON_BYTES)
+            if not raw:
+                return {}
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object.")
+            return data
+
+        def _check_auth(self, query_params: dict | None = None) -> bool:
+            if runtime.authorize(self.headers):
+                return True
+            if query_params and runtime.api_key:
+                token = (query_params.get("api_key") or [""])[0].strip()
+                if token == runtime.api_key:
+                    return True
+            self._send_json(401, {"error": {"message": "Invalid API key", "code": "unauthorized"}})
+            return False
+
+        def _handle_ws_stream(self, query_params: dict) -> None:
+            ws_key = self.headers.get("Sec-WebSocket-Key", "").strip()
+            if not ws_key:
+                self._send_json(400, {"error": {"message": "Missing Sec-WebSocket-Key"}})
+                return
+            accept = base64.b64encode(
+                hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            self.close_connection = True
+
+            language = (query_params.get("language") or ["zh"])[0]
+            context = (query_params.get("context") or [""])[0]
+            app_id = (query_params.get("app_id") or [""])[0]
+            with runtime._lock:
+                runtime._reload_if_needed()
+                profile = runtime.profile
+                hotwords = profile.session_terms(context)
+            session = runtime.provider.open_session(hotwords=hotwords, language=language)
+            dictation = Dictation(session)
+            live_doubao_session = runtime.start_live_doubao()
+            live_finished = False
+            pcm_bytes = 0
+            pcm_buffer = bytearray()
+            chunks = 0
+            first_signal_ms = None
+            started = perf_counter()
+            last_partial = ""
+            finished = False
+            sock = self.connection
+
+            try:
+                while True:
+                    opcode, payload = ws_recv_frame(sock)
+                    if opcode == 0x8:  # close
+                        break
+                    if opcode == 0x9:  # ping
+                        ws_send_frame(sock, 0xA, payload)
+                        continue
+                    if opcode == 0x2:  # binary PCM16LE
+                        if not payload:
+                            continue
+                        chunks += 1
+                        if first_signal_ms is None and any(b != 0 for b in payload):
+                            first_signal_ms = pcm_bytes * 1000 // (SAMPLE_RATE * 2)
+                        pcm_bytes += len(payload)
+                        if len(pcm_buffer) + len(payload) <= MAX_AUDIO_BYTES:
+                            pcm_buffer.extend(payload)
+                        if live_doubao_session is not None:
+                            live_doubao_session.feed(payload)
+                        update = dictation.feed(payload)
+                        if update:
+                            formatted = profile.format(update.text, final=False)
+                            if formatted != last_partial:
+                                last_partial = formatted
+                                ws_send_json(sock, {"type": "partial", "text": formatted})
+                    elif opcode == 0x1:  # text control JSON
+                        msg = json.loads(payload.decode("utf-8")) if payload else {}
+                        msg_type = msg.get("type") if isinstance(msg, dict) else ""
+                        if msg_type == "cancel":
+                            if live_doubao_session is not None:
+                                live_doubao_session.cancel()
+                                live_finished = True
+                            finished = True
+                            break
+                        if msg_type == "finish":
+                            result = dictation.finish()
+                            elapsed = perf_counter() - started
+                            final_text = profile.format(result.text, final=True)
+                            duration = pcm_bytes / (SAMPLE_RATE * 2)
+                            audio_ms = round(duration * 1000)
+                            decode_ms = round(elapsed * 1000)
+                            if profile.learning_enabled and result.text:
+                                lexicon.record_event(
+                                    profile.lexicon_path,
+                                    "transcribe",
+                                    result.text,
+                                    final_text,
+                                    app_id=app_id,
+                                    source="gateway-ws",
+                                    asr_provider=runtime.provider.name,
+                                    audio_ms=audio_ms,
+                                    decode_ms=decode_ms,
+                                )
+                            utt_id = runtime.record_utterance(
+                                pcm=bytes(pcm_buffer),
+                                raw_text=result.text,
+                                final_text=final_text,
+                                app_id=app_id,
+                                asr_provider=runtime.provider.name,
+                                asr_model=runtime.provider.model_id,
+                                hotword_count=len(hotwords),
+                                audio_ms=audio_ms,
+                                decode_ms=decode_ms,
+                            )
+                            runtime.finish_live_doubao(live_doubao_session, utt_id)
+                            live_finished = True
+                            print(
+                                f"[ws] chunks={chunks} audio_ms={audio_ms} "
+                                f"first_nonzero_ms={first_signal_ms} decode_ms={round(elapsed * 1000, 1)}",
+                                flush=True,
+                            )
+                            ws_send_json(
+                                sock,
+                                {
+                                    "type": "final",
+                                    "utterance_id": utt_id,
+                                    "text": final_text,
+                                    "raw_text": result.text,
+                                    "audio_s": round(duration, 3),
+                                    "decode_ms": round(elapsed * 1000, 1),
+                                },
+                            )
+                            finished = True
+                            break
+                if not finished and pcm_bytes > 0:
+                    result = dictation.finish()
+                    final_text = profile.format(result.text, final=True)
+                    duration = pcm_bytes / (SAMPLE_RATE * 2)
+                    utt_id = runtime.record_utterance(
+                        pcm=bytes(pcm_buffer),
+                        raw_text=result.text,
+                        final_text=final_text,
+                        app_id=app_id,
+                        asr_provider=runtime.provider.name,
+                        asr_model=runtime.provider.model_id,
+                        hotword_count=len(hotwords),
+                        audio_ms=round(duration * 1000),
+                    )
+                    runtime.finish_live_doubao(live_doubao_session, utt_id)
+                    live_finished = True
+                    ws_send_json(
+                        sock,
+                        {"type": "final", "utterance_id": utt_id, "text": final_text, "raw_text": result.text},
+                    )
+                ws_send_frame(sock, 0x8, b"")
+            except (EOFError, OSError):
+                return
+            except (ValueError, json.JSONDecodeError, RuntimeError) as error:
+                try:
+                    ws_send_json(sock, {"type": "error", "message": str(error)})
+                    ws_send_frame(sock, 0x8, b"")
+                except OSError:
+                    pass
+            finally:
+                if live_doubao_session is not None and not live_finished:
+                    live_doubao_session.cancel()
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+            query_params = parse_qs(parsed.query)
+            if path in ("/healthz", "/v1/health"):
+                self._send_json(200, runtime.health())
+                return
+            if path in ("/corpus", "/corpus/"):
+                self._send_bytes(
+                    200,
+                    "text/html; charset=utf-8",
+                    utterances.corpus_workbench_html().encode("utf-8"),
+                )
+                return
+            if path in ("/plugins", "/plugins/"):
+                dist_dir = Path(__file__).resolve().parent.parent / "dist" / "cyime-plugins"
+                files = sorted(dist_dir.glob("*.xipk")) if dist_dir.is_dir() else []
+                links = "".join(
+                    f'<li><a href="/plugins/{html.escape(f.name)}">{html.escape(f.name)}</a> '
+                    f'({f.stat().st_size // 1024} KB)</li>'
+                    for f in files
+                ) or "<li>暂无打包文件</li>"
+                page = (
+                    "<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                    "<h2>LocalDictation CyIME 插件下载</h2>"
+                    f"<ul>{links}</ul>"
+                    "<p>下载 .xipk 后直接在 CyIME 插件管理里导入覆盖即可。</p>"
+                )
+                self._send_bytes(200, "text/html; charset=utf-8", page.encode("utf-8"))
+                return
+            if path.startswith("/plugins/") and path.endswith(".xipk"):
+                name = Path(path).name
+                target = Path(__file__).resolve().parent.parent / "dist" / "cyime-plugins" / name
+                if target.is_file():
+                    self._send_bytes(200, "application/octet-stream", target.read_bytes())
+                else:
+                    self._send_json(404, {"error": {"message": f"Plugin not found: {name}"}})
+                return
+            if not self._check_auth(query_params):
+                return
+            if path == "/v1/audio/stream" and self.headers.get("Upgrade", "").lower() == "websocket":
+                self._handle_ws_stream(query_params)
+                return
+            if path == "/v1/lexicon":
+                self._send_json(200, runtime.get_lexicon())
+            elif path == "/v1/lexicon/export":
+                self._send_json(200, runtime.export_lexicon())
+            elif path == "/v1/utterances":
+                status_filter = (query_params.get("status") or [""])[0]
+                cat_filter = (query_params.get("error_category") or [""])[0]
+                raw_limit = (query_params.get("limit") or ["50"])[0]
+                try:
+                    limit = int(raw_limit)
+                except ValueError:
+                    limit = 50
+                self._send_json(
+                    200,
+                    runtime.list_utterances(
+                        status=status_filter,
+                        error_category=cat_filter,
+                        limit=limit,
+                    ),
+                )
+            elif path == "/v1/utterances/stats":
+                self._send_json(200, runtime.get_utterance_stats())
+            elif path.startswith("/v1/utterances/") and path.endswith("/audio"):
+                utt_id = path[len("/v1/utterances/") : -len("/audio")].strip("/")
+                try:
+                    self._send_bytes(200, "audio/wav", runtime.get_utterance_audio_bytes(utt_id))
+                except FileNotFoundError as error:
+                    self._send_json(404, {"error": {"message": str(error)}})
+            else:
+                self._send_json(404, {"error": {"message": f"Not found: {path}"}})
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if not self._check_auth():
+                return
+            try:
+                if path in ("/v1/audio/transcriptions", "/audio/transcriptions"):
+                    content_type = self.headers.get("Content-Type", "")
+                    if "multipart/form-data" in content_type.lower():
+                        fields, files = parse_multipart_form(content_type, self._read_body(MAX_AUDIO_BYTES))
+                        wav_bytes = files.get("file")
+                        if not wav_bytes:
+                            raise ValueError("Missing multipart 'file' audio field.")
+                        language = fields.get("language", "zh")
+                        context = fields.get("prompt", "") or fields.get("context", "")
+                        response_format = fields.get("response_format", "json")
+                        app_id = fields.get("app_id", "")
+                    else:
+                        data = self._read_json()
+                        audio_b64 = data.get("audio_base64") or data.get("audio") or ""
+                        if not isinstance(audio_b64, str) or not audio_b64.strip():
+                            raise ValueError("Missing 'audio_base64' or 'audio' field.")
+                        if audio_b64.startswith("data:") and "," in audio_b64:
+                            audio_b64 = audio_b64.split(",", 1)[1]
+                        wav_bytes = base64.b64decode(audio_b64)
+                        language = str(data.get("language", "zh"))
+                        context = str(data.get("prompt", "") or data.get("context", ""))
+                        response_format = str(data.get("response_format", "json"))
+                        app_id = str(data.get("app_id", ""))
+                    result = runtime.transcribe_wav(
+                        wav_bytes,
+                        language=language,
+                        context=context,
+                        app_id=app_id,
+                    )
+                    if response_format == "text":
+                        self._send_text(200, result["text"])
+                    else:
+                        self._send_json(200, result)
+                    return
+
+                payload = self._read_json()
+                if path == "/v1/corrections":
+                    self._send_json(200, runtime.submit_correction(payload))
+                elif path == "/v1/suggestions":
+                    self._send_json(200, runtime.suggest(payload))
+                elif path == "/v1/ai-correct":
+                    self._send_json(200, runtime.ai_correct(payload))
+                elif path == "/v1/instant-candidates":
+                    self._send_json(200, runtime.instant_candidates(payload))
+                elif path == "/v1/lexicon/forget":
+                    self._send_json(200, runtime.forget_term(payload))
+                elif path == "/v1/lexicon/rebuild":
+                    self._send_json(200, runtime.rebuild_lexicon())
+                elif path == "/v1/lexicon/import":
+                    self._send_json(200, runtime.import_lexicon(payload))
+                elif path == "/v1/privacy/app":
+                    self._send_json(200, runtime.update_app_privacy(payload))
+                elif path.startswith("/v1/utterances/") and path.endswith("/label"):
+                    utt_id = path[len("/v1/utterances/") : -len("/label")].strip("/")
+                    self._send_json(200, runtime.label_utterance(utt_id, payload))
+                else:
+                    self._send_json(404, {"error": {"message": f"Not found: {path}"}})
+            except (ValueError, json.JSONDecodeError) as error:
+                self._send_json(400, {"error": {"message": str(error)}})
+            except (OSError, RuntimeError) as error:
+                self._send_json(502, {"error": {"message": str(error)}})
+
+    ThreadingHTTPServer.allow_reuse_address = True
+    return ThreadingHTTPServer((host, port), Handler)

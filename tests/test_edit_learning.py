@@ -1,12 +1,14 @@
 import unittest
 
-from local_dictation.edit_learning import correction_candidate
+from local_dictation.edit_learning import correction_candidate, extract_teacher_hotwords
 from local_dictation.lexicon import pronunciation_index
 
 
 class EditLearningTests(unittest.TestCase):
     def test_only_the_revised_word_becomes_a_candidate(self):
         self.assertEqual(correction_candidate("用瑞迪斯缓存。", "用Redis缓存。", {}),
+                         ("瑞迪斯", "Redis"))
+        self.assertEqual(correction_candidate("我觉得瑞迪斯的性能很好", "我觉得 Redis 的性能很好", {}),
                          ("瑞迪斯", "Redis"))
         self.assertEqual(correction_candidate("静态重边译。", "静态重编译。", {}),
                          ("边", "编"))
@@ -26,3 +28,41 @@ class EditLearningTests(unittest.TestCase):
         for original, revised in pairs:
             with self.subTest(original=original, revised=revised):
                 self.assertIsNone(correction_candidate(original, revised, {}))
+
+    def test_extract_teacher_hotwords_handles_punctuation_near_homophones_and_english(self):
+        self.assertEqual(
+            extract_teacher_hotwords(
+                "本场比赛介绍王教练林景辰求援。",
+                "本场比赛介绍，王教练、林景辰球员。",
+            ),
+            [("求援", "球员")],
+        )
+        self.assertEqual(
+            extract_teacher_hotwords("请安装张开元虚拟声卡。", "请安装装开源虚拟声卡。"),
+            [("张开元", "装开源")],
+        )
+        self.assertEqual(
+            extract_teacher_hotwords("传统工艺生疑成功，准备多年。", "传统工艺申遗成功，准备多年。"),
+            [("生疑", "申遗")],
+        )
+        self.assertEqual(
+            extract_teacher_hotwords("现在可以让心底播放声音。", "现在可以让Cindy播放声音。"),
+            [("心底", "Cindy")],
+        )
+        self.assertEqual(extract_teacher_hotwords("下午三点开会", "下午四点开会"), [])
+        self.assertEqual(
+            extract_teacher_hotwords("呃，要不是为了这个练习。", "是啊，要不是为了这个练习。"),
+            [],
+        )
+        self.assertEqual(
+            extract_teacher_hotwords("林景辰。", "临景陈呢", protected_terms={"林景辰"}),
+            [],
+        )
+        self.assertEqual(
+            extract_teacher_hotwords("结结巴巴的书。", "结结巴巴地说。"),
+            [],
+        )
+        self.assertEqual(
+            extract_teacher_hotwords("我用 MAC 电脑处理图片。", "我用Mac电脑处理图片。"),
+            [],
+        )

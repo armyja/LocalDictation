@@ -100,14 +100,27 @@ class Personalization:
 
     def _load_lexicon(self):
         self.learned = lexicon.load_corrections(self.lexicon_path) if self.learning_enabled else {}
-        self.pronunciations = lexicon.pronunciation_index(self.learned)
+        entries = lexicon.list_entries(self.lexicon_path) if self.learning_enabled else []
+        pron_map = dict(self.learned)
+        hotwords = [
+            term for word, term in self.learned.items()
+            if len(word) > 1 and _allowed_hotword.fullmatch(term) and any(ch.isalpha() for ch in term)
+        ]
+        for entry in entries:
+            if entry.get("disabled"):
+                continue
+            term = str(entry.get("term", "")).strip()
+            if len(term) >= 2 and _allowed_hotword.fullmatch(term) and any(ch.isalpha() for ch in term):
+                hotwords.append(term)
+            for alias in entry.get("aliases", ()):
+                alias_str = str(alias).strip()
+                if alias_str and alias_str not in pron_map:
+                    pron_map[alias_str] = term
+        self.pronunciations = lexicon.pronunciation_index(pron_map)
         self.corrections = {word: term for word, term in self.manual_corrections.items()
                             if word not in self.learned}
         self.corrections.update((word, term) for word, term in self.learned.items() if len(word) > 1)
-        self.learned_hotwords = tuple(dict.fromkeys(
-            term for word, term in self.learned.items()
-            if len(word) > 1 and _allowed_hotword.fullmatch(term) and any(ch.isalpha() for ch in term)
-        ))
+        self.learned_hotwords = tuple(dict.fromkeys(hotwords))
         self._compile_corrections()
 
     def _compile_corrections(self):
@@ -121,15 +134,54 @@ class Personalization:
             alternatives.append(pattern)
         self.pattern = re.compile("|".join(alternatives)) if alternatives else None
 
-    def remember(self, wrong, right):
+    def remember(self, wrong, right, *, app_id="", source="manual", asr_provider="",
+                 original_text="", revised_text=""):
         wrong, right = wrong.strip(), right.strip()
         if not self.learning_enabled:
             raise ValueError("本地学习已暂停")
         if (not wrong or not right or wrong == right or max(len(wrong), len(right)) > 64
                 or any(category(ch) in {"Cc", "Cs"} for ch in wrong + right)):
             raise ValueError("请填写不同的原词和正确词，每项最多 64 字，不含换行或控制字符")
-        lexicon.confirm(self.lexicon_path, wrong, right)
+        lexicon.confirm(
+            self.lexicon_path,
+            wrong,
+            right,
+            app_id=app_id,
+            source=source,
+            asr_provider=asr_provider,
+            original_text=original_text,
+            revised_text=revised_text,
+        )
         self._load_lexicon()
+
+    def remember_hotword(self, term, *, alias="", domain="", app_id="", source="doubao-mac",
+                         asr_provider="", original_text="", revised_text=""):
+        term = term.strip()
+        alias = alias.strip()
+        if not self.learning_enabled:
+            raise ValueError("本地学习已暂停")
+        if (len(term) < 2 or not _allowed_hotword.fullmatch(term) or not any(ch.isalpha() for ch in term)
+                or any(category(ch) in {"Cc", "Cs"} for ch in term + alias)):
+            raise ValueError("热词格式无效")
+        lexicon.add_hotword(
+            self.lexicon_path,
+            term,
+            alias=alias,
+            domain=domain,
+            app_id=app_id,
+            source=source,
+            asr_provider=asr_provider,
+            original_text=original_text,
+            revised_text=revised_text,
+        )
+        self._load_lexicon()
+
+    def forget(self, wrong, expected=None, *, app_id="", source="manual"):
+        wrong = wrong.strip()
+        removed = lexicon.forget(self.lexicon_path, wrong, expected=expected, app_id=app_id, source=source)
+        if removed:
+            self._load_lexicon()
+        return removed
 
     def format(self, text, final=False):
         if self.pattern:
