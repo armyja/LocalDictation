@@ -4,3 +4,12 @@ __pycache__/
 models/
 dist/
 build/
+*.onnx
+*.model
+*.pt
+*.wav
+*.exe
+*.dll
+*.pyd
+*.zip
+*.tar.bz2

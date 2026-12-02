@@ -16,7 +16,7 @@ PyInstaller 将程序与 Windows x64 Python、Tk 和 PortAudio 一起冻结为�
 
 ## 构建与验收
 
-在 `F:\LocalDictation` 的仓库根目录准备 README 中的虚拟环境。把 `-ModelDir` 指向解压后的 X-ASR 模型目录。
+在仓库根目录准备 README 中的虚拟环境。把 `-ModelDir` 指向解压后的 X-ASR 模型目录。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r packaging\windows\requirements-build.txt

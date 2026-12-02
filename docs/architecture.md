@@ -54,6 +54,10 @@ flowchart TD
 - 首个预览对应音频 1.6 秒处，定稿计算耗时 72.3 毫秒，解码实时率为 0.090。这里的 1.6 秒是 WAV 中的音频位置。实际按键到预览的用时还需要在桌面计时。
 - 麦克风、F8 和跨应用上屏仍需在 Windows 交互桌面验证。
 
+## 从源码复现
+
+从源码运行的入口放在 README，方便在干净的 Windows 上复现。`scripts/download-model.ps1` 从 Sherpa-ONNX 发布页获取固定的带标点 INT8 模型，先校验 SHA-256，再解压到本地 `models/`。复测顺序是新建虚拟环境、下载模型、运行单元测试、回放上游 WAV。发布仓库只提交源码和文本文件。
+
 ## 参考资料
 
 - [Sherpa-ONNX X-ASR 模型页](https://k2-fsa.github.io/sherpa/onnx/x-asr/index.html#streaming-models)提供 INT8 中英标点模型、分块规格和样例音频。
