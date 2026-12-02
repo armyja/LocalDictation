@@ -33,6 +33,8 @@ $model = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\downl
 
 选中错词按 **F9**，纠错窗口会填入原词，正确词可手填或从候选选择。托盘右键的「打开配置文件」会打开带注释的 `settings.toml`。把 `snippet_hotkey` 设为 `"F10"` 并添加模板后，按住 **F10** 说「插入日报模板」，松手时匹配并填入。字段与示例见 [离线个性化与长句稳字](docs/offline-personalization.md)。
 
+数字默认已经转成阿拉伯写法：说「一百加三等于一百零三」得到 `100+3=103`，说「百分之七十六」得到 `76%`，说「一九二点一六八点一点一」得到 `192.168.1.1`。想保留汉字就把 `number_style` 设为 `"off"`，只转数字而保留「加」「等于」就设为 `"arabic"`。规则和边界见 [数字与算式转写](docs/numbers.md)。
+
 ## 模型与源码目录
 
 脚本从 Sherpa-ONNX 的发布页下载带标点的中英 **X-ASR 480 ms INT8 流式模型**（约 134 MB），验证 SHA-256 后解压到 `models/`。也可直接下载同一归档，在本地解压，然后把 `--model` 指向包含 `tokens.txt`、`encoder.int8.onnx`、`decoder.onnx` 和 `joiner.int8.onnx` 的目录。样例音频随归档提供。[模型说明](https://k2-fsa.github.io/sherpa/onnx/x-asr/index.html#streaming-models) · [官方归档](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2)
@@ -43,6 +45,7 @@ $model = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\downl
 | [`local_dictation/sherpa_cpu.py`](local_dictation/sherpa_cpu.py) | X-ASR 的本机 CPU 解码 |
 | [`local_dictation/windows.py`](local_dictation/windows.py) | Windows 录音、听写状态和差分上屏的协调 |
 | [`local_dictation/tail.py`](local_dictation/tail.py) | 松手后的补录时长与安静判断 |
+| [`local_dictation/numbers.py`](local_dictation/numbers.py) | 把汉字数字、百分比、地址和算式转成阿拉伯写法 |
 | [`local_dictation/win32.py`](local_dictation/win32.py) | Windows 热键、焦点检查和模拟键盘输入 |
 | [`scripts/download-model.ps1`](scripts/download-model.ps1) | 下载、校验、解压固定版本模型 |
 | [`docs/architecture.md`](docs/architecture.md) | Mermaid 架构、技术参考和验证记录 |

@@ -20,6 +20,18 @@ class PersonalizationTests(unittest.TestCase):
         self.assertEqual(settings.format("秦海洋来了"), "覃海洋来了")
         self.assertEqual(settings.format("秦海洋来了", final=True), "覃海洋来了。")
 
+    def test_numbers_follow_the_configured_style(self):
+        spoken = "一百加三等于一百零三，增长了百分之七十六"
+        self.assertEqual(self.settings({}).format(spoken),
+                         "100+3=103，增长了76%")
+        self.assertEqual(self.settings({"number_style": "arabic"}).format(spoken),
+                         "100加三等于103，增长了76%")
+        self.assertEqual(self.settings({"number_style": "off"}).format(spoken), spoken)
+
+    def test_invalid_number_style_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.settings({"number_style": "roman"})
+
     def test_remember_persists_and_keeps_other_settings(self):
         settings = self.settings({"snippets": {"插入日报": "模板"}})
         settings.remember("秦海洋", "覃海洋")

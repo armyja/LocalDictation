@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 from unicodedata import category, normalize
 
+from . import numbers
 from .settings import read_settings, save_correction
 
 
@@ -29,6 +30,7 @@ class Personalization:
             raise ValueError("普通听写热键不能为空")
         self.context_enabled = self.data.get("context_hotwords", False)
         self.punctuation = self.data.get("final_punctuation", True)
+        self.number_style = self._style()
         self.selection_clipboard = self.data.get("selection_clipboard", True)
         self.short_hold_ms = self._milliseconds("short_hold_ms", 1500)
         self.tail_grace_ms = self._milliseconds("tail_grace_ms", 800)
@@ -58,6 +60,12 @@ class Personalization:
         value = self.data.get(key, default)
         if type(value) is not int or not 0 <= value <= 5000:
             raise ValueError(f"'{key}' 必须是 0 到 5000 之间的毫秒整数")
+        return value
+
+    def _style(self):
+        value = self.data.get("number_style", "math")
+        if value not in ("off", "arabic", "math"):
+            raise ValueError("'number_style' 只能是 off、arabic 或 math")
         return value
 
     def _mapping(self, key):
@@ -100,6 +108,8 @@ class Personalization:
     def format(self, text, final=False):
         if self.pattern:
             text = self.pattern.sub(lambda match: self.corrections[match[0]], text)
+        if self.number_style != "off":
+            text = numbers.to_arabic(text, self.number_style == "math")
         if self.punctuation:
             text = re.sub(rf"({_cjk}) +([，。！？；：、])", r"\1\2", text)
             text = re.sub(rf"([，。！？；：、]) +({_cjk})", r"\1\2", text)

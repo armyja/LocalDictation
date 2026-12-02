@@ -29,6 +29,8 @@ hotwords = []
 hotword_score = 1.5
 # true：规范中文标点附近的空格并在定稿时补句号。
 final_punctuation = true
+# 数字转写：off 保留汉字；arabic 转成阿拉伯数字；math 另外把加减乘除、等号也转成 + - × ÷ =。
+number_style = "math"
 
 # 松手后继续采音，取回设备尚未交付的最后一点声音。
 # 低于这个按住毫秒数算短句，会额外保留一段真实尾音；0 关闭短句补录。
