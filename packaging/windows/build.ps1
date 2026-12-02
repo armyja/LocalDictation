@@ -36,7 +36,9 @@ try {
     Copy-Item -LiteralPath $ModelDir -Destination (Join-Path $Bundle 'model') -Recurse
     Copy-Item -LiteralPath (Join-Path $Root 'docs') -Destination $Bundle -Recurse
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'licenses') -Destination $Bundle -Recurse
-    Copy-Item -LiteralPath (Join-Path $MyGoDir 'LICENSE') -Destination (Join-Path $Bundle 'licenses\MyGo.txt')
+    $MyGoLicense = Join-Path $Bundle 'licenses\MyGo.txt'
+    Copy-Item -LiteralPath (Join-Path $MyGoDir 'LICENSE') -Destination $MyGoLicense
+    (Get-Item -LiteralPath $MyGoLicense).IsReadOnly = $false
     $PythonHome = & $Python -c 'import sys; print(sys.base_prefix)'
     if ($LASTEXITCODE -ne 0) { throw 'Cannot find the Python runtime.' }
     Copy-Item -LiteralPath (Join-Path $PythonHome 'LICENSE.txt') -Destination (Join-Path $Bundle 'licenses\Python.txt')
