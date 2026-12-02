@@ -44,16 +44,126 @@ class _GuiThreadInfo(c.Structure):
 user32.GetGUIThreadInfo.argtypes = (w.DWORD, c.POINTER(_GuiThreadInfo))
 
 
-def focused_target():
+def _gui_info():
     info = _GuiThreadInfo()
     info.cbSize = c.sizeof(info)
     if user32.GetGUIThreadInfo(0, c.byref(info)) and info.hwndFocus:
+        return info
+    return None
+
+
+def focused_target():
+    if info := _gui_info():
         return info.hwndActive, info.hwndFocus
     return None
 
 
 def root_window(hwnd):
     return user32.GetAncestor(hwnd, 2)  # GA_ROOT
+
+
+user32.GetClientRect.argtypes = (w.HWND, c.POINTER(w.RECT))
+user32.ClientToScreen.argtypes = (w.HWND, c.POINTER(w.POINT))
+user32.CreateWindowExW.argtypes = (w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, c.c_int, c.c_int,
+                                  c.c_int, c.c_int, w.HWND, w.HMENU, w.HINSTANCE, c.c_void_p)
+user32.CreateWindowExW.restype = w.HWND
+user32.DestroyWindow.argtypes = (w.HWND,)
+user32.ShowWindow.argtypes = (w.HWND, c.c_int)
+user32.SetWindowTextW.argtypes = (w.HWND, w.LPCWSTR)
+user32.SetWindowPos.argtypes = (w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT)
+user32.SetLayeredWindowAttributes.argtypes = (w.HWND, w.DWORD, w.BYTE, w.DWORD)
+user32.GetDpiForWindow.argtypes = (w.HWND,)
+user32.GetDpiForWindow.restype = w.UINT
+
+
+def _screen_rect(hwnd, rect):
+    start = w.POINT(rect.left, rect.top)
+    end = w.POINT(rect.right, rect.bottom)
+    if user32.ClientToScreen(hwnd, c.byref(start)) and user32.ClientToScreen(hwnd, c.byref(end)):
+        return start.x, start.y, end.x, end.y
+    return None
+
+
+def _preview_geometry(bounds, caret, scale):
+    left, top, right, bottom = bounds
+    margin = round(8 * scale)
+    width = min(round(480 * scale), right - left - 2 * margin)
+    height = min(round(72 * scale), bottom - top - 2 * margin)
+    if width < 80 or height < 24:
+        return None
+    x, y = left + margin, bottom - margin - height
+    if caret:
+        caret_x, caret_top, _, caret_bottom = caret
+        if left <= caret_x < right and top <= caret_top < bottom:
+            x = max(left + margin, min(caret_x, right - margin - width))
+            below = caret_bottom + margin
+            above = caret_top - margin - height
+            if below + height <= bottom - margin:
+                y = below
+            elif above >= top + margin:
+                y = above
+    return x, y, width, height
+
+
+class TargetPreview:
+    """Show temporary text inside the destination window without taking focus."""
+
+    def __init__(self):
+        self.hwnd = None
+        self.geometry = None
+        self.text = ""
+        self.unavailable = False
+
+    def show(self, target, text):
+        if self.unavailable:
+            return
+        info = _gui_info()
+        if not info or target != (info.hwndActive, info.hwndFocus):
+            self.hide()
+            return
+        rect = w.RECT()
+        if not user32.GetClientRect(info.hwndActive, c.byref(rect)):
+            self.hide()
+            return
+        bounds = _screen_rect(info.hwndActive, rect)
+        caret = _screen_rect(info.hwndCaret, info.rcCaret) if info.hwndCaret else None
+        scale = (user32.GetDpiForWindow(info.hwndActive) or 96) / 96
+        geometry = _preview_geometry(bounds, caret, scale) if bounds else None
+        if not geometry:
+            self.hide()
+            return
+        if not self.hwnd:
+            # NOACTIVATE | LAYERED | TOOLWINDOW | TRANSPARENT
+            extended_style = 0x080800A0
+            # WS_POPUP | WS_BORDER | SS_NOPREFIX
+            self.hwnd = user32.CreateWindowExW(extended_style, "STATIC", "", 0x80800080,
+                                                *geometry, None, None, kernel32.GetModuleHandleW(None), None)
+            if not self.hwnd or not user32.SetLayeredWindowAttributes(self.hwnd, 0, 245, 2):  # LWA_ALPHA
+                self.close()
+                self.unavailable = True
+                return
+        _, _, width, height = geometry
+        capacity = max(8, ((width - 4) // round(15 * scale)) * ((height - 4) // round(20 * scale)))
+        suffix = text[-capacity:]
+        display = "…" + suffix[1:] if suffix != text else suffix
+        if display != self.text and user32.SetWindowTextW(self.hwnd, display):
+            self.text = display
+        if geometry != self.geometry:
+            # HWND_TOPMOST and SWP_NOACTIVATE | SWP_SHOWWINDOW.
+            if user32.SetWindowPos(self.hwnd, -1, *geometry, 0x50):
+                self.geometry = geometry
+
+    def hide(self):
+        if self.geometry is not None:
+            user32.ShowWindow(self.hwnd, 0)  # SW_HIDE
+            self.geometry = None
+
+    def close(self):
+        if self.hwnd:
+            user32.DestroyWindow(self.hwnd)
+            self.hwnd = None
+            self.geometry = None
+            self.text = ""
 
 
 def _install_hook(kind, callback):

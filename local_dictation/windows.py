@@ -6,7 +6,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from .core import Dictation, SAMPLE_RATE, Transcript
-from .win32 import InlineEdit, focused_target, install_hotkey, root_window
+from .win32 import InlineEdit, TargetPreview, focused_target, install_hotkey, root_window
 
 
 def _listen(engine, stop: threading.Event, publish):
@@ -52,11 +52,11 @@ def run(engine, hotkey: str, inline_preview: bool = True):
 
     root = tk.Tk()
     root.title("Local Dictation")
-    root.minsize(380, 170)
+    root.minsize(380, 64)
     status = tk.StringVar(value=f"切换到输入框，按住 {hotkey.upper()} 说话")
-    preview = tk.StringVar()
     ttk.Label(root, textvariable=status, padding=(12, 12)).pack(anchor="w")
-    ttk.Label(root, textvariable=preview, padding=(12, 0), wraplength=500).pack(anchor="w", fill="both")
+    overlay = TargetPreview()
+    partial = ""
 
     events: queue.SimpleQueue = queue.SimpleQueue()
     stop = threading.Event()
@@ -72,10 +72,11 @@ def run(engine, hotkey: str, inline_preview: bool = True):
         return target == focused_target()
 
     def poll():
-        nonlocal pressed, worker, target, inline, target_changed
+        nonlocal pressed, worker, target, inline, target_changed, partial
         if worker is not None and not still_focused():
             target_changed = True
             stop.set()
+            overlay.hide()
         while not events.empty():
             event = events.get_nowait()
             if isinstance(event, str):
@@ -91,14 +92,14 @@ def run(engine, hotkey: str, inline_preview: bool = True):
                         status.set("先将光标放进要输入的窗口")
                         continue
                     stop.clear()
-                    preview.set("")
+                    partial = ""
                     target_changed = False
                     inline = InlineEdit.open(target[1]) if inline_preview else None
-                    status.set("正在听写 · 输入框预览" if inline else "正在听写 · 独立窗口预览")
+                    status.set("正在听写")
                     worker = threading.Thread(target=_listen, args=(engine, stop, events.put), daemon=True)
                     worker.start()
             elif isinstance(event, Transcript):
-                preview.set(event.text)
+                partial = event.text
                 if not target_changed and not still_focused():
                     target_changed = True
                     stop.set()
@@ -108,11 +109,12 @@ def run(engine, hotkey: str, inline_preview: bool = True):
                     except (RuntimeError, ValueError):
                         target_changed = True
                     if target_changed:
-                        status.set("输入位置已变化，后续结果保留在此处")
+                        status.set("输入位置已变化，已停止上屏")
                 if event.final:
                     worker = None
-                    if target_changed:
-                        status.set("输入位置已变化，结果保留在此处")
+                    overlay.hide()
+                    if target_changed or not still_focused():
+                        status.set("输入位置已变化，已停止上屏")
                     elif not event.text:
                         status.set("没有识别到语音")
                     elif inline is not None:
@@ -122,10 +124,13 @@ def run(engine, hotkey: str, inline_preview: bool = True):
                             keyboard.write(event.text, exact=True)
                             status.set("已发送最终稿")
                         except (OSError, ValueError, RuntimeError) as error:
-                            status.set(f"上屏失败，结果留在此处 · {error}")
+                            status.set(f"上屏失败 · {error}")
             else:
                 worker = None
+                overlay.hide()
                 status.set(str(event))
+        if worker is not None and inline is None and not target_changed and partial:
+            overlay.show(target, partial)
         root.after(35, poll)
 
     unhook = None
@@ -136,6 +141,7 @@ def run(engine, hotkey: str, inline_preview: bool = True):
     finally:
         if unhook is not None:
             unhook()
+        overlay.close()
         stop.set()
         if worker is not None:
             worker.join(timeout=2)

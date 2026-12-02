@@ -1,5 +1,6 @@
 import ctypes as c
 from ctypes import wintypes as w
+from contextlib import nullcontext
 from pathlib import Path
 import subprocess
 import sys
@@ -59,6 +60,37 @@ class WindowsTests(unittest.TestCase):
         self.assertIsNotNone(edit)
         self.assertFalse(edit.update("blocked", lambda: False))
         self.assertEqual(edit._snapshot()[0].decode("utf-16-le"), "original")
+
+    def test_preview_geometry_stays_inside_the_target(self):
+        bounds = (-900, 20, -200, 400)
+        self.assertEqual(win32._preview_geometry(bounds, (-250, 90, -249, 110), 1), (-688, 118, 480, 72))
+        self.assertEqual(win32._preview_geometry(bounds, (-860, 370, -859, 390), 1), (-860, 290, 480, 72))
+        self.assertEqual(win32._preview_geometry(bounds, None, 1), (-892, 320, 480, 72))
+
+    def test_fallback_preview_does_not_activate_and_hides_when_focus_changes(self):
+        hwnd = self.make_edit("Edit", "")
+        preview = win32.TargetPreview()
+        self.addCleanup(preview.close)
+        visible = win32.user32.IsWindowVisible
+        visible.argtypes = (w.HWND,)
+        foreground = win32.user32.GetForegroundWindow
+        foreground.restype = w.HWND
+        previous = foreground()
+        info = win32._GuiThreadInfo(hwndActive=hwnd, hwndFocus=hwnd)
+        # SSH's noninteractive window station cannot enable layered-window composition.
+        layer = nullcontext() if previous else patch.object(win32.user32, "SetLayeredWindowAttributes", return_value=1)
+        with layer, patch.object(win32, "_gui_info", return_value=info):
+            preview.show((hwnd, hwnd), "正在识别")
+            self.assertTrue(preview.hwnd)
+            if previous:
+                self.assertTrue(visible(preview.hwnd))
+            self.assertTrue(win32.user32.GetWindowLongW(preview.hwnd, -16) & 0x10000000)
+            self.assertEqual(preview.text, "正在识别")
+            self.assertEqual(foreground(), previous)
+            self.assertEqual(win32.user32.GetWindowLongW(preview.hwnd, -20) & 0x08080020, 0x08080020)
+            preview.show((hwnd, None), "不应出现")
+            self.assertFalse(visible(preview.hwnd))
+            self.assertFalse(win32.user32.GetWindowLongW(preview.hwnd, -16) & 0x10000000)
 
     def test_ctrl_and_mouse5_publish_press_and_release(self):
         events = []

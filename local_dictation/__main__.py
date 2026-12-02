@@ -43,8 +43,8 @@ def main() -> int:
     wav.add_argument("--partials", action="store_true")
     live = commands.add_parser("live", help="Windows microphone, live preview and final insertion")
     live.add_argument("--hotkey", default="f8", help="Hold one key or mouse button (F8, right ctrl, MOUSE5)")
-    live.add_argument("--preview", choices=("inline", "window"), default="inline",
-                      help="Show previews in compatible input controls or in the separate window")
+    live.add_argument("--preview", choices=("inline", "overlay", "window"), default="inline",
+                      help="Preview in the target control or on its window (window is an alias for overlay)")
     args = parser.parse_args()
     try:
         engine = XasrEngine(args.model, args.threads)
