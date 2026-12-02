@@ -21,7 +21,7 @@ flowchart TD
 
 在普通原生 Edit 和兼容的 Rich Edit 中，程序还会读回文字和选区。对于网页与自绘控件，程序能检测焦点变化、键盘操作和鼠标点击，但无法普遍读回控件执行了什么操作。如果页面通过代码移动光标、截断输入或重排文本，即使窗口句柄相同，也可能影响后续差分。UIPI 可能阻止给更高权限的应用注入，部分输入框会过滤 Unicode 键盘事件。这些情况由应用和系统决定。
 
-`--hotkey` 接受单键，默认 F8。`ctrl` 对应两侧 Ctrl，`left ctrl` 和 `right ctrl` 可分别使用。`MOUSE4` 和 `MOUSE5` 对应两个标准鼠标侧键。程序运行时会接管所选键。保留左 Ctrl 快捷键时可选 `right ctrl`。鼠标驱动把侧键映射成键盘键时，填写映射后的键名。
+听写键来自配置里的 `hotkey`，默认 `F8`，改完保存后在空闲时重新绑定。`correct_hotkey`（默认 `F9`）和 `snippet_hotkey`（默认留空）同理。`ctrl` 对应两侧 Ctrl，`left ctrl` 和 `right ctrl` 可分别使用。`MOUSE4` 和 `MOUSE5` 对应两个标准鼠标侧键。程序运行时会接管所选键。保留左 Ctrl 快捷键时可选 `right ctrl`。鼠标驱动把侧键映射成键盘键时，填写映射后的键名。命令行 `--hotkey` 可临时覆盖同一项。
 
 ## 松手之后还会读多久
 
@@ -40,12 +40,14 @@ flowchart TD
 
 ```powershell
 & $python -m unittest discover -s tests -v
-& $python -m local_dictation --model $model live --hotkey MOUSE5
+& $python -m local_dictation --model $model live
 ```
 
-1. 在记事本与浏览器输入框里分别输入「前缀后缀」，把光标放在中间。按住侧键说话，应看到中文直接打进去，松手后只留下定稿，原前后文字保留。
+想临时换键就加 `--hotkey MOUSE5` 这类覆盖参数，持久修改请改配置文件里的 `hotkey`。
+
+1. 在记事本与浏览器输入框里分别输入「前缀后缀」，把光标放在中间。按住 F8（或配置的键）说话，应看到中文直接打进去，松手后只留下定稿，原前后文字保留。
 2. 说话时点击同一页面的另一个输入框、按方向键，或切到另一个应用。本轮应停止上屏，已经打出的文字保留在原处。
-3. 改用 `--hotkey 'right ctrl'` 重测。Windows 交互测试可先设 `$env:LOCAL_DICTATION_TEST_INPUT='1'`，再运行单元测试。测试会短暂聚焦自建原生输入框和 Tk 自绘控件，以验证真实 `SendInput` 事件。
+3. 把 `hotkey` 改成 `right ctrl` 后重测。Windows 交互测试可先设 `$env:LOCAL_DICTATION_TEST_INPUT='1'`，再运行单元测试。测试会短暂聚焦自建原生输入框和 Tk 自绘控件，以验证真实 `SendInput` 事件。
 4. 快速说一个两字词（例如「新歌」）后立即松手，应稳定得到两个字；托盘短暂显示「正在补录尾音」。按住超过 1.5 秒的句子不应感觉定稿变慢。
 
 ## 参考资料

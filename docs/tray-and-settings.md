@@ -21,7 +21,7 @@ flowchart TD
 
 ## 配置行为
 
-`%LOCALAPPDATA%\LocalDictation\settings.toml` 是默认配置，含每项注释和词条示例。用户定义行首用 `#` 添加注释。表单写入纠错时保留注释。旧 JSON 可显式加载，默认路径在首次启用时迁移。听写进行中继续使用本场设置，空闲后加载更新。修改加权模式或强度时在后台准备模型，准备好后生效。
+`%LOCALAPPDATA%\LocalDictation\settings.toml` 是默认配置，含每项注释和词条示例。用户定义行首用 `#` 添加注释。表单写入纠错时保留注释。旧 JSON 可显式加载，默认路径在首次启用时迁移。听写进行中继续使用本场设置，空闲后加载更新。只有改动「是否启用热词」或 `hotword_score` 需要重建模型，在后台准备；`number_style`、`join_letters`、`letter_words`、`short_hold_ms`、`tail_grace_ms`、纠错词表和模板都直接生效。
 
 ## 怎么验证
 

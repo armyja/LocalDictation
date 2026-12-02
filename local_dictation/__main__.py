@@ -1,4 +1,4 @@
-from argparse import ArgumentParser, SUPPRESS
+from argparse import ArgumentParser
 from pathlib import Path
 import sys
 from time import perf_counter
@@ -65,7 +65,6 @@ def main() -> int:
     live.add_argument("--hotkey", help="Override the configured dictation key (F8, right ctrl, MOUSE5)")
     live.add_argument("--correct-hotkey", help="Open the correction dialog with the selected word")
     live.add_argument("--snippet-hotkey", help="Hold to say a configured voice snippet trigger")
-    live.add_argument("--preview", choices=("inline", "overlay", "window"), help=SUPPRESS)
     settings_command = commands.add_parser("config", help="Show or initialize the local settings path")
     settings_command.add_argument("--init", action="store_true", help="Create an annotated settings file if missing")
     args = parser.parse_args()

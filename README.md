@@ -39,7 +39,7 @@ $model = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\downl
 
 ## 模型与源码目录
 
-脚本从 Sherpa-ONNX 的发布页下载带标点的中英 **X-ASR 480 ms INT8 流式模型**（约 134 MB），验证 SHA-256 后解压到 `models/`。也可直接下载同一归档，在本地解压，然后把 `--model` 指向包含 `tokens.txt`、`encoder.int8.onnx`、`decoder.onnx` 和 `joiner.int8.onnx` 的目录。样例音频随归档提供。[模型说明](https://k2-fsa.github.io/sherpa/onnx/x-asr/index.html#streaming-models) · [官方归档](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2)
+脚本从 Sherpa-ONNX 的发布页下载带标点的中英 **X-ASR 480 ms INT8 流式模型**（约 134 MB），验证 SHA-256 后解压到 `models/`。也可直接下载同一归档，在本地解压，然后把 `--model` 指向包含 `tokens.txt`、`encoder.int8.onnx`、`decoder.onnx`、`joiner.int8.onnx` 和 `bpe.model` 的目录。`bpe.model` 是热词和英文缩写表切分词元用的，缺了会启动失败。样例音频随归档提供。[模型说明](https://k2-fsa.github.io/sherpa/onnx/x-asr/index.html#streaming-models) · [官方归档](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2)
 
 | 路径 | 用途 |
 | --- | --- |
@@ -49,8 +49,10 @@ $model = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\downl
 | [`local_dictation/tail.py`](local_dictation/tail.py) | 松手后的补录时长与安静判断 |
 | [`local_dictation/numbers.py`](local_dictation/numbers.py) | 把汉字数字、百分比、地址和算式转成阿拉伯写法 |
 | [`local_dictation/letters.py`](local_dictation/letters.py) | 缩写表，拼接被拆开的英文单字母 |
+| [`local_dictation/personalization.py`](local_dictation/personalization.py) | 纠错规则、本场热词候选、模板匹配和 text 转写入口 |
+| [`local_dictation/settings.py`](local_dictation/settings.py) | 带注释的配置读写、旧 JSON 迁移和变更检测 |
 | [`local_dictation/win32.py`](local_dictation/win32.py) | Windows 热键、焦点检查和模拟键盘输入 |
 | [`scripts/download-model.ps1`](scripts/download-model.ps1) | 下载、校验、解压固定版本模型 |
 | [`docs/architecture.md`](docs/architecture.md) | Mermaid 架构、技术参考和验证记录 |
 
-运行单元测试可执行 `& $python -m unittest discover -s tests`。自己的 WAV 需为 16 kHz、单声道 PCM16。模型、音频、运行时和构建产物保存在本地，仓库只跟踪源码与文档。可选的打包流程见 [Windows 便携包](docs/windows-portable.md)。
+运行单元测试可执行 `& $python -m unittest discover -s tests`。`--model`、`--settings`、`--threads` 是全局参数，要写在 `wav` 或 `live` 之前。自己的 WAV 需为 16 kHz、单声道 PCM16。模型、音频、运行时和构建产物保存在本地，仓库只跟踪源码与文档。可选的打包流程见 [Windows 便携包](docs/windows-portable.md)。

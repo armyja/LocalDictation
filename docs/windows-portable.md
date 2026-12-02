@@ -2,7 +2,7 @@
 
 ## 启动
 
-把整个 ZIP 解压到一个文件夹，打开 `LocalDictation.exe`。程序自带 Python 运行时和中英 X-ASR INT8 模型，语音在本机 CPU 处理。切到编辑器按住 F8 说话。当前源码构建的便携包用差分键盘输入把临时稿直接打在光标处，松手定稿。
+把整个 ZIP 解压到一个文件夹，打开 `LocalDictation.exe`。程序自带 Python 运行时和中英 X-ASR INT8 模型，语音在本机 CPU 处理。切到编辑器按住 F8 说话。当前源码构建的便携包用差分键盘输入把临时稿直接打在光标处，松手定稿。托盘、F9 选区纠错、数字与缩写转写、松手补录这些默认行为与源码运行一致，配置在 `%LOCALAPPDATA%\LocalDictation\settings.toml`。
 
 请将 `LocalDictation.exe`、`_internal` 和 `model` 放在同一目录。在 PowerShell 运行下列命令可回放内置 WAV 并检查语音运行库：
 
@@ -23,7 +23,7 @@ PyInstaller 将程序与 Windows x64 Python、Tk 和 PortAudio 一起冻结为�
 powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build.ps1 -ModelDir '.\models\<模型目录>'
 ```
 
-脚本在 `dist` 生成 ZIP，解压到带空格的验证路径，并从另一个工作目录启动自测。自测覆盖 Tcl 初始化、Tk、PortAudio 和键盘库导入，以及本地 WAV 的流式预览和完整定稿。需要在 Windows 交互桌面用实际麦克风验证按住 F8、松手上屏和切换窗口时保留结果。
+脚本在 `dist` 生成 ZIP，解压到带空格的验证路径，并从另一个工作目录启动自测。自测覆盖 Tcl 初始化、Tk、PortAudio 和键盘库导入，以及本地 WAV 的流式预览和完整定稿。自测使用临时配置，不会改动用户的 `settings.toml`。需要在 Windows 交互桌面用实际麦克风验证按住 F8、松手上屏和切换窗口时保留结果。
 
 ## 参考资料
 
