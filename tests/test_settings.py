@@ -1,0 +1,51 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from local_dictation.personalization import Personalization
+from local_dictation.settings import SettingsWatcher, initialize_settings
+
+
+class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "settings.toml"
+
+    def test_defaults_are_annotated_and_user_comments_survive(self):
+        initialize_settings(self.path)
+        with self.path.open("a", encoding="utf-8") as file:
+            file.write("# 我的注释\n")
+        profile = Personalization(self.path)
+        self.assertEqual(profile.correct_hotkey, "F9")
+        profile.remember("秦海洋", "覃海洋")
+        text = self.path.read_text(encoding="utf-8")
+        self.assertIn("# 普通听写键", text)
+        self.assertIn("# 我的注释", text)
+        self.assertEqual(Personalization(self.path).corrections, {"秦海洋": "覃海洋"})
+
+    def test_legacy_json_is_migrated_with_original_kept(self):
+        legacy = self.path.with_suffix(".json")
+        original = json.dumps({"corrections": {"秦海洋": "覃海洋"}, "context_hotwords": True,
+                               "snippets": {"测试模板": "甲\n乙"}}, ensure_ascii=False)
+        legacy.write_text(original, encoding="utf-8")
+        initialize_settings(self.path)
+        profile = Personalization(self.path)
+        self.assertEqual(legacy.read_text(encoding="utf-8"), original)
+        self.assertEqual(profile.corrections["秦海洋"], "覃海洋")
+        self.assertTrue(profile.context_enabled)
+        self.assertEqual(profile.snippet("测试模板"), "甲\n乙")
+        self.assertIn("# 每行写一条", self.path.read_text(encoding="utf-8"))
+
+    def test_watcher_detects_in_place_edit_and_atomic_replacement(self):
+        initialize_settings(self.path)
+        watcher = SettingsWatcher(self.path)
+        self.assertFalse(watcher.changed())
+        self.path.write_text('hotkey = "MOUSE5"\n', encoding="utf-8")
+        self.assertTrue(watcher.changed())
+        self.assertFalse(watcher.changed())
+        other = self.path.with_suffix(".tmp")
+        other.write_text('hotkey = "MOUSE4"\n', encoding="utf-8")
+        other.replace(self.path)
+        self.assertTrue(watcher.changed())

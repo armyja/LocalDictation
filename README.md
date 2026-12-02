@@ -20,26 +20,18 @@ $model = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\downl
 上面的自检应该打出多行 `partial:` 和一行 `final:`。看到最终稿后，在同一个 PowerShell 窗口启动听写：
 
 ```powershell
-& $python -m local_dictation --model $model live --hotkey f8
+& $python -m local_dictation --model $model live
 ```
 
-把光标放进输入框，按住 **F8** 说话。临时识别文字直接打在光标处。模型改词时，只退格撤回变化的尾部并补打新文字，松手后用同一方式定稿。打字或点击、切换焦点会中止本轮上屏。关闭状态窗口即可退出。安装依赖和首次下载模型需要联网，语音识别在本机运行。运行源码无需构建 EXE。
+把光标放进输入框，按住 **F8** 说话。临时识别文字直接打在光标处。模型改词时，只退格撤回变化的尾部并补打新文字，松手后用同一方式定稿。打字或点击、切换焦点会中止本轮上屏。程序常驻 Windows 托盘，右键菜单可以打开配置和退出。安装依赖和首次下载模型需要联网，语音识别在本机运行。运行源码无需构建 EXE。
 
 ### 更换按住说话的键
 
-```powershell
-& $python -m local_dictation --model $model live --hotkey MOUSE5
-```
-
-把 `MOUSE5` 换成 `MOUSE4`、`ctrl`、`left ctrl`、`right ctrl`、`F9` 等单键即可。程序打开时会接管所选键，`ctrl` 会占用两侧 Ctrl 并影响 Ctrl 组合键。可只指定右 Ctrl，保留左 Ctrl 的正常操作。详细行为见 [Windows 听写交互](docs/windows-dictation.md)。
+从托盘打开配置，将 `hotkey` 改成 `"MOUSE5"`、`"MOUSE4"` 或 `"right ctrl"` 等单键，保存后空闲时生效。程序打开时会接管所选键，`ctrl` 会占用两侧 Ctrl 并影响组合键。命令行 `--hotkey` 适合临时覆盖，会优先于文件中的同一项。详细行为见 [Windows 听写交互](docs/windows-dictation.md)。
 
 ### 本地纠错、上下文与模板
 
-```powershell
-& $python -m local_dictation --model $model live --hotkey MOUSE5 --correct-hotkey F9 --snippet-hotkey F10
-```
-
-先把示例设置复制到自己的目录再编辑，避免把个人词表写进 Git。选中原生输入框里的错词，按 **F9** 打开纠错候选；状态窗的「添加纠错」也能手动填写。按住 **F10** 说「插入日报模板」，松手后仅在口令匹配时填入模板。词表字段、默认设置位置、热词与延迟对比见 [离线个性化与长句稳字](docs/offline-personalization.md)。
+选中错词按 **F9**，纠错窗口会填入原词，正确词可手填或从候选选择。托盘右键的「打开配置文件」会打开带注释的 `settings.toml`。把 `snippet_hotkey` 设为 `"F10"` 并添加模板后，按住 **F10** 说「插入日报模板」，松手时匹配并填入。字段与示例见 [离线个性化与长句稳字](docs/offline-personalization.md)。
 
 ## 模型与源码目录
 

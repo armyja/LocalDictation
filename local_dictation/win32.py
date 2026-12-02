@@ -189,11 +189,30 @@ def send_typing_delta(backspaces, suffix, still_focused):
         raise RuntimeError("Windows 未接受完整的键盘输入，已停止上屏")
 
 
+def send_copy(target):
+    if any(user32.GetAsyncKeyState(key) & 0x8000 for key in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
+        return False
+    pairs = ((0x11, 0), (0x43, 0), (0x43, 2), (0x11, 2))  # Ctrl+C
+    events = (_Input * len(pairs))(*(_Input(1, _InputUnion(key=_KeyInput(key, 0, flags, 0, _input_tag)))
+                                    for key, flags in pairs))
+    if focused_target() != target:
+        return False
+    accepted = user32.SendInput(len(events), events, c.sizeof(_Input))
+    if 0 < accepted < len(events):
+        cleanup = (_Input * 2)(events[2], events[3])
+        user32.SendInput(2, cleanup, c.sizeof(_Input))
+    return accepted >= 2
+
+
 def _send(hwnd, message, first=0, second=0):
     result = c.c_size_t()
     if not user32.SendMessageTimeoutW(hwnd, message, first, second, 0x23, 75, c.byref(result)):
         raise RuntimeError("无法读取目标输入框")
     return result.value
+
+
+class PasswordControl(RuntimeError):
+    pass
 
 
 class NativeEditGuard:
@@ -218,7 +237,10 @@ class NativeEditGuard:
         rich = kind in ("richedit20w", "richedit50w", "richeditd2dpt")
         if (kind != "edit" and not rich) or not user32.IsWindowUnicode(hwnd):
             return None
-        if user32.GetWindowLongW(hwnd, -16) & 0x820:  # ES_PASSWORD | ES_READONLY
+        style = user32.GetWindowLongW(hwnd, -16)
+        if style & 0x20:  # ES_PASSWORD
+            raise PasswordControl("密码框不会读取选区或写入听写")
+        if style & 0x800:  # ES_READONLY
             raise RuntimeError("当前输入框不接受听写")
         return cls(hwnd, rich)
 

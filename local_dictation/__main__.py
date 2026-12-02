@@ -5,7 +5,8 @@ from time import perf_counter
 import wave
 
 from .core import Dictation, SAMPLE_RATE
-from .personalization import Personalization, settings_path
+from .personalization import Personalization
+from .settings import initialize_settings, settings_path
 from .sherpa_cpu import XasrEngine
 from .stability import REVISION_DELAY, StablePreview
 
@@ -61,34 +62,36 @@ def main() -> int:
     wav.add_argument("--raw-previews", action="store_true", help="Disable revision smoothing for comparison")
     wav.add_argument("--snippets", action="store_true", help="Only output a matching configured voice snippet")
     live = commands.add_parser("live", help="Windows microphone, live preview and final insertion")
-    live.add_argument("--hotkey", default="f8", help="Hold one key or mouse button (F8, right ctrl, MOUSE5)")
+    live.add_argument("--hotkey", help="Override the configured dictation key (F8, right ctrl, MOUSE5)")
     live.add_argument("--correct-hotkey", help="Open the correction dialog with the selected word")
     live.add_argument("--snippet-hotkey", help="Hold to say a configured voice snippet trigger")
     live.add_argument("--preview", choices=("inline", "overlay", "window"), help=SUPPRESS)
     settings_command = commands.add_parser("config", help="Show or initialize the local settings path")
-    settings_command.add_argument("--init", action="store_true", help="Create a blank settings object if missing")
+    settings_command.add_argument("--init", action="store_true", help="Create an annotated settings file if missing")
     args = parser.parse_args()
     try:
         if args.mode == "config":
             if args.init:
-                args.settings.parent.mkdir(parents=True, exist_ok=True)
-                if not args.settings.exists():
-                    with args.settings.open("x", encoding="utf-8") as file:
-                        file.write("{}\n")
+                initialize_settings(args.settings)
             print(args.settings)
             return 0
         if args.model is None:
             parser.error("--model is required for wav and live")
+        if args.mode == "live":
+            initialize_settings(args.settings)
         settings = Personalization(args.settings)
-        engine = XasrEngine(args.model, args.threads, settings.uses_hotwords, settings.hotword_score)
+
+        def build_engine(profile):
+            return XasrEngine(args.model, args.threads, profile.uses_hotwords, profile.hotword_score)
+
+        engine = build_engine(settings)
         if args.mode == "wav":
             return transcribe_wav(engine, settings, args)
         if sys.platform != "win32":
             raise RuntimeError("Live input is currently supported only on Windows.")
         from .windows import run
 
-        extra = {name: key for name, key in (("learn", args.correct_hotkey), ("snippet", args.snippet_hotkey)) if key}
-        run(engine, args.hotkey, settings, extra)
+        run(engine, settings, build_engine, (args.hotkey, args.correct_hotkey, args.snippet_hotkey))
         return 0
     except (ValueError, OSError, RuntimeError, wave.Error) as error:
         parser.exit(1, f"Error: {error}\n")

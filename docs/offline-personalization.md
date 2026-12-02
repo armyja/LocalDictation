@@ -9,24 +9,23 @@
 ```powershell
 $python = '.\.venv\Scripts\python.exe'
 & $python -m pip install -r requirements-windows.txt
-$settings = & $python -m local_dictation config
-New-Item -ItemType Directory -Force (Split-Path $settings) | Out-Null
-if (-not (Test-Path $settings)) { Copy-Item .\examples\settings.json $settings }
-& $python -m local_dictation --model $model live --hotkey MOUSE5 --correct-hotkey F9 --snippet-hotkey F10
+$settings = & $python -m local_dictation config --init
+notepad.exe $settings
+& $python -m local_dictation --model $model live
 ```
 
-已有 `settings.json` 时，可从示例复制所需字段到原文件。默认路径是 `%LOCALAPPDATA%\LocalDictation\settings.json`。启动时读入 JSON，可用全局 `--settings` 指定另一份文件。
+默认配置是 `%LOCALAPPDATA%\LocalDictation\settings.toml`，每个字段都有中文注释。托盘右键可打开文件和文件夹，保存后在空闲时加载。旧版默认 `settings.json` 中的有效设置会在第一次初始化时迁移，原 JSON 保留。可用全局 `--settings` 指定另一份 TOML 或兼容的 JSON。命令行显式指定的热键优先于文件配置。可将 [已启用的示例](../examples/settings.toml) 的相应字段复制到个人配置。
 
 | 设置 | 行为 |
 | --- | --- |
-| `corrections` | 错词到正确词的映射。较长规则优先，同一次输出只应用一轮。选择 F9 后先显示已知纠错，再显示附近或已配置的同音词。手动确认后才写入 JSON。 |
+| `[corrections]` | 错词到正确词的映射。较长规则优先，同一次输出只应用一轮。F9 会在一张表单里显示原词和可编辑的正确词，候选中已知纠错优先。按「记住纠错」才写入文件。 |
 | `context_hotwords` | 显式开启上下文加权。读取原生 Edit 或 Rich Edit 光标前后的约 1,024 个 UTF-16 单位。按用词离光标附近文本的出现位置选出有限词表，每次重新计算。 |
 | `context_terms` / `hotwords` | 前者是候选词，输入框附近出现才参与本场识别。后者始终提供给解码器。动态候选还包含附近出现的已确认正确词，以及带有「老师」「女士」等称谓的常见中文姓名。 |
 | `hotword_score` | 加权强度，默认 `1.5`，可设 `0.1` 到 `5`。提高时应复测常用同音词是否被误识别。 |
 | `final_punctuation` | 默认开启。预览和定稿统一处理中文标点旁的多余空格，定稿时给中文结尾补句号。可关闭。 |
 | `snippets` | 口令到模板的映射。只有专用热键录音允许触发，使用去标点和空格后的完整口令匹配。未命中不写入。多行模板适用于接受换行文本的控件。 |
 
-网页和 Electron 等自绘控件仍可差分上屏、应用纠错和使用模板。当前使用的 Win32 接口无法通用读取这类控件的选区或前文，F9 仍可手动填写。只有状态窗中的添加纠错或 F9 确认会修改词表，选区本身留给用户编辑。
+网页和 Electron 等自绘控件仍可差分上屏、应用纠错和使用模板。F9 会先尝试读取 Win32 或 UI Automation 选区，无法读取时可通过系统复制获取。上下文热词仍使用可以直接读取附近文字的原生控件。F9 或托盘手动添加的表单只有在按「记住纠错」后才修改词表，当前选区本身由用户编辑。见 [托盘、选区纠错和热加载](tray-and-settings.md)。
 
 ## 怎么做
 

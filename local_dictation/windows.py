@@ -1,13 +1,19 @@
 """Windows prototype for push-to-talk, microphone capture and text insertion."""
 
+import os
 import queue
+import subprocess
 import threading
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
 from time import monotonic
 
 from .core import Dictation, SAMPLE_RATE, Transcript
+from .correction_dialog import CorrectionDialog
+from .personalization import Personalization
+from .selection import Selection, read_selection
+from .settings import SettingsWatcher, initialize_settings
 from .stability import StablePreview
+from .tray import TrayIcon
 from .typing_delta import typing_delta
 from .win32 import NativeEditGuard, focused_target, install_hotkey, root_window, send_typing_delta
 
@@ -50,14 +56,14 @@ def _listen(engine, hotwords, stop: threading.Event, publish):
         publish(error)
 
 
-def run(engine, hotkey, personalization, extra_hotkeys):
+def run(engine, personalization, build_engine, overrides):
     root = tk.Tk()
-    root.title("Local Dictation")
-    root.minsize(380, 64)
-    status = tk.StringVar(value=f"切换到输入框，按住 {hotkey.upper()} 说话")
-    ttk.Label(root, textvariable=status, padding=(12, 12)).pack(anchor="w")
+    root.withdraw()
+    status = tk.StringVar()
 
     events: queue.SimpleQueue = queue.SimpleQueue()
+    reload_results: queue.SimpleQueue = queue.SimpleQueue()
+    watcher = SettingsWatcher(personalization.path)
     stop = threading.Event()
     worker = None
     target = None
@@ -65,10 +71,78 @@ def run(engine, hotkey, personalization, extra_hotkeys):
     typed = None
     interrupted = False
     learning = False
+    loading = False
+    next_check = 0.0
     mode = None
     preview = StablePreview()
     root.update_idletasks()
     own_window = root_window(root.winfo_id())
+    tray = None
+    unhook = None
+    binding = None
+
+    def ready():
+        status.set(f"待命 · 按住 {binding[0].upper()} 说话")
+
+    def publish(event):
+        if event == "learndown":
+            events.put(("learn", focused_target()))
+        else:
+            events.put(event)
+
+    def apply_settings(settings, recognizer):
+        nonlocal unhook, binding, personalization, engine
+        primary, correct, snippet = (override if override is not None else value for override, value in zip(
+            overrides, (settings.hotkey, settings.correct_hotkey, settings.snippet_hotkey), strict=True))
+        requested = (primary, correct, snippet)
+        if requested != binding:
+            extra = {name: key for name, key in (("learn", correct), ("snippet", snippet)) if key}
+            replacement = install_hotkey(primary, publish, extra)
+            if unhook:
+                unhook()
+            unhook, binding = replacement, requested
+        personalization, engine = settings, recognizer
+
+    def engine_key(settings):
+        return settings.hotword_score if settings.uses_hotwords else None
+
+    def check_settings():
+        nonlocal loading, next_check
+        if worker is not None or learning or monotonic() < next_check:
+            return
+        next_check = monotonic() + 0.4
+        try:
+            if loading:
+                if reload_results.empty():
+                    return
+                loading = False
+                updated, result = reload_results.get_nowait()
+                if isinstance(result, Exception):
+                    raise result
+                if watcher.signature() == watcher.previous:
+                    apply_settings(updated, result)
+                    status.set(f"配置已生效 · {binding[0].upper()}")
+            if not watcher.changed():
+                return
+            if not watcher.path.is_file():
+                raise ValueError("配置文件暂不可读")
+            updated = Personalization(watcher.path)
+            if engine_key(updated) == engine_key(personalization):
+                apply_settings(updated, engine)
+                status.set(f"配置已生效 · {binding[0].upper()}")
+                return
+
+            def prepare(profile):
+                try:
+                    reload_results.put((profile, build_engine(profile)))
+                except (ImportError, OSError, RuntimeError, ValueError) as error:
+                    reload_results.put((profile, error))
+
+            loading = True
+            status.set("正在重载热词设置")
+            threading.Thread(target=prepare, args=(updated,), daemon=True).start()
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            status.set(f"仍使用上次配置 · {error}")
 
     def still_focused():
         return target == focused_target()
@@ -79,33 +153,40 @@ def run(engine, hotkey, personalization, extra_hotkeys):
         stop.set()
         status.set(message)
 
-    def edit_rule(selection):
-        selected = selection.selected_text()[:64] if selection is not None else ""
-        context = selection.nearby_text() if selection is not None else ""
-        wrong = simpledialog.askstring("本地纠错", "原词", initialvalue=selected, parent=root)
-        if not wrong or not wrong.strip():
-            return
-        candidates = personalization.suggestions(wrong.strip(), context)
-        label = "正确词" + ("\n候选：" + "、".join(candidates) if candidates else "")
-        right = simpledialog.askstring("本地纠错", label, initialvalue=candidates[0] if candidates else "", parent=root)
-        if right and messagebox.askyesno("记住这条纠错", f"{wrong.strip()} → {right.strip()}\n写入本地纠错词表？", parent=root):
-            try:
-                personalization.remember(wrong, right)
-            except (OSError, ValueError) as error:
-                status.set(str(error))
-            else:
-                status.set("已记住这条纠错，下次听写生效")
-
-    def learn(selection=None):
+    def show_correction(selection):
         nonlocal learning
-        if worker is None and not learning:
-            learning = True
-            try:
-                edit_rule(selection)
-            finally:
-                learning = False
+        try:
+            if CorrectionDialog(root, selection, personalization).result:
+                status.set("已记住纠错，下次听写生效")
+            else:
+                ready()
+        finally:
+            learning = False
 
-    ttk.Button(root, text="添加纠错", command=learn).pack(anchor="w", padx=12, pady=(0, 12))
+    def capture_selection(focus, clipboard_owner):
+        try:
+            selected = read_selection(focus, clipboard_owner)
+        except (OSError, RuntimeError, ValueError):
+            selected = Selection()
+        events.put(selected)
+
+    def tray_command():
+        nonlocal learning
+        command = tray.menu(status.get())
+        try:
+            if command == 1:
+                personalization.path.parent.mkdir(parents=True, exist_ok=True)
+                os.startfile(str(personalization.path.parent))
+            elif command == 2:
+                initialize_settings(personalization.path)
+                subprocess.Popen(["notepad.exe", str(personalization.path)])
+            elif command == 3 and worker is None and not learning:
+                learning = True
+                root.after_idle(show_correction, Selection())
+            elif command == 4:
+                root.quit()
+        except (OSError, ValueError) as error:
+            status.set(str(error))
 
     def type_text(text):
         nonlocal typed
@@ -117,27 +198,31 @@ def run(engine, hotkey, personalization, extra_hotkeys):
             typed = normalized
 
     def poll():
-        nonlocal worker, target, guard, typed, interrupted, mode, preview
+        nonlocal worker, target, guard, typed, interrupted, mode, preview, learning
         if worker is not None and not interrupted and not still_focused():
             cancel("输入焦点已变化，已停止上屏")
         latest = None
         while not events.empty():
             event = events.get_nowait()
+            if event == "traymenu":
+                tray_command()
+                continue
+            if isinstance(event, Selection):
+                root.after_idle(show_correction, event)
+                continue
+            if isinstance(event, tuple) and event[0] == "learn":
+                if worker is None and not learning:
+                    learning = True
+                    status.set("正在读取选区")
+                    clipboard_owner = tray.window if personalization.selection_clipboard else None
+                    threading.Thread(target=capture_selection, args=(event[1], clipboard_owner), daemon=True).start()
+                continue
             if isinstance(event, str):
                 if learning:
                     continue
                 if event == "interrupt":
                     if worker is not None and not interrupted:
                         cancel("检测到键盘或鼠标操作，已停止上屏")
-                    continue
-                if event == "learndown" and worker is None:
-                    focus = focused_target()
-                    try:
-                        selection = NativeEditGuard.open(focus[1]) if focus and focus[0] != own_window else None
-                    except RuntimeError:
-                        selection = None
-                    # Wait until the hook callback and this poll have returned.
-                    root.after_idle(learn, selection)
                     continue
                 if worker is not None and event == mode + "up":
                     stop.set()
@@ -192,16 +277,22 @@ def run(engine, hotkey, personalization, extra_hotkeys):
             worker = None
             if not interrupted and mode != "snippet":
                 status.set("已在输入框定稿" if typed else "没有识别到语音")
+        check_settings()
         root.after(35, poll)
 
-    unhook = None
     try:
-        unhook = install_hotkey(hotkey, events.put, extra_hotkeys)
+        tray = TrayIcon(events.put)
+        status.trace_add("write", lambda *_: tray.status(status.get()))
+        apply_settings(personalization, engine)
+        ready()
         root.after(35, poll)
         root.mainloop()
     finally:
         if unhook is not None:
             unhook()
+        if tray is not None:
+            tray.close()
         stop.set()
         if worker is not None:
             worker.join(timeout=2)
+        root.destroy()

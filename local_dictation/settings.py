@@ -1,0 +1,131 @@
+"""Annotated configuration and atomic, comment-preserving edits."""
+
+import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+import tomllib
+
+
+DEFAULTS = '''# LocalDictation 本地设置。用 UTF-8 保存，修改在空闲时自动加载。
+# 字符串放在双引号内；行首的 # 是注释。示例行去掉 # 后才会生效。
+
+# 普通听写键。可以使用 F8、MOUSE5、MOUSE4 或 right ctrl。
+hotkey = "F8"
+# 选中错词后按此键。留空可关闭全局纠错键，托盘仍可手动添加。
+correct_hotkey = "F9"
+# true：原生接口读不到选区时，可临时复制文字并恢复系统剪贴板。
+selection_clipboard = true
+# 按住它说模板口令。留空会关闭此键。启用前应在 [snippets] 中添加模板。
+snippet_hotkey = ""
+
+# true：使用原生输入框的附近文字挑选本场热词；false：关闭上下文加权。
+context_hotwords = false
+# 仅在前文出现时加权的候选。示例：["马龙", "Local Dictation"]。
+context_terms = []
+# 每次都尝试加权的词。示例：["马龙"]。生僻字若不在词表中，请设置纠错。
+hotwords = []
+# 热词强度，范围 0.1–5。提高可能造成同音词误识别。
+hotword_score = 1.5
+# true：规范中文标点附近的空格并在定稿时补句号。
+final_punctuation = true
+
+[corrections]
+# 每行写一条 "错词" = "正确词"。预览和定稿都会应用。
+# "秦海洋" = "覃海洋"
+
+[snippets]
+# 每行写一条 "口令" = "展开文本"。用 \\n 表示换行。仅模板热键会触发。
+# "插入日报模板" = "今日完成：\\n遇到的问题：\\n明日计划："
+'''
+
+
+def settings_path():
+    return Path(os.environ.get("LOCALAPPDATA", Path.home() / ".config")) / "LocalDictation" / "settings.toml"
+
+
+def uses_json(path):
+    return path.suffix.lower() == ".json"
+
+
+def read_settings(path):
+    if not path.is_file():
+        return {}
+    text = path.read_text(encoding="utf-8-sig")
+    return json.loads(text) if uses_json(path) else tomllib.loads(text)
+
+
+def initialize_settings(path):
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if uses_json(path):
+        text = "{}\n"
+    else:
+        text = DEFAULTS
+        if path.name == "settings.toml" and (legacy := path.with_suffix(".json")).is_file():
+            import tomlkit
+
+            old = read_settings(legacy)
+            if not isinstance(old, dict):
+                raise ValueError("旧 settings.json 必须包含 JSON 对象")
+            document = tomlkit.parse(DEFAULTS)
+            for key in document:
+                if key not in old:
+                    continue
+                if key in ("corrections", "snippets") and isinstance(old[key], dict):
+                    for source, target in old[key].items():
+                        document[key][source] = target
+                else:
+                    document[key] = old[key]
+            text = tomlkit.dumps(document)
+    try:
+        with path.open("x", encoding="utf-8", newline="\n") as file:
+            file.write(text)
+    except FileExistsError:
+        pass
+
+
+def save_correction(path, wrong, right):
+    if uses_json(path):
+        document = read_settings(path)
+        document.setdefault("corrections", {})[wrong] = right
+        text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    else:
+        import tomlkit
+
+        initialize_settings(path)
+        document = tomlkit.parse(path.read_text(encoding="utf-8-sig"))
+        if "corrections" not in document:
+            document.add("corrections", tomlkit.table())
+        document["corrections"][wrong] = right
+        text = tomlkit.dumps(document)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file = NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", newline="\n", delete=False)
+    temporary = Path(file.name)
+    try:
+        with file:
+            file.write(text)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+class SettingsWatcher:
+    def __init__(self, path):
+        self.path = path
+        self.previous = self.signature()
+
+    def signature(self):
+        try:
+            stat = self.path.stat()
+        except FileNotFoundError:
+            return None
+        return stat.st_mtime_ns, stat.st_size, stat.st_ino
+
+    def changed(self):
+        current = self.signature()
+        if current == self.previous:
+            return False
+        self.previous = current
+        return True

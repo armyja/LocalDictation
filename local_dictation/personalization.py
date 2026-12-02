@@ -1,20 +1,15 @@
 """Local spelling rules, per-session hotwords and explicit voice snippets."""
 
-import json
-import os
 from pathlib import Path
 import re
-from tempfile import NamedTemporaryFile
 from unicodedata import category, normalize
+
+from .settings import read_settings, save_correction
 
 
 _cjk = r"[\u3400-\u9fff]"
 _name = re.compile(rf"([王李张刘陈杨黄赵周吴徐孙马胡朱郭何高林郑梁谢唐许韩曹邓彭萧曾覃秦]{_cjk}{{1,2}})(?=先生|女士|老师|医生|教授|说[：:])")
 _allowed_hotword = re.compile(r"[\w .'-]{2,64}\Z")
-
-
-def settings_path():
-    return Path(os.environ.get("LOCALAPPDATA", Path.home() / ".config")) / "LocalDictation" / "settings.json"
 
 
 def _trigger(text):
@@ -24,14 +19,20 @@ def _trigger(text):
 class Personalization:
     def __init__(self, path: Path):
         self.path = path
-        self.data = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
+        self.data = read_settings(path)
         if not isinstance(self.data, dict):
-            raise ValueError("Settings must contain a JSON object")
+            raise ValueError("配置文件必须包含键值设置")
+        self.hotkey = self._key("hotkey", "F8")
+        self.correct_hotkey = self._key("correct_hotkey", "F9")
+        self.snippet_hotkey = self._key("snippet_hotkey", "")
+        if not self.hotkey:
+            raise ValueError("普通听写热键不能为空")
         self.context_enabled = self.data.get("context_hotwords", False)
         self.punctuation = self.data.get("final_punctuation", True)
+        self.selection_clipboard = self.data.get("selection_clipboard", True)
         self.hotword_score = self.data.get("hotword_score", 1.5)
-        if not isinstance(self.context_enabled, bool) or not isinstance(self.punctuation, bool):
-            raise ValueError("'context_hotwords' and 'final_punctuation' must be true or false")
+        if not all(isinstance(value, bool) for value in (self.context_enabled, self.punctuation, self.selection_clipboard)):
+            raise ValueError("context_hotwords、final_punctuation 和 selection_clipboard 必须是布尔值")
         if type(self.hotword_score) not in (int, float) or not 0.1 <= self.hotword_score <= 5:
             raise ValueError("'hotword_score' must be between 0.1 and 5")
         self.hotwords = self._terms("hotwords")
@@ -44,6 +45,12 @@ class Personalization:
                 raise ValueError("Snippet triggers must be unique and contents may contain only text and line breaks")
             self.snippets[key] = text
         self._compile_corrections()
+
+    def _key(self, key, default):
+        value = self.data.get(key, default)
+        if not isinstance(value, str):
+            raise ValueError(f"'{key}' 必须是字符串")
+        return value.strip()
 
     def _mapping(self, key):
         value = self.data.get(key, {})
@@ -77,21 +84,9 @@ class Personalization:
         wrong, right = wrong.strip(), right.strip()
         if not wrong or not right or wrong == right or "\n" in wrong + right or "\r" in wrong + right:
             raise ValueError("请填写不同的原词和正确词，且不要换行")
-        # Keep edits to other settings made since this instance started.
-        data = Personalization(self.path).data
-        corrections = {**data.get("corrections", {}), wrong: right}
-        data["corrections"] = corrections
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        f = NamedTemporaryFile(mode="w", dir=self.path.parent, encoding="utf-8", delete=False)
-        temp = Path(f.name)
-        try:
-            with f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-                f.write("\n")
-            temp.replace(self.path)
-        finally:
-            temp.unlink(missing_ok=True)
-        self.data, self.corrections = data, corrections
+        latest = Personalization(self.path)
+        save_correction(self.path, wrong, right)
+        self.corrections = {**latest.corrections, wrong: right}
         self._compile_corrections()
 
     def format(self, text, final=False):

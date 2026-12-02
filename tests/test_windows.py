@@ -1,7 +1,9 @@
 import ctypes as c
 from ctypes import wintypes as w
 import os
+from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
@@ -221,3 +223,85 @@ class WindowsTests(unittest.TestCase):
             root.update()
             sleep(0.01)
         self.assertEqual(widget.get("1.0", "end-1c"), template)
+
+    @unittest.skipUnless(os.getenv("LOCAL_DICTATION_TEST_INPUT") == "1", "requires an interactive desktop")
+    def test_selection_prefills_a_single_correction_form(self):
+        import tkinter as tk
+        from local_dictation.correction_dialog import CorrectionDialog
+        from local_dictation.personalization import Personalization
+        from local_dictation.selection import read_selection
+
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        profile = Personalization(Path(folder.name) / "settings.toml")
+        hwnd = self.make_edit("前言秦海洋后记", visible=True)
+        user32 = win32.user32
+        user32.SetFocus.argtypes = (w.HWND,)
+        user32.SetForegroundWindow(hwnd)
+        user32.SetFocus(hwnd)
+        win32._send(hwnd, 0xB1, 2, 5)
+        selection = read_selection((hwnd, hwnd))
+        self.assertEqual(selection.text, "秦海洋")
+
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        seen = []
+
+        def interact():
+            dialog = next(child for child in root.winfo_children() if isinstance(child, CorrectionDialog))
+            seen.extend([dialog.wrong.get(), dialog.right.get()])
+            dialog.right.set("覃海洋")
+            dialog.ok()
+
+        root.after(100, interact)
+        dialog = CorrectionDialog(root, selection, profile)
+        self.assertTrue(dialog.result)
+        self.assertEqual(seen, ["秦海洋", ""])
+        self.assertEqual(Personalization(profile.path).corrections["秦海洋"], "覃海洋")
+
+    @unittest.skipUnless(os.getenv("LOCAL_DICTATION_TEST_INPUT") == "1", "requires an interactive desktop")
+    def test_tray_and_live_settings_keep_last_valid_profile(self):
+        import tkinter as tk
+        from local_dictation import windows
+        from local_dictation.personalization import Personalization
+        from local_dictation.settings import initialize_settings
+        from local_dictation.tray import TrayIcon, _notify_message
+
+        events = []
+        tray = TrayIcon(events.append)
+        try:
+            tray.status("测试")
+            signal = 0x007B if tray.modern_callbacks else 0x0205
+            tray._dispatch(tray.window, _notify_message, 0, signal)
+            self.assertEqual(events, ["traymenu"])
+        finally:
+            tray.close()
+
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "settings.toml"
+        initialize_settings(path)
+        profile = Personalization(path)
+        root = tk.Tk()
+        bindings, reloaded, notices = [], [], []
+
+        def install(name, *_):
+            bindings.append(name)
+            return lambda: None
+
+        def build(settings):
+            reloaded.append(settings.hotword_score)
+            return object()
+
+        with patch.object(windows.tk, "Tk", return_value=root), \
+             patch.object(windows, "install_hotkey", side_effect=install), \
+             patch.object(windows.TrayIcon, "status", side_effect=notices.append):
+            root.after(100, lambda: path.write_text('hotkey = [', encoding="utf-8"))
+            root.after(750, lambda: path.write_text('hotkey = "MOUSE5"\ncontext_hotwords = true\n', encoding="utf-8"))
+            root.after(2000, root.quit)
+            windows.run(object(), profile, build, (None, None, None))
+        self.assertEqual(bindings, ["F8", "MOUSE5"])
+        self.assertEqual(reloaded, [1.5])
+        self.assertTrue(any("仍使用上次配置" in notice for notice in notices))
+        self.assertTrue(any("配置已生效" in notice for notice in notices))
