@@ -16,8 +16,12 @@ _SECTIONS = {"万": 10000, "亿": 100000000}
 _NUMBER = "〇零一二三四五六七八九十百千万亿两"
 DIGIT = "〇零一二三四五六七八九"
 
+# 幺 and 洞 are how people read 1 and 0 into a phone or an address.
+ALIASES = {"幺": "一", "洞": "零"}
+_SPOKEN_DIGITS = DIGIT + "".join(ALIASES)
+
 # Idioms that look like numbers but are words.
-IDIOMS = frozenset({"千万", "万万", "万一", "一一", "两两", "十万八千", "千千万万"})
+IDIOMS = frozenset({"千万", "万万", "万一", "一一", "两两", "十万八千", "千千万万", "一五一十"})
 # A lone 十 is a number except in these fixed phrases.
 SHI_FOLLOWERS = "分足成全有之美拿"
 # A single digit becomes a number before these, because the noun makes it a count.
@@ -26,6 +30,7 @@ MEASURES = "号月日岁元米度倍斤克吨厘"
 DECIMAL_FOLLOWERS = "倍万元米度秒分斤克吨升"
 _CJK = re.compile(r"[\u3400-\u9fff]")
 
+ALIASED = re.compile(rf"[{_SPOKEN_DIGITS}点]+")
 PERCENT = re.compile(rf"百分之([{_NUMBER}]+(?:点[{DIGIT}]+)?)")
 YEAR = re.compile(rf"([{DIGIT}]{{4}})年")
 ADDRESS = re.compile(rf"[{DIGIT}]+(?:点[{DIGIT}]+){{2,}}")
@@ -94,6 +99,15 @@ def digits(text):
     return "".join(str(_DIGITS[char]) for char in text)
 
 
+def spelled_digits(run):
+    """Read 三零五 as 305. Return None for words that only look like digits."""
+    if run in IDIOMS:
+        return None
+    if any(first == second and first not in "零〇" for first, second in zip(run, run[1:])):
+        return None  # 三三两两 is not a number
+    return digits(run)
+
+
 def number_text(token):
     """Return an Arabic reading of a Chinese numeral or decimal, or None."""
     if "点" in token:
@@ -120,7 +134,12 @@ def _numeral(match, text):
     if run in IDIOMS:
         return run
     if len(run) > 1 and not any(char in _UNITS or char in _SECTIONS for char in run):
-        return run  # 一九二 is a digit string, not a number
+        spelled = spelled_digits(run)
+        if spelled is None:
+            return run
+        if len(run) >= 3 or run[:1] in "零〇" or run[-1:] in "零〇":
+            return spelled
+        return run  # 一二 and 三五 are usually words
     value = parse(run)
     if value is None:
         return run
@@ -155,10 +174,21 @@ def _percent(match):
     return f"{text}%" if text is not None else match[0]
 
 
+def _unalias(match):
+    run = match[0]
+    spelled = [char for char in run if char in _SPOKEN_DIGITS]
+    if len(spelled) < 2:
+        return run
+    if all(char in ALIASES for char in spelled) and any(a == b for a, b in zip(run, run[1:])):
+        return run  # 黑洞洞, 幺幺 are words, not digits
+    return "".join(ALIASES.get(char, char) for char in run)
+
+
 def to_arabic(text, operators=False):
     """Rewrite spoken numbers, percentages and addresses. ``operators`` adds + - × ÷ =."""
     if not text:
         return text
+    text = ALIASED.sub(_unalias, text)
     text = PERCENT.sub(_percent, text)
     text = YEAR.sub(lambda match: f"{digits(match[1])}年", text)
     text = ADDRESS.sub(lambda match: ".".join(digits(part) for part in match[0].split("点")), text)

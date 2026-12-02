@@ -41,6 +41,23 @@ class ArabicTests(unittest.TestCase):
     def test_dates(self):
         self.check("二〇二六年十月三号", "2026年10月3号")
 
+    def test_one_read_as_yao_and_zero_as_dong(self):
+        self.check("我的手机号是幺三八零零幺三八零零零", "我的手机号是13800138000")
+        self.check("服务器地址是幺九二点幺六八点幺点幺", "服务器地址是192.168.1.1")
+        self.check("工号是幺零零八六", "工号是10086")
+        self.check("幺点五倍", "1.5倍")
+        self.check("洞幺", "01")
+
+    def test_words_with_yao_or_dong_are_left_alone(self):
+        for text in ("黑洞洞的天", "山洞里", "幺妹来了", "漏洞百出"):
+            self.check(text, text)
+
+    def test_spelled_room_numbers(self):
+        self.check("房间号是三零五", "房间号是305")
+        self.check("一五一十说清楚", "一五一十说清楚")
+        self.check("三三两两的人", "三三两两的人")
+        self.check("一二线城市的差别", "一二线城市的差别")
+
     def test_phone_numbers(self):
         self.check("一三八〇〇一三八〇〇〇", "13800138000")
 
