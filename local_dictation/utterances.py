@@ -673,6 +673,7 @@ def corpus_workbench_html() -> str:
       <button onclick="loadAll()">刷新</button>
       <a href="/v1/utterances?limit=200" target="_blank"><button type="button">导出 JSON</button></a>
     </div>
+    <p><a href="/lexicon-transfer">下载个人词库到手机</a></p>
     <div id="stats" class="row" style="margin-top:10px"></div>
   </div>
   <div id="list"></div>

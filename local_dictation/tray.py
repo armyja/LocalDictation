@@ -87,6 +87,7 @@ class TrayIcon:
         if not menu:
             return None
         entries = {1: "打开配置文件夹", 2: "打开配置文件", 3: "手动添加纠错", 4: "退出 LocalDictation"}
+        entries = {8: "导入个人词库文件", 9: "撤销最近一次词库导入", **entries}
         if has_lexicon:
             entries = {6: "个人词库", **entries}
         if has_trigger_settings:

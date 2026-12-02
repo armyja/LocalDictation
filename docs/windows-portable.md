@@ -30,3 +30,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build.ps
 - [PyInstaller 使用文档](https://www.pyinstaller.org/en/stable/usage.html)说明目录分发和二进制资源打包参数。
 - [Sherpa-ONNX X-ASR](https://k2-fsa.github.io/sherpa/onnx/x-asr/index.html#streaming-models)提供 `480ms-punct-int8` 模型及验证样例。
 - [X-ASR 上游许可证](https://github.com/Gilgamesh-J/X-ASR/blob/main/LICENSE)随 ZIP 放在 `licenses/X-ASR.txt`。
+
+
+## 从家庭服务导入个人词库
+
+手机和家庭 Windows 或 Mac 在同一局域网时，用手机浏览器打开家庭服务的 `/lexicon-transfer`，按提示下载 `localdictation-lexicon.json`。也可以从语料对照台点击「下载个人词库到手机」。文件包含热词、别名与当前纠错规则。
+
+把文件转到公司 Windows。右键 LocalDictation 托盘图标，选择「导入个人词库文件」。导入在本机完成，已有同键纠错优先。重复导入同一个文件不会重复计入词条或规则。若导入后还没有新的词库改动，托盘的「撤销最近一次词库导入」可恢复导入前状态。

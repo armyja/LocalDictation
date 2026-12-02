@@ -19,7 +19,7 @@ from time import perf_counter, time_ns
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import doubao_bridge, edit_learning, lexicon, utterances
+from . import doubao_bridge, edit_learning, lexicon, lexicon_transfer, utterances
 from .core import Dictation, SAMPLE_RATE
 from .personalization import Personalization
 from .phonetic import PhoneticIndex
@@ -1091,6 +1091,58 @@ def create_server(
             query_params = parse_qs(parsed.query)
             if path in ("/healthz", "/v1/health"):
                 self._send_json(200, runtime.health())
+                return
+            if path == "/lexicon-transfer":
+                self._send_bytes(200, "text/html; charset=utf-8", """<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>下载 LocalDictation 个人词库</title>
+<body style="font:1rem system-ui;max-width:32rem;margin:2rem auto;padding:0 1rem">
+<h1>下载个人词库</h1>
+<p>将下载热词、别名和纠错规则。可带到离线 Windows 导入。</p>
+<form id="download">
+<label>服务访问密钥（如已设置） <input id="key" type="password" autocomplete="off"></label>
+<p><button>下载词库文件</button></p>
+</form>
+<p id="status" role="status"></p>
+<script>
+document.getElementById('download').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const key = document.getElementById('key').value.trim();
+  const status = document.getElementById('status');
+  status.textContent = '正在准备词库';
+  try {
+    const response = await fetch('/v1/lexicon/transfer', {
+      headers: key ? {'Authorization': 'Bearer ' + key} : {}, cache: 'no-store'
+    });
+    if (response.status === 401) throw new Error('请检查服务访问密钥');
+    if (!response.ok) throw new Error('下载失败，请检查家庭服务是否正常');
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'localdictation-lexicon.json';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    status.textContent = '词库文件已交给浏览器下载';
+  } catch (error) {
+    status.textContent = error.message;
+  }
+});
+</script></body></html>""".encode("utf-8"))
+                return
+            if path == "/v1/lexicon/transfer":
+                if not self._check_auth():
+                    return
+                with runtime._lock:
+                    data = lexicon_transfer.export_file(runtime.profile.lexicon_path)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{lexicon_transfer.FILENAME}"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
                 return
             if path in ("/corpus", "/corpus/"):
                 self._send_bytes(

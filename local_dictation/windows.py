@@ -10,8 +10,10 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+from tkinter import filedialog, messagebox
 from time import monotonic
 
+from . import lexicon_transfer
 from .core import Dictation, SAMPLE_RATE, Transcript
 from .correction_dialog import CorrectionDialog
 from .edit_learning import correction_candidate
@@ -263,6 +265,33 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
 
         threading.Thread(target=read_choice, daemon=True).start()
 
+    def transfer_dictionary(undo):
+        nonlocal learning, pending_correction
+        learning = True
+        try:
+            if undo:
+                if not messagebox.askyesno("个人词库", "撤销最近一次导入？", parent=root):
+                    return
+                restored = lexicon_transfer.undo_import(personalization.lexicon_path)
+                result = "已撤销导入" if restored else "没有可以撤销的导入"
+            else:
+                filename = filedialog.askopenfilename(
+                    parent=root, title="导入个人词库", filetypes=[("个人词库 JSON", "*.json")]
+                )
+                if not filename:
+                    return
+                with Path(filename).open("rb") as bundle:
+                    entries, rules = lexicon_transfer.import_file(
+                        personalization.lexicon_path, bundle.read(lexicon_transfer.MAX_BYTES + 1)
+                    )
+                result = f"已合并 {entries} 个词条、{rules} 条纠错规则"
+            pending_correction = None
+            messagebox.showinfo("个人词库", result, parent=root)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("个人词库", str(error), parent=root)
+        finally:
+            learning = False
+
     def tray_command():
         nonlocal learning, pending_correction
         command = tray.menu(status.get(), has_trigger_settings=has_trigger_settings, has_lexicon=has_gui,
@@ -283,6 +312,8 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 open_settings_window()
             elif command == 6:
                 open_settings_window(dictionary=True)
+            elif command in (8, 9) and worker is None and not learning and not loading and settings_process is None:
+                transfer_dictionary(undo=command == 9)
             elif command == 7 and worker is None and not learning and settings_process is None:
                 if pending_correction is not None and personalization.learning_enabled:
                     original, replacement = pending_correction

@@ -187,6 +187,15 @@ class UtteranceArchiveTests(unittest.TestCase):
             self.assertIn("Redis", runtime.profile.learned_hotwords)
             self.assertNotIn("瑞迪斯", runtime.profile.corrections)
 
+            with urlopen(
+                Request(f"http://127.0.0.1:{port}/v1/lexicon/transfer", headers={"Authorization": "Bearer tok"}),
+                timeout=5,
+            ) as resp:
+                self.assertIn("attachment", resp.headers["Content-Disposition"])
+                transfer = json.load(resp)
+            self.assertEqual(transfer["entries"], [{"term": "Redis", "aliases": ["瑞迪斯"]}])
+            self.assertNotIn("correction_events", transfer)
+
             # 4. Stats & workbench HTML endpoints work
             with urlopen(
                 Request(f"http://127.0.0.1:{port}/v1/utterances/stats", headers={"Authorization": "Bearer tok"}),
