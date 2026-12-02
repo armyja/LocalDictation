@@ -23,7 +23,15 @@ $model = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\downl
 & $python -m local_dictation --model $model live --hotkey f8
 ```
 
-把光标放进记事本等编辑器，按住 **F8** 说话，松手提交。预览显示在独立窗口。如果检测到焦点控件变化，定稿会留在预览窗口。关闭预览窗口即可退出。安装依赖和首次下载模型需要联网，语音识别在本机运行。运行源码无需构建 EXE。
+把光标放进记事本等编辑器，按住 **F8** 说话，松手定稿。支持的 Windows 原生输入框会在光标处更新临时识别结果。网页、Electron 编辑器和其他自绘输入框使用独立窗口预览，松手时再发送最终稿。关闭预览窗口即可退出。安装依赖和首次下载模型需要联网，语音识别在本机运行。运行源码无需构建 EXE。
+
+### 更换按住说话的键
+
+```powershell
+& $python -m local_dictation --model $model live --hotkey MOUSE5
+```
+
+把 `MOUSE5` 换成 `MOUSE4`、`ctrl`、`left ctrl`、`right ctrl`、`F9` 等单键即可。程序打开时会接管所选键，`ctrl` 会占用两侧 Ctrl 并影响 Ctrl 组合键。可只指定右 Ctrl，保留左 Ctrl 的正常操作。若希望始终在独立窗口预览，可加 `--preview window`。输入框内预览和热键说明见 [Windows 听写交互](docs/windows-dictation.md)。
 
 ## 模型与源码目录
 

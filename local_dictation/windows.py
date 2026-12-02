@@ -1,33 +1,12 @@
 """Windows prototype for push-to-talk, microphone capture and text insertion."""
 
-import ctypes
-from ctypes import wintypes
 import queue
-import sys
 import threading
 import tkinter as tk
 from tkinter import ttk
 
 from .core import Dictation, SAMPLE_RATE, Transcript
-
-
-class _GuiThreadInfo(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
-        ("hwndActive", wintypes.HWND), ("hwndFocus", wintypes.HWND),
-        ("hwndCapture", wintypes.HWND), ("hwndMenuOwner", wintypes.HWND),
-        ("hwndMoveSize", wintypes.HWND), ("hwndCaret", wintypes.HWND),
-        ("rcCaret", wintypes.RECT),
-    ]
-
-
-def _focused_target():
-    user32 = ctypes.windll.user32
-    info = _GuiThreadInfo()
-    info.cbSize = ctypes.sizeof(info)
-    if user32.GetGUIThreadInfo(0, ctypes.byref(info)) and info.hwndFocus:
-        return info.hwndActive, info.hwndFocus
-    return None
+from .win32 import InlineEdit, focused_target, install_hotkey, root_window
 
 
 def _listen(engine, stop: threading.Event, publish):
@@ -68,9 +47,7 @@ def _listen(engine, stop: threading.Event, publish):
         publish(error)
 
 
-def run(engine, hotkey: str):
-    if sys.platform != "win32":
-        raise RuntimeError("Live input is currently supported only on Windows.")
+def run(engine, hotkey: str, inline_preview: bool = True):
     import keyboard
 
     root = tk.Tk()
@@ -85,15 +62,20 @@ def run(engine, hotkey: str):
     stop = threading.Event()
     worker = None
     target = None
+    inline = None
+    target_changed = False
     pressed = False
     root.update_idletasks()
-    ancestor = ctypes.windll.user32.GetAncestor
-    ancestor.argtypes = (wintypes.HWND, wintypes.UINT)
-    ancestor.restype = wintypes.HWND
-    own_window = ancestor(root.winfo_id(), 2)
+    own_window = root_window(root.winfo_id())
+
+    def still_focused():
+        return target == focused_target()
 
     def poll():
-        nonlocal pressed, worker, target
+        nonlocal pressed, worker, target, inline, target_changed
+        if worker is not None and not still_focused():
+            target_changed = True
+            stop.set()
         while not events.empty():
             event = events.get_nowait()
             if isinstance(event, str):
@@ -104,23 +86,37 @@ def run(engine, hotkey: str):
                 if not down:
                     stop.set()
                 elif worker is None:
-                    target = _focused_target()
+                    target = focused_target()
                     if target is None or target[0] == own_window:
                         status.set("先将光标放进要输入的窗口")
                         continue
                     stop.clear()
                     preview.set("")
-                    status.set("正在听写")
+                    target_changed = False
+                    inline = InlineEdit.open(target[1]) if inline_preview else None
+                    status.set("正在听写 · 输入框预览" if inline else "正在听写 · 独立窗口预览")
                     worker = threading.Thread(target=_listen, args=(engine, stop, events.put), daemon=True)
                     worker.start()
             elif isinstance(event, Transcript):
                 preview.set(event.text)
+                if not target_changed and not still_focused():
+                    target_changed = True
+                    stop.set()
+                if inline is not None and not target_changed:
+                    try:
+                        target_changed = not inline.update(event.text, still_focused)
+                    except (RuntimeError, ValueError):
+                        target_changed = True
+                    if target_changed:
+                        status.set("输入位置已变化，后续结果保留在此处")
                 if event.final:
                     worker = None
-                    if not event.text:
+                    if target_changed:
+                        status.set("输入位置已变化，结果保留在此处")
+                    elif not event.text:
                         status.set("没有识别到语音")
-                    elif target != _focused_target():
-                        status.set("输入窗口已变化，结果留在此处")
+                    elif inline is not None:
+                        status.set("已在输入框定稿")
                     else:
                         try:
                             keyboard.write(event.text, exact=True)
@@ -132,12 +128,14 @@ def run(engine, hotkey: str):
                 status.set(str(event))
         root.after(35, poll)
 
-    hook = keyboard.hook_key(hotkey, lambda event: events.put(event.event_type), suppress=True)
-    root.after(35, poll)
+    unhook = None
     try:
+        unhook = install_hotkey(hotkey, events.put)
+        root.after(35, poll)
         root.mainloop()
     finally:
-        keyboard.unhook(hook)
+        if unhook is not None:
+            unhook()
         stop.set()
         if worker is not None:
             worker.join(timeout=2)

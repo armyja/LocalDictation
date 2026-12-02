@@ -1,5 +1,6 @@
 from argparse import ArgumentParser
 from pathlib import Path
+import sys
 from time import perf_counter
 import wave
 
@@ -41,15 +42,19 @@ def main() -> int:
     wav.add_argument("file", type=Path)
     wav.add_argument("--partials", action="store_true")
     live = commands.add_parser("live", help="Windows microphone, live preview and final insertion")
-    live.add_argument("--hotkey", default="f8", help="Single push-to-talk key, default F8")
+    live.add_argument("--hotkey", default="f8", help="Hold one key or mouse button (F8, right ctrl, MOUSE5)")
+    live.add_argument("--preview", choices=("inline", "window"), default="inline",
+                      help="Show previews in compatible input controls or in the separate window")
     args = parser.parse_args()
     try:
         engine = XasrEngine(args.model, args.threads)
         if args.mode == "wav":
             return transcribe_wav(engine, args.file, args.partials)
+        if sys.platform != "win32":
+            raise RuntimeError("Live input is currently supported only on Windows.")
         from .windows import run
 
-        run(engine, args.hotkey)
+        run(engine, args.hotkey, inline_preview=args.preview == "inline")
         return 0
     except (ValueError, OSError, RuntimeError, wave.Error) as error:
         parser.exit(1, f"Error: {error}\n")
