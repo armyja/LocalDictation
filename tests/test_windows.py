@@ -134,6 +134,37 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in capture.call_args_list], ["MOUSE4", "MOUSE4", "MOUSE5"])
         self.assertEqual(events, ["interrupt", "down", "up"])
 
+    def test_shift_side_button_retry_keeps_its_release_when_shift_is_released_first(self):
+        events = []
+        with patch.object(win32, "_install_hook") as install, \
+             patch.object(win32.user32, "GetAsyncKeyState", side_effect=lambda key: 0x8000 if key == 0x10 else 0) as state:
+            win32.install_hotkey("MOUSE5", events.append)
+            mouse = install.call_args.args[1]
+            button = win32._MouseEvent(data=2 << 16)
+            self.assertEqual(mouse(0, 0x020B, c.addressof(button)), 1)
+            state.side_effect = None
+            state.return_value = 0
+            self.assertEqual(mouse(0, 0x020C, c.addressof(button)), 1)
+            mouse(0, 0x020B, c.addressof(button))
+            mouse(0, 0x020C, c.addressof(button))
+        self.assertEqual(events, ["retrydown", "retryup", "down", "up"])
+
+    def test_retry_replaces_only_the_verified_span_and_leaves_other_edits_alone(self):
+        hwnd = self.make_edit("前旧后")
+        win32._send(hwnd, 0xB1, 1, 2)
+        guard = win32.NativeEditGuard.open(hwnd)
+        original = c.create_unicode_buffer("原稿😀")
+        win32._send(hwnd, 0xC2, 1, c.addressof(original))
+        with self.assertRaises(RuntimeError):
+            guard.replace_last("原稿😀", "新稿", lambda: False)
+        self.assertTrue(guard.matches("原稿😀"))
+        guard.replace_last("原稿😀", "新稿", lambda: True)
+        self.assertEqual(guard._snapshot()[0].decode("utf-16-le"), "前新稿后")
+        win32._send(hwnd, 0xB1, 0, 0)
+        with self.assertRaises(RuntimeError):
+            guard.replace_last("新稿", "无效", lambda: True)
+        self.assertEqual(guard._snapshot()[0].decode("utf-16-le"), "前新稿后")
+
     @unittest.skipUnless(os.getenv("LOCAL_DICTATION_TEST_INPUT") == "1", "requires an interactive desktop")
     def test_actual_sendinput_revises_text_in_an_edit_control(self):
         hwnd = self.make_edit("前后", visible=True)

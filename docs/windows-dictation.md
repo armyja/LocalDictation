@@ -50,6 +50,12 @@ flowchart TD
 3. 把 `hotkey` 改成 `right ctrl` 后重测。Windows 交互测试可先设 `$env:LOCAL_DICTATION_TEST_INPUT='1'`，再运行单元测试。测试会短暂聚焦自建原生输入框和 Tk 自绘控件，以验证真实 `SendInput` 事件。
 4. 快速说一个两字词（例如「新歌」）后立即松手，应稳定得到两个字；托盘短暂显示「正在补录尾音」。按住超过 1.5 秒的句子不应感觉定稿变慢。
 
+## 重说上一段
+
+普通听写定稿后，光标留在原输入框。按住 **Shift + 听写侧键** 重说，松开侧键时用新定稿替换上一段。重录期间原稿留在原处。静音、切换焦点、移动光标或改动原文都会保留原稿。单独按住侧键仍然开始一轮新听写。
+
+重说目前支持能通过 Win32 核对整段文本和光标的 Unicode Edit 与 Rich Edit。浏览器、自绘编辑器和其他未知控件仍可使用普通听写。重说仅在能复核范围的控件中启用。
+
 ## 参考资料
 
 - [Aura 的 `diff_and_type` 上屏逻辑](https://github.com/malashkadev/aura/blob/main/src-tauri/src/lib.rs)和[键盘模拟层](https://github.com/malashkadev/aura/blob/main/src-tauri/src/keyboard_simulator.rs)展示了流式稿和已打文字的差分、退格与 Unicode 输入。

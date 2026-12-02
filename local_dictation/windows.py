@@ -99,6 +99,8 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
     loading = False
     next_check = 0.0
     mode = None
+    last_dictation = None
+    retry_original = None
     preview = StablePreview()
     root.update_idletasks()
     own_window = root_window(root.winfo_id())
@@ -278,12 +280,16 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
 
     def poll():
         nonlocal worker, target, guard, typed, interrupted, mode, preview, learning, settings_process
+        nonlocal last_dictation, retry_original
         if worker is not None and not interrupted and not still_focused():
             cancel("输入焦点已变化，已停止上屏")
+        if last_dictation is not None and last_dictation[0] != focused_target():
+            last_dictation = None
         latest = None
         while not events.empty():
             event = events.get_nowait()
             if event == "traymenu":
+                last_dictation = None
                 tray_command()
                 continue
             if isinstance(event, tuple) and event[0] == "settings-side":
@@ -324,6 +330,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 continue
             if isinstance(event, tuple) and event[0] == "learn":
                 if worker is None and not learning and settings_process is None:
+                    last_dictation = None
                     learning = True
                     status.set("正在读取选区")
                     clipboard_owner = tray.window if personalization.selection_clipboard else None
@@ -332,14 +339,16 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             if isinstance(event, str):
                 if learning or settings_process is not None:
                     continue
-                if event == "interrupt":
+                if event in ("interrupt", "shift"):
+                    if event == "interrupt":
+                        last_dictation = None
                     if worker is not None and not interrupted:
                         cancel("检测到键盘或鼠标操作，已停止上屏")
                     continue
                 if worker is not None and event == mode + "up":
                     stop.set()
-                elif worker is None and event in ("down", "snippetdown"):
-                    mode = "snippet" if event == "snippetdown" else ""
+                elif worker is None and event in ("down", "snippetdown", "retrydown"):
+                    mode = event.removesuffix("down")
                     if mode == "snippet" and not personalization.snippets:
                         status.set("请先在本地设置中添加语音模板")
                         continue
@@ -348,7 +357,17 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                         status.set("先将光标放进要输入的窗口")
                         continue
                     try:
-                        guard = NativeEditGuard.open(target[1])
+                        retry_original = None
+                        if mode == "retry":
+                            if last_dictation is None or last_dictation[0] != target:
+                                raise RuntimeError("当前输入框没有可重说的上一段")
+                            _, guard, retry_original = last_dictation
+                            if not guard.matches(retry_original):
+                                last_dictation = None
+                                raise RuntimeError("上次文字或光标已变化，已取消重说")
+                        else:
+                            last_dictation = None
+                            guard = NativeEditGuard.open(target[1])
                     except RuntimeError as error:
                         status.set(str(error))
                         continue
@@ -356,7 +375,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                     typed = None
                     preview = StablePreview()
                     interrupted = False
-                    status.set("正在听取模板口令" if mode == "snippet" else "正在听写")
+                    status.set({"snippet": "正在听取模板口令", "retry": "正在重说 · 松手确认"}.get(mode, "正在听写"))
                     context = guard.nearby_text() if guard else ""
                     hotwords = personalization.session_terms(context) if mode != "snippet" else ()
                     gate = TailGate(personalization.short_hold_ms, personalization.tail_grace_ms)
@@ -379,6 +398,13 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                                 raise RuntimeError("输入位置或文字已变化，未插入模板")
                             send_typing_delta(0, template, still_focused)
                         status.set("已插入模板" if template else "没匹配到模板口令")
+                elif mode == "retry":
+                    if latest is not None and latest.final:
+                        replacement = typing_delta("", personalization.format(latest.text, final=True))[2]
+                        if replacement.strip():
+                            last_dictation = None
+                            guard.replace_last(retry_original, replacement, still_focused)
+                            typed = replacement
                 else:
                     now = monotonic()
                     text = (preview.offer(personalization.format(latest.text, latest.final), now, latest.final)
@@ -390,7 +416,12 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         if latest is not None and latest.final:
             worker = None
             if not interrupted and mode != "snippet":
-                status.set("已在输入框定稿" if typed else "没有识别到语音")
+                if typed and guard is not None:
+                    last_dictation = (target, guard, typed)
+                if mode == "retry":
+                    status.set("已替换上一段" if typed else "没有识别到语音，已保留上一段")
+                else:
+                    status.set("已在输入框定稿" if typed else "没有识别到语音")
         check_settings()
         root.after(35, poll)
 

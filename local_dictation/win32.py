@@ -144,7 +144,7 @@ def install_hotkey(name, publish, extra_hotkeys=None, *, capture_side=None):
                     transition(action, event.vk, down)
                     return 1
                 if down:
-                    publish("interrupt")
+                    publish("shift" if event.vk in (0x10, 0xA0, 0xA1) else "interrupt")
         return user32.CallNextHookEx(None, code, message, address)
 
     @_hook_proc
@@ -161,6 +161,18 @@ def install_hotkey(name, publish, extra_hotkeys=None, *, capture_side=None):
                     captured.add(button)
                     return 1
                 if button in mouse:
+                    if mouse[button] == "":
+                        if down and button not in held[""] and button not in held.get("retry", ()):
+                            if (user32.GetAsyncKeyState(0x10) & 0x8000 and not any(
+                                user32.GetAsyncKeyState(vk) & 0x8000 for vk in (0x11, 0x12, 0x5B, 0x5C)
+                            )):
+                                held.setdefault("retry", set()).add(button)
+                                publish("retrydown")
+                                return 1
+                        if button in held.get("retry", ()):
+                            if not down:
+                                transition("retry", button, False)
+                            return 1
                     transition(mouse[button], button, down)
                     return 1
             if message in (0x201, 0x204, 0x207, 0x20B):  # Button down, including the other side key.
@@ -278,6 +290,19 @@ class NativeEditGuard:
         emitted = typed.encode("utf-16-le")
         caret = self.start + len(emitted) // 2
         return self._snapshot() == (self.prefix + emitted + self.suffix, caret, caret)
+
+    def replace_last(self, previous, replacement, still_focused):
+        if not still_focused() or not self.matches(previous):
+            raise RuntimeError("上次文字或光标已变化，已取消重说")
+        end = self.start + len(previous.encode("utf-16-le")) // 2
+        _send(self.hwnd, 0x00B1, self.start, end)  # EM_SETSEL
+        selected = self.prefix + previous.encode("utf-16-le") + self.suffix
+        if not still_focused() or self._snapshot() != (selected, self.start, end):
+            raise RuntimeError("无法核对上次文字的选区，已取消重说")
+        buffer = c.create_unicode_buffer(replacement)
+        _send(self.hwnd, 0x00C2, 1, c.addressof(buffer))  # EM_REPLACESEL, allow undo
+        if not self.matches(replacement):
+            raise RuntimeError("输入框未接受完整的重说结果")
 
     def selected_text(self):
         text, start, end = self.initial
