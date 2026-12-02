@@ -22,6 +22,8 @@ snippet_hotkey = ""
 
 # true：使用原生输入框的附近文字挑选本场热词；false：关闭上下文加权。
 context_hotwords = false
+# true：保存主动确认的纠错并应用个人词库；false：暂停读写个人词库。
+learning_enabled = true
 # 仅在前文出现时加权的候选。示例：["马龙", "Local Dictation"]。
 context_terms = []
 # 每次都尝试加权的词。示例：["马龙"]。生僻字若不在词表中，请设置纠错。
@@ -116,23 +118,6 @@ def save_hotkey(path, key):
     _replace_settings(path, text)
 
 
-def save_correction(path, wrong, right):
-    if uses_json(path):
-        document = read_settings(path)
-        document.setdefault("corrections", {})[wrong] = right
-        text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
-    else:
-        import tomlkit
-
-        initialize_settings(path)
-        document = tomlkit.parse(path.read_text(encoding="utf-8-sig"))
-        if "corrections" not in document:
-            document.add("corrections", tomlkit.table())
-        document["corrections"][wrong] = right
-        text = tomlkit.dumps(document)
-    _replace_settings(path, text)
-
-
 def _replace_settings(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     file = NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", newline="\n", delete=False)
@@ -146,13 +131,18 @@ def _replace_settings(path, text):
 
 
 class SettingsWatcher:
-    def __init__(self, path):
+    def __init__(self, path, *related_paths):
         self.path = path
+        self.paths = (path, *related_paths)
         self.previous = self.signature()
 
     def signature(self):
+        return tuple(self._file_signature(path) for path in self.paths)
+
+    @staticmethod
+    def _file_signature(path):
         try:
-            stat = self.path.stat()
+            stat = path.stat()
         except FileNotFoundError:
             return None
         return stat.st_mtime_ns, stat.st_size, stat.st_ino

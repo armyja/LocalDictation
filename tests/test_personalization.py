@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from local_dictation.personalization import Personalization
+from local_dictation.lexicon import forget, load_corrections
 from local_dictation.stability import StablePreview
 
 
@@ -53,6 +54,44 @@ class PersonalizationTests(unittest.TestCase):
         self.assertEqual(reloaded.format("秦海洋"), "覃海洋")
         self.assertEqual(reloaded.snippet("插入日报。"), "模板")
         self.assertIsNone(reloaded.snippet("我想插入日报"))
+
+    def test_learned_terms_offer_pronunciation_candidates_without_replacing_them(self):
+        settings = self.settings({"letter_hotwords": False})
+        self.assertFalse(settings.uses_hotwords)
+        self.assertFalse(settings.lexicon_path.exists())
+        settings.remember("瑞迪斯", "Redis")
+        settings = Personalization(settings.path)
+        self.assertEqual(settings.format("用瑞迪斯缓存"), "用Redis缓存")
+        self.assertEqual(settings.suggestions("瑞迪思", ""), ("Redis",))
+        self.assertEqual(settings.format("用瑞迪思缓存"), "用瑞迪思缓存")
+        self.assertEqual(settings.session_terms(""), ("Redis",))
+        self.assertTrue(settings.uses_hotwords)
+
+    def test_single_character_corrections_remain_candidates(self):
+        settings = self.settings({"letter_hotwords": False})
+        settings.remember("他", "她")
+        self.assertEqual(settings.suggestions("他", ""), ("她",))
+        self.assertEqual(settings.format("他和她"), "他和她")
+        self.assertFalse(settings.uses_hotwords)
+
+    def test_pause_and_forget_do_not_alter_legacy_rules(self):
+        settings = self.settings({"corrections": {"瑞迪斯": "Redis旧写法", "秦海洋": "覃海洋"}})
+        settings.remember("瑞迪斯", "Redis")
+        settings.remember("瑞迪斯", "REDIS")
+        database = settings.lexicon_path
+        self.assertEqual(load_corrections(database), {"瑞迪斯": "REDIS"})
+        self.assertFalse(forget(database, "瑞迪斯", expected="Redis"))
+        self.assertEqual(Personalization(settings.path).format("瑞迪斯"), "REDIS")
+        body = json.loads(settings.path.read_text(encoding="utf-8"))
+        settings.path.write_text(json.dumps({**body, "learning_enabled": False}), encoding="utf-8")
+        paused = Personalization(settings.path)
+        self.assertEqual(paused.format("瑞迪斯"), "Redis旧写法")
+        self.assertEqual(paused.format("秦海洋"), "覃海洋")
+        with self.assertRaises(ValueError):
+            paused.remember("瑞迪斯", "Redis")
+        self.assertTrue(forget(database, "瑞迪斯"))
+        self.assertFalse(forget(database, "瑞迪斯"))
+        self.assertEqual(load_corrections(database), {})
 
     def test_context_adds_only_observed_terms_with_known_names_first_for_correction(self):
         settings = self.settings({"context_hotwords": True, "context_terms": ["覃海洋", "马龙"],

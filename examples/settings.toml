@@ -4,6 +4,7 @@ correct_hotkey = "F9" # 选区纠错
 snippet_hotkey = "F10" # 语音模板；空字符串可禁用
 selection_clipboard = true # 控件读不到选区时允许临时复制文字
 context_hotwords = true # 允许从前文选取本场热词
+learning_enabled = true # 保存主动确认的纠错并使用个人词库
 context_terms = ["覃海洋", "马龙", "Local Dictation"] # 前文出现才加入候选
 hotwords = [] # 每场都尝试加权的词
 hotword_score = 1.5 # 热词强度，0.1–5

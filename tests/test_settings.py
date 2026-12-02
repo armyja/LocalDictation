@@ -20,10 +20,14 @@ class SettingsTests(unittest.TestCase):
         profile = Personalization(self.path)
         self.assertEqual(profile.hotkey, "MOUSE5")
         self.assertEqual(profile.correct_hotkey, "F9")
+        original = self.path.read_bytes()
+        watcher = SettingsWatcher(self.path, profile.lexicon_path)
         profile.remember("秦海洋", "覃海洋")
         text = self.path.read_text(encoding="utf-8")
         self.assertIn("# 普通听写键", text)
         self.assertIn("# 我的注释", text)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertTrue(watcher.changed())
         self.assertEqual(Personalization(self.path).corrections, {"秦海洋": "覃海洋"})
 
     def test_legacy_json_is_migrated_with_original_kept(self):

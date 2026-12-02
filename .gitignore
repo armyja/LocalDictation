@@ -13,3 +13,4 @@ build/
 *.pyd
 *.zip
 *.tar.bz2
+*.lexicon.sqlite3*

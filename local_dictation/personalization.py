@@ -4,8 +4,8 @@ from pathlib import Path
 import re
 from unicodedata import category, normalize
 
-from . import letters, numbers
-from .settings import DEFAULT_HOTKEY, read_settings, save_correction
+from . import letters, lexicon, numbers
+from .settings import DEFAULT_HOTKEY, read_settings
 
 
 _cjk = r"[\u3400-\u9fff]"
@@ -21,6 +21,7 @@ class Personalization:
     def __init__(self, path: Path):
         self.path = path
         self.data = read_settings(path)
+        self.lexicon_path = lexicon.lexicon_path(path)
         if not isinstance(self.data, dict):
             raise ValueError("配置文件必须包含键值设置")
         self.hotkey = self._key("hotkey", DEFAULT_HOTKEY)
@@ -29,6 +30,7 @@ class Personalization:
         if not self.hotkey:
             raise ValueError("普通听写热键不能为空")
         self.context_enabled = self.data.get("context_hotwords", False)
+        self.learning_enabled = self.data.get("learning_enabled", True)
         self.punctuation = self.data.get("final_punctuation", True)
         self.number_style = self._style()
         self.join_letters = self._joined_letters()
@@ -39,20 +41,21 @@ class Personalization:
         self.tail_grace_ms = self._milliseconds("tail_grace_ms", 800)
         self.hotword_score = self.data.get("hotword_score", 1.5)
         if not all(isinstance(value, bool) for value in
-                   (self.context_enabled, self.punctuation, self.selection_clipboard, self.letter_hotwords)):
-            raise ValueError("context_hotwords、final_punctuation、selection_clipboard 和 letter_hotwords 必须是布尔值")
+                   (self.context_enabled, self.punctuation, self.selection_clipboard,
+                    self.letter_hotwords, self.learning_enabled)):
+            raise ValueError("context_hotwords、final_punctuation、selection_clipboard、letter_hotwords 和 learning_enabled 必须是布尔值")
         if type(self.hotword_score) not in (int, float) or not 0.1 <= self.hotword_score <= 5:
             raise ValueError("'hotword_score' must be between 0.1 and 5")
         self.hotwords = self._terms("hotwords")
         self.context_terms = self._terms("context_terms")
-        self.corrections = self._mapping("corrections")
+        self.manual_corrections = self._mapping("corrections")
         self.snippets = {}
         for key, text in self._mapping("snippets").items():
             key = _trigger(key)
             if not key or key in self.snippets or any(category(c) in {"Cc", "Cs"} and c != "\n" for c in text):
                 raise ValueError("Snippet triggers must be unique and contents may contain only text and line breaks")
             self.snippets[key] = text
-        self._compile_corrections()
+        self._load_lexicon()
 
     def _key(self, key, default):
         value = self.data.get(key, default)
@@ -93,7 +96,19 @@ class Personalization:
 
     @property
     def uses_hotwords(self):
-        return bool(self.context_enabled or self.hotwords or self.letter_hotwords)
+        return bool(self.context_enabled or self.hotwords or self.letter_hotwords or self.learned_hotwords)
+
+    def _load_lexicon(self):
+        self.learned = lexicon.load_corrections(self.lexicon_path) if self.learning_enabled else {}
+        self.pronunciations = lexicon.pronunciation_index(self.learned)
+        self.corrections = {word: term for word, term in self.manual_corrections.items()
+                            if word not in self.learned}
+        self.corrections.update((word, term) for word, term in self.learned.items() if len(word) > 1)
+        self.learned_hotwords = tuple(dict.fromkeys(
+            term for word, term in self.learned.items()
+            if len(word) > 1 and _allowed_hotword.fullmatch(term) and any(ch.isalpha() for ch in term)
+        ))
+        self._compile_corrections()
 
     def _compile_corrections(self):
         alternatives = []
@@ -108,12 +123,13 @@ class Personalization:
 
     def remember(self, wrong, right):
         wrong, right = wrong.strip(), right.strip()
-        if not wrong or not right or wrong == right or "\n" in wrong + right or "\r" in wrong + right:
-            raise ValueError("请填写不同的原词和正确词，且不要换行")
-        latest = Personalization(self.path)
-        save_correction(self.path, wrong, right)
-        self.corrections = {**latest.corrections, wrong: right}
-        self._compile_corrections()
+        if not self.learning_enabled:
+            raise ValueError("本地学习已暂停")
+        if (not wrong or not right or wrong == right or max(len(wrong), len(right)) > 64
+                or any(category(ch) in {"Cc", "Cs"} for ch in wrong + right)):
+            raise ValueError("请填写不同的原词和正确词，每项最多 64 字，不含换行或控制字符")
+        lexicon.confirm(self.lexicon_path, wrong, right)
+        self._load_lexicon()
 
     def format(self, text, final=False):
         if self.pattern:
@@ -137,7 +153,9 @@ class Personalization:
 
     def terms_for(self, context):
         dynamic = self._nearby_terms(context)[:8] if self.context_enabled else []
-        terms = dict.fromkeys([*self.hotwords, *dynamic])
+        nearby = context[-1024:].casefold()
+        learned = sorted(self.learned_hotwords, key=lambda word: -nearby.rfind(word.casefold()))
+        terms = dict.fromkeys([*self.hotwords, *dynamic, *learned[:8]])
         return tuple(term for term in terms if _allowed_hotword.fullmatch(term))[:24]
 
     def session_terms(self, context):
@@ -153,10 +171,13 @@ class Personalization:
             return pinyin(word, style=Style.NORMAL, heteronym=True)
 
         source = readings(wrong)
-        candidates = [self.corrections.get(wrong), *self._nearby_terms(context), *self.hotwords, *self.context_terms]
-        return tuple(dict.fromkeys(term for term in candidates if term and term != wrong and (
-            term == self.corrections.get(wrong) or (len(term) == len(wrong) and
-            all(set(a) & set(b) for a, b in zip(source, readings(term), strict=False))))))[:5]
+        exact = self.learned.get(wrong, self.corrections.get(wrong))
+        phonetic = self.pronunciations.get(lexicon.pronunciation(wrong), ()) if self.pronunciations else ()
+        candidates = [*self._nearby_terms(context), *self.hotwords, *self.context_terms]
+        matching = (term for term in candidates if len(term) == len(wrong) and
+                    all(set(a) & set(b) for a, b in zip(source, readings(term))))
+        return tuple(dict.fromkeys(term for term in (exact, *phonetic, *matching)
+                                   if term and term != wrong))[:5]
 
     def snippet(self, transcript):
         return self.snippets.get(_trigger(transcript))

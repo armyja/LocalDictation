@@ -1,6 +1,7 @@
 """Windows prototype for push-to-talk, microphone capture and text insertion."""
 
 from contextlib import suppress
+import json
 import os
 from pathlib import Path
 import queue
@@ -12,6 +13,7 @@ from time import monotonic
 
 from .core import Dictation, SAMPLE_RATE, Transcript
 from .correction_dialog import CorrectionDialog
+from .lexicon import forget, load_corrections
 from .personalization import Personalization
 from .selection import Selection, read_selection
 from .settings import SettingsWatcher, initialize_settings, save_hotkey
@@ -86,7 +88,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
 
     events: queue.SimpleQueue = queue.SimpleQueue()
     reload_results: queue.SimpleQueue = queue.SimpleQueue()
-    watcher = SettingsWatcher(personalization.path)
+    watcher = SettingsWatcher(personalization.path, personalization.lexicon_path)
     stop = threading.Event()
     worker = None
     target = None
@@ -107,7 +109,9 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
     gui_dir = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
                else Path(__file__).resolve().parents[1] / "gui")
     settings_exe = gui_dir / "LocalDictationSettings.exe"
-    has_trigger_settings = overrides[0] is None and settings_exe.is_file()
+    has_gui = settings_exe.is_file()
+    has_trigger_settings = overrides[0] is None and has_gui
+    active_engine_key = personalization.hotword_score if personalization.uses_hotwords else None
 
     def ready():
         status.set(f"待命 · 按住 {binding[0].upper()} 说话")
@@ -119,7 +123,8 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             events.put(event)
 
     def capture_side(key):
-        if settings_process is not None and foreground_process_id() == settings_process.pid:
+        if (settings_process is not None and settings_process.args[-1] != "--lexicon"
+                and foreground_process_id() == settings_process.pid):
             events.put(("settings-side", key))
             return True
         return False
@@ -132,7 +137,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         return install_hotkey(primary, publish, extra)
 
     def apply_settings(settings, recognizer):
-        nonlocal unhook, binding, personalization, engine
+        nonlocal unhook, binding, personalization, engine, active_engine_key
         primary, correct, snippet = (override if override is not None else value for override, value in zip(
             overrides, (settings.hotkey, settings.correct_hotkey, settings.snippet_hotkey), strict=True))
         requested = (primary, correct, snippet)
@@ -142,6 +147,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 unhook()
             unhook, binding = replacement, requested
         personalization, engine = settings, recognizer
+        active_engine_key = engine_key(settings)
 
     def engine_key(settings):
         return settings.hotword_score if settings.uses_hotwords else None
@@ -167,7 +173,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             if not watcher.path.is_file():
                 raise ValueError("配置文件暂不可读")
             updated = Personalization(watcher.path)
-            if engine_key(updated) == engine_key(personalization):
+            if engine_key(updated) == active_engine_key:
                 apply_settings(updated, engine)
                 status.set(f"配置已生效 · {binding[0].upper()}")
                 return
@@ -197,7 +203,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         nonlocal learning
         try:
             if CorrectionDialog(root, selection, personalization).result:
-                status.set("已记住纠错，下次听写生效")
+                status.set("已加入个人词库")
             else:
                 ready()
         finally:
@@ -210,12 +216,17 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             selected = Selection()
         events.put(selected)
 
-    def open_trigger_settings():
+    def open_settings_window(dictionary=False):
         nonlocal settings_process
         if worker is not None or learning or loading or settings_process is not None:
             return
         try:
-            process = subprocess.Popen([str(settings_exe), binding[0]], stdin=subprocess.PIPE,
+            entries = None
+            if dictionary:
+                entries = [{"Original": original, "Replacement": replacement} for original, replacement
+                           in load_corrections(personalization.lexicon_path).items()]
+            process = subprocess.Popen([str(settings_exe), "--lexicon" if dictionary else binding[0]],
+                                       stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, text=True, encoding="utf-8",
                                        creationflags=subprocess.CREATE_NO_WINDOW)
         except OSError as error:
@@ -224,15 +235,19 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         settings_process = process
 
         def read_choice():
+            if entries is not None:
+                with suppress(OSError):
+                    process.stdin.write(json.dumps(entries, ensure_ascii=False) + "\n")
+                    process.stdin.flush()
             with process.stdout:
                 choice = process.stdout.read()
-            events.put(("settings-choice", (process.wait(), choice.strip())))
+            events.put(("settings-choice", (process.wait(), choice.strip(), dictionary)))
 
         threading.Thread(target=read_choice, daemon=True).start()
 
     def tray_command():
         nonlocal learning
-        command = tray.menu(status.get(), has_trigger_settings=has_trigger_settings)
+        command = tray.menu(status.get(), has_trigger_settings=has_trigger_settings, has_lexicon=has_gui)
         try:
             if command == 1:
                 personalization.path.parent.mkdir(parents=True, exist_ok=True)
@@ -246,7 +261,9 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             elif command == 4:
                 root.quit()
             elif command == 5:
-                open_trigger_settings()
+                open_settings_window()
+            elif command == 6:
+                open_settings_window(dictionary=True)
         except (OSError, ValueError) as error:
             status.set(str(error))
 
@@ -281,13 +298,20 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 with suppress(OSError):
                     settings_process.stdin.close()
                 settings_process = None
-                code, key = event[1]
+                code, choice, dictionary = event[1]
                 if code:
-                    status.set("无法打开听写键设置")
-                elif key in {"MOUSE4", "MOUSE5", "F8", "right ctrl"} and key != binding[0]:
+                    status.set("无法打开个人词库" if dictionary else "无法打开听写键设置")
+                elif dictionary and choice:
                     try:
-                        bind_hotkeys((key, *binding[1:]))()  # Check collisions before saving.
-                        save_hotkey(personalization.path, key)
+                        item = json.loads(choice)
+                        removed = forget(personalization.lexicon_path, item["Original"], item["Replacement"])
+                        status.set("已移除纠错" if removed else "词条已变化，请重新打开词库")
+                    except (OSError, KeyError, TypeError, ValueError) as error:
+                        status.set(str(error))
+                elif not dictionary and choice in {"MOUSE4", "MOUSE5", "F8", "right ctrl"} and choice != binding[0]:
+                    try:
+                        bind_hotkeys((choice, *binding[1:]))()  # Check collisions before saving.
+                        save_hotkey(personalization.path, choice)
                     except (OSError, ValueError) as error:
                         status.set(str(error))
                 continue
@@ -376,7 +400,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         apply_settings(personalization, engine)
         ready()
         if first_run and has_trigger_settings:
-            root.after_idle(open_trigger_settings)
+            root.after_idle(open_settings_window)
         root.after(35, poll)
         root.mainloop()
     finally:

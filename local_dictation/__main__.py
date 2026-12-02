@@ -1,10 +1,12 @@
 from argparse import ArgumentParser
+import json
 from pathlib import Path
 import sys
 from time import perf_counter
 import wave
 
 from .core import Dictation, SAMPLE_RATE
+from .lexicon import forget, lexicon_path, load_corrections
 from .personalization import Personalization
 from .settings import initialize_settings, settings_path
 from .sherpa_cpu import XasrEngine
@@ -67,12 +69,24 @@ def main() -> int:
     live.add_argument("--snippet-hotkey", help="Hold to say a configured voice snippet trigger")
     settings_command = commands.add_parser("config", help="Show or initialize the local settings path")
     settings_command.add_argument("--init", action="store_true", help="Create an annotated settings file if missing")
+    lexicon_command = commands.add_parser("lexicon", help="Inspect or remove confirmed local corrections")
+    lexicon_actions = lexicon_command.add_subparsers(dest="lexicon_action", required=True)
+    lexicon_actions.add_parser("list", help="Print learned corrections as JSON")
+    lexicon_forget = lexicon_actions.add_parser("forget", help="Remove a learned correction")
+    lexicon_forget.add_argument("original")
     args = parser.parse_args()
     try:
         if args.mode == "config":
             if args.init:
                 initialize_settings(args.settings)
             print(args.settings)
+            return 0
+        if args.mode == "lexicon":
+            database = lexicon_path(args.settings)
+            if args.lexicon_action == "list":
+                print(json.dumps(load_corrections(database), ensure_ascii=False, indent=2))
+            elif not forget(database, args.original.strip()):
+                parser.exit(1, "No learned correction for this phrase.\n")
             return 0
         if args.model is None:
             parser.error("--model is required for wav and live")

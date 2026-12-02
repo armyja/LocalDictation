@@ -14,6 +14,13 @@ func main() {
 	if len(os.Args) != 2 {
 		os.Exit(2)
 	}
+	if os.Args[1] == "--lexicon" {
+		if err := runLexicon(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	selected := os.Args[1]
 	saved := ""
 	mygo.App.WhenReady(func() {
