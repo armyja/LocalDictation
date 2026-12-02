@@ -13,14 +13,16 @@ from .personalization import Personalization
 from .selection import Selection, read_selection
 from .settings import SettingsWatcher, initialize_settings
 from .stability import StablePreview
+from .tail import BYTES_PER_MS, TailGate
 from .tray import TrayIcon
 from .typing_delta import typing_delta
 from .win32 import NativeEditGuard, focused_target, install_hotkey, root_window, send_typing_delta
 
 
-def _listen(engine, hotwords, stop: threading.Event, publish):
+def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=monotonic):
     import sounddevice as sd
 
+    gate = gate if gate is not None else TailGate()
     chunks: queue.Queue[bytes] = queue.Queue(maxsize=128)
     dropped = threading.Event()
 
@@ -34,18 +36,35 @@ def _listen(engine, hotwords, stop: threading.Event, publish):
 
     try:
         session = Dictation(engine.open(hotwords))
+        captured = 0
+        released = False
 
         def decode(pcm: bytes) -> None:
             if update := session.feed(pcm):
                 publish(update)
 
+        def next_block(timeout):
+            try:
+                return chunks.get(timeout=timeout)
+            except queue.Empty:
+                return None
+
         with sd.RawInputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16",
                                blocksize=640, callback=capture):
-            while not stop.is_set() and not dropped.is_set():
-                try:
-                    pcm = chunks.get(timeout=0.05)
-                except queue.Empty:
+            while not dropped.is_set():
+                pcm = next_block(0.01 if released else 0.05)
+                now = clock()
+                if pcm is not None:
+                    gate.observe(pcm)
+                if stop.is_set() and not released:
+                    released = True
+                    if gate.released(captured / BYTES_PER_MS, now) == "short":
+                        publish(("note", "松手太快，正在补录尾音"))
+                if released and not gate.keep(pcm, now):
+                    break
+                if pcm is None:
                     continue
+                captured += len(pcm)
                 decode(pcm)
         if dropped.is_set():
             raise RuntimeError("Audio was dropped. Try again with fewer CPU-intensive apps.")
@@ -207,6 +226,10 @@ def run(engine, personalization, build_engine, overrides):
             if event == "traymenu":
                 tray_command()
                 continue
+            if isinstance(event, tuple) and event[0] == "note":
+                if not interrupted and not learning:
+                    status.set(event[1])
+                continue
             if isinstance(event, Selection):
                 root.after_idle(show_correction, event)
                 continue
@@ -247,7 +270,9 @@ def run(engine, personalization, build_engine, overrides):
                     status.set("正在听取模板口令" if mode == "snippet" else "正在听写")
                     context = guard.nearby_text() if guard else ""
                     hotwords = personalization.terms_for(context) if mode != "snippet" else ()
-                    worker = threading.Thread(target=_listen, args=(engine, hotwords, stop, events.put), daemon=True)
+                    gate = TailGate(personalization.short_hold_ms, personalization.tail_grace_ms)
+                    worker = threading.Thread(target=_listen, args=(engine, hotwords, stop, events.put, gate),
+                                              daemon=True)
                     worker.start()
             elif isinstance(event, Transcript):
                 latest = event

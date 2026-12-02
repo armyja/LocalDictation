@@ -23,7 +23,7 @@ $model = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\downl
 & $python -m local_dictation --model $model live
 ```
 
-把光标放进输入框，按住 **F8** 说话。临时识别文字直接打在光标处。模型改词时，只退格撤回变化的尾部并补打新文字，松手后用同一方式定稿。打字或点击、切换焦点会中止本轮上屏。程序常驻 Windows 托盘，右键菜单可以打开配置和退出。安装依赖和首次下载模型需要联网，语音识别在本机运行。运行源码无需构建 EXE。
+把光标放进输入框，按住 **F8** 说话。临时识别文字直接打在光标处。模型改词时，只退格撤回变化的尾部并补打新文字，松手后用同一方式定稿。打字或点击、切换焦点会中止本轮上屏。程序常驻 Windows 托盘，右键菜单可以打开配置和退出。松手后还会再读一小段真实音频，短句最多 0.8 秒，避免「新歌」只剩「新」。安装依赖和首次下载模型需要联网，语音识别在本机运行。运行源码无需构建 EXE。
 
 ### 更换按住说话的键
 
@@ -42,6 +42,7 @@ $model = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\downl
 | [`local_dictation/core.py`](local_dictation/core.py) | 平台无关的 PCM 会话、流式预览和定稿事件 |
 | [`local_dictation/sherpa_cpu.py`](local_dictation/sherpa_cpu.py) | X-ASR 的本机 CPU 解码 |
 | [`local_dictation/windows.py`](local_dictation/windows.py) | Windows 录音、听写状态和差分上屏的协调 |
+| [`local_dictation/tail.py`](local_dictation/tail.py) | 松手后的补录时长与安静判断 |
 | [`local_dictation/win32.py`](local_dictation/win32.py) | Windows 热键、焦点检查和模拟键盘输入 |
 | [`scripts/download-model.ps1`](scripts/download-model.ps1) | 下载、校验、解压固定版本模型 |
 | [`docs/architecture.md`](docs/architecture.md) | Mermaid 架构、技术参考和验证记录 |

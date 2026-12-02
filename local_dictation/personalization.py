@@ -30,6 +30,8 @@ class Personalization:
         self.context_enabled = self.data.get("context_hotwords", False)
         self.punctuation = self.data.get("final_punctuation", True)
         self.selection_clipboard = self.data.get("selection_clipboard", True)
+        self.short_hold_ms = self._milliseconds("short_hold_ms", 1500)
+        self.tail_grace_ms = self._milliseconds("tail_grace_ms", 800)
         self.hotword_score = self.data.get("hotword_score", 1.5)
         if not all(isinstance(value, bool) for value in (self.context_enabled, self.punctuation, self.selection_clipboard)):
             raise ValueError("context_hotwords、final_punctuation 和 selection_clipboard 必须是布尔值")
@@ -51,6 +53,12 @@ class Personalization:
         if not isinstance(value, str):
             raise ValueError(f"'{key}' 必须是字符串")
         return value.strip()
+
+    def _milliseconds(self, key, default):
+        value = self.data.get(key, default)
+        if type(value) is not int or not 0 <= value <= 5000:
+            raise ValueError(f"'{key}' 必须是 0 到 5000 之间的毫秒整数")
+        return value
 
     def _mapping(self, key):
         value = self.data.get(key, {})

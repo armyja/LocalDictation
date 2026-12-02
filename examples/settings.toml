@@ -8,6 +8,8 @@ context_terms = ["覃海洋", "马龙", "Local Dictation"] # 前文出现才加�
 hotwords = [] # 每场都尝试加权的词
 hotword_score = 1.5 # 热词强度，0.1–5
 final_punctuation = true # 定稿时补中文句号
+short_hold_ms = 1500 # 低于这个按住时长算短句，松手后会补录尾音；0 关闭
+tail_grace_ms = 800 # 短句补录最多再等多少毫秒，检测到安静会提前结束
 
 [corrections]
 "秦海洋" = "覃海洋" # 左侧是错词，右侧是正确词

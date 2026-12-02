@@ -6,6 +6,12 @@ from tempfile import TemporaryDirectory
 
 from .core import SAMPLE_RATE
 
+# Trailing silence fed at key-up. The streaming model needs right context
+# before it emits the last syllable: on 108 two-character clips, 0.96 s
+# dropped the final character 11 times, 1.04 s 4 times, and 1.2 s never.
+# Padding is decoded immediately, so it costs no real time.
+FINAL_SILENCE_MS = 1200
+
 
 class XasrEngine:
     def __init__(self, model: Path, threads: int, enable_hotwords=False, hotword_score=1.5):
@@ -100,8 +106,6 @@ class _XasrStream:
     def finish(self) -> str:
         import numpy as np
 
-        # Two model chunks give the 480 ms encoder enough right context
-        # to decode speech that ends just before the input is closed.
-        self._stream.accept_waveform(SAMPLE_RATE, np.zeros(SAMPLE_RATE * 960 // 1000, dtype=np.float32))
+        self._stream.accept_waveform(SAMPLE_RATE, np.zeros(SAMPLE_RATE * FINAL_SILENCE_MS // 1000, dtype=np.float32))
         self._stream.input_finished()
         return self._combine(self._decode())

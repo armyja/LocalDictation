@@ -1,0 +1,79 @@
+"""Keep reading the microphone briefly after the hotkey is released.
+
+Two different losses hide at key-up. The device still holds frames it has not
+delivered yet, and a very short hold tends to end in the middle of the last
+syllable. Both are repaired by reading real audio for a moment longer; no
+amount of guessed silence can replace sound that was never captured.
+"""
+
+from array import array
+from sys import byteorder
+
+BYTES_PER_MS = 32  # 16 kHz mono signed 16-bit
+
+DRAIN_MS = 160  # collect frames the device had already recorded
+SHORT_HOLD_MS = 1500  # holds below this length get a longer tail window
+GRACE_MAX_MS = 800  # longest extra capture for a short hold
+QUIET_MS = 300  # speech counts as finished after this much quiet
+QUIET_RATIO = 0.08  # quiet is below this share of the loudest block
+QUIET_FLOOR = 120.0  # ... and below this absolute level, whatever the peak
+
+
+def level(pcm: bytes) -> float:
+    """Return the root-mean-square level of 16-bit mono PCM."""
+    samples = array("h")
+    samples.frombytes(pcm[: len(pcm) // 2 * 2])
+    if byteorder == "big":
+        samples.byteswap()
+    if not samples:
+        return 0.0
+    return (sum(value * value for value in samples) / len(samples)) ** 0.5
+
+
+class TailGate:
+    """Decide how long the microphone keeps running after a release.
+
+    A long hold only needs the frames that were recorded before the release.
+    A short hold also gets a real tail window, because the speaker usually
+    releases the key before the last syllable has fully arrived.
+    """
+
+    def __init__(self, short_hold_ms=SHORT_HOLD_MS, grace_ms=GRACE_MAX_MS,
+                 drain_ms=DRAIN_MS, quiet_ms=QUIET_MS):
+        self.short_hold_ms = short_hold_ms
+        self.grace_ms = grace_ms
+        self.drain_ms = drain_ms
+        self.quiet_ms = quiet_ms
+        self.peak = 0.0
+        self.released_at = None
+        self.deadline = None
+        self.quiet_at = None
+
+    def observe(self, pcm: bytes) -> None:
+        """Track the loudest block so room noise does not count as speech."""
+        self.peak = max(self.peak, level(pcm))
+
+    def released(self, captured_ms: float, now: float) -> str:
+        """Start the tail window and report whether the hold was ``short`` or ``long``."""
+        self.released_at = now
+        short = self.grace_ms > 0 and captured_ms < self.short_hold_ms
+        self.deadline = now + (max(self.drain_ms, self.grace_ms) if short else self.drain_ms) / 1000
+        self.quiet_at = now + self.quiet_ms / 1000 if short else None
+        return "short" if short else "long"
+
+    def keep(self, pcm: bytes | None, now: float) -> bool:
+        """Return True while the stream should stay open; ``pcm`` is None when nothing arrived."""
+        if self.released_at is None:
+            return True
+        if now >= self.deadline:
+            return False
+        if self.quiet_at is None:
+            return True
+        if now >= self.quiet_at:
+            return False
+        if pcm is not None and not self.quiet(pcm):
+            self.quiet_at = now + self.quiet_ms / 1000
+        return True
+
+    def quiet(self, pcm: bytes) -> bool:
+        return level(pcm) <= max(QUIET_FLOOR, self.peak * QUIET_RATIO)
