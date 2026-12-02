@@ -1,4 +1,4 @@
-from argparse import ArgumentParser
+from argparse import ArgumentParser, SUPPRESS
 from pathlib import Path
 import sys
 from time import perf_counter
@@ -43,8 +43,7 @@ def main() -> int:
     wav.add_argument("--partials", action="store_true")
     live = commands.add_parser("live", help="Windows microphone, live preview and final insertion")
     live.add_argument("--hotkey", default="f8", help="Hold one key or mouse button (F8, right ctrl, MOUSE5)")
-    live.add_argument("--preview", choices=("inline", "overlay", "window"), default="inline",
-                      help="Preview in the target control or on its window (window is an alias for overlay)")
+    live.add_argument("--preview", choices=("inline", "overlay", "window"), help=SUPPRESS)
     args = parser.parse_args()
     try:
         engine = XasrEngine(args.model, args.threads)
@@ -54,7 +53,7 @@ def main() -> int:
             raise RuntimeError("Live input is currently supported only on Windows.")
         from .windows import run
 
-        run(engine, args.hotkey, inline_preview=args.preview == "inline")
+        run(engine, args.hotkey)
         return 0
     except (ValueError, OSError, RuntimeError, wave.Error) as error:
         parser.exit(1, f"Error: {error}\n")

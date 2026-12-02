@@ -1,9 +1,8 @@
 import ctypes as c
 from ctypes import wintypes as w
-from contextlib import nullcontext
-from pathlib import Path
-import subprocess
+import os
 import sys
+from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
@@ -13,110 +12,164 @@ if sys.platform == "win32":
 
 @unittest.skipUnless(sys.platform == "win32", "requires Windows controls")
 class WindowsTests(unittest.TestCase):
-    def make_edit(self, kind, text):
+    def make_edit(self, text, visible=False):
         create = win32.user32.CreateWindowExW
         create.argtypes = (w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, c.c_int, c.c_int,
                            c.c_int, c.c_int, w.HWND, w.HMENU, w.HINSTANCE, c.c_void_p)
         create.restype = w.HWND
         win32.user32.DestroyWindow.argtypes = (w.HWND,)
-        hwnd = create(0, kind, text, 0x0004, 0, 0, 400, 100, None, None, None, None)
+        style = 0x10800000 if visible else 0
+        hwnd = create(0, "Edit", text, style, 40, 40, 400, 80, None, None, None, None)
         self.assertTrue(hwnd, c.get_last_error())
         self.addCleanup(win32.user32.DestroyWindow, hwnd)
         return hwnd
 
-    def test_edit_replaces_only_preview_at_utf16_caret(self):
-        hwnd = self.make_edit("Edit", "😀尾")
-        win32._send(hwnd, 0x00B1, 2, 2)
-        edit = win32.InlineEdit.open(hwnd)
-        self.assertIsNotNone(edit)
-        self.assertTrue(edit.update("中", lambda: True))
-        self.assertTrue(edit.update("中文。", lambda: True))
-        text, selection = edit._snapshot()
-        self.assertEqual(text.decode("utf-16-le"), "😀中文。尾")
-        self.assertEqual(selection, (5, 5))
+    def test_guard_checks_original_selection_and_detects_changes(self):
+        hwnd = self.make_edit("😀选尾")
+        win32._send(hwnd, 0xB1, 2, 3)  # Select only the character before the suffix.
+        guard = win32.NativeEditGuard.open(hwnd)
+        self.assertTrue(guard.matches(None))
+        self.assertFalse(guard.matches(""))
+        text = c.create_unicode_buffer("中文")
+        win32._send(hwnd, 0xC2, 1, c.addressof(text))
+        self.assertTrue(guard.matches("中文"))
+        win32._send(hwnd, 0xB1, 1, 1)
+        self.assertFalse(guard.matches("中文"))
 
-    def test_rich_edit_after_line_break_and_changed_selection(self):
-        # Use a separate message loop and process as a real target app would.
-        command = "import runpy; runpy.run_path(" + repr(str(Path(__file__).resolve())) + ")['edit_host']()"
-        with subprocess.Popen([sys.executable, "-c", command], stdout=subprocess.PIPE, text=True) as host:
-            try:
-                hwnd = int(host.stdout.readline())
-                self.check_rich_edit(hwnd)
-            finally:
-                host.terminate()
+    def test_keyboard_batch_contains_only_backspaces_and_utf16(self):
+        captured = []
 
-    def check_rich_edit(self, hwnd):
-        win32._send(hwnd, 0x00B1, 6, 6)
-        edit = win32.InlineEdit.open(hwnd)
-        self.assertIsNotNone(edit)
-        self.assertTrue(edit.update("预览", lambda: True))
-        win32._send(hwnd, 0x00B1, 0, 0)
-        self.assertFalse(edit.update("不能覆盖", lambda: True))
-        self.assertEqual(edit._snapshot()[0].decode("utf-16-le"), "first\r预览last")
+        def send(count, events, size):
+            self.assertEqual(size, 40)
+            for index in range(count):
+                key = events[index].key
+                self.assertEqual(key.extra, win32._input_tag)
+                captured.append((key.vk, key.scan, key.flags))
+            return count
 
-    def test_focus_loss_blocks_an_update(self):
-        hwnd = self.make_edit("Edit", "original")
-        edit = win32.InlineEdit.open(hwnd)
-        self.assertIsNotNone(edit)
-        self.assertFalse(edit.update("blocked", lambda: False))
-        self.assertEqual(edit._snapshot()[0].decode("utf-16-le"), "original")
+        with patch.object(win32.user32, "SendInput", side_effect=send), \
+             patch.object(win32.user32, "GetAsyncKeyState", return_value=0):
+            win32.send_typing_delta(1, "中😀", lambda: True)
+        self.assertEqual(captured, [(8, 0, 0), (8, 0, 2), (0, 0x4E2D, 4), (0, 0x4E2D, 6),
+                                    (0, 0xD83D, 4), (0, 0xD83D, 6), (0, 0xDE00, 4), (0, 0xDE00, 6)])
 
-    def test_preview_geometry_stays_inside_the_target(self):
-        bounds = (-900, 20, -200, 400)
-        self.assertEqual(win32._preview_geometry(bounds, (-250, 90, -249, 110), 1), (-688, 118, 480, 72))
-        self.assertEqual(win32._preview_geometry(bounds, (-860, 370, -859, 390), 1), (-860, 290, 480, 72))
-        self.assertEqual(win32._preview_geometry(bounds, None, 1), (-892, 320, 480, 72))
+    def test_focus_check_and_partial_key_release(self):
+        with patch.object(win32.user32, "SendInput", return_value=1) as send, \
+             patch.object(win32.user32, "GetAsyncKeyState", return_value=0):
+            with self.assertRaises(RuntimeError):
+                win32.send_typing_delta(1, "字", lambda: False)
+            send.assert_not_called()
+            with self.assertRaises(RuntimeError):
+                win32.send_typing_delta(1, "字", lambda: True)
+            self.assertEqual(send.call_count, 2)
+            count, release, _ = send.call_args.args
+            self.assertEqual(count, 1)
+            self.assertEqual(c.cast(release, c.POINTER(win32._Input)).contents.key.flags, 2)
 
-    def test_fallback_preview_does_not_activate_and_hides_when_focus_changes(self):
-        hwnd = self.make_edit("Edit", "")
-        preview = win32.TargetPreview()
-        self.addCleanup(preview.close)
-        visible = win32.user32.IsWindowVisible
-        visible.argtypes = (w.HWND,)
-        foreground = win32.user32.GetForegroundWindow
-        foreground.restype = w.HWND
-        previous = foreground()
-        info = win32._GuiThreadInfo(hwndActive=hwnd, hwndFocus=hwnd)
-        # SSH's noninteractive window station cannot enable layered-window composition.
-        layer = nullcontext() if previous else patch.object(win32.user32, "SetLayeredWindowAttributes", return_value=1)
-        with layer, patch.object(win32, "_gui_info", return_value=info):
-            preview.show((hwnd, hwnd), "正在识别")
-            self.assertTrue(preview.hwnd)
-            if previous:
-                self.assertTrue(visible(preview.hwnd))
-            self.assertTrue(win32.user32.GetWindowLongW(preview.hwnd, -16) & 0x10000000)
-            self.assertEqual(preview.text, "正在识别")
-            self.assertEqual(foreground(), previous)
-            self.assertEqual(win32.user32.GetWindowLongW(preview.hwnd, -20) & 0x08080020, 0x08080020)
-            preview.show((hwnd, None), "不应出现")
-            self.assertFalse(visible(preview.hwnd))
-            self.assertFalse(win32.user32.GetWindowLongW(preview.hwnd, -16) & 0x10000000)
-
-    def test_ctrl_and_mouse5_publish_press_and_release(self):
+    def test_ctrl_mouse_and_manual_input_hooks(self):
         events = []
-        with patch.object(win32, "_install_hook", side_effect=lambda kind, callback: (kind, callback)):
-            kind, ctrl = win32.install_hotkey("CTRL", events.append)
-            self.assertEqual(kind, 13)
+        callbacks = {}
+
+        def install(kind, callback):
+            callbacks[kind] = callback
+            return lambda: None
+
+        with patch.object(win32, "_install_hook", side_effect=install), \
+             patch.object(win32.user32, "CallNextHookEx", return_value=0):
+            win32.install_hotkey("CTRL", events.append)
+            ctrl = callbacks[13]
             left = win32._KeyboardEvent(vk=0xA2)
             right = win32._KeyboardEvent(vk=0xA3)
             ctrl(0, 0x0100, c.addressof(left))
             ctrl(0, 0x0100, c.addressof(right))
             ctrl(0, 0x0101, c.addressof(left))
             ctrl(0, 0x0101, c.addressof(right))
-            kind, mouse = win32.install_hotkey("MOUSE5", events.append)
-            self.assertEqual(kind, 14)
-            side = win32._MouseEvent(mouse_data=2 << 16)
+            own = win32._KeyboardEvent(vk=8, flags=0x10, extra=win32._input_tag)
+            ctrl(0, 0x0100, c.addressof(own))
+            ctrl(0, 0x0100, c.addressof(win32._KeyboardEvent(vk=8)))
+            win32.install_hotkey("MOUSE5", events.append)
+            mouse = callbacks[14]
+            side = win32._MouseEvent(data=2 << 16)
             self.assertEqual(mouse(0, 0x020B, c.addressof(side)), 1)
             self.assertEqual(mouse(0, 0x020C, c.addressof(side)), 1)
-        self.assertEqual(events, ["down", "up", "down", "up"])
+            mouse(0, 0x0201, 0)
+        self.assertEqual(events, ["down", "up", "interrupt", "down", "up", "interrupt"])
 
+    @unittest.skipUnless(os.getenv("LOCAL_DICTATION_TEST_INPUT") == "1", "requires an interactive desktop")
+    def test_actual_sendinput_revises_text_in_an_edit_control(self):
+        hwnd = self.make_edit("前后", visible=True)
+        user32 = win32.user32
+        user32.GetForegroundWindow.restype = w.HWND
+        user32.SetForegroundWindow.argtypes = (w.HWND,)
+        user32.SetFocus.argtypes = (w.HWND,)
+        user32.SetFocus.restype = w.HWND
+        previous = user32.GetForegroundWindow()
+        if previous and previous != hwnd:
+            self.addCleanup(user32.SetForegroundWindow, previous)
+        user32.SetForegroundWindow(hwnd)
+        user32.SetFocus(hwnd)
+        self.assertEqual(win32.focused_target(), (hwnd, hwnd))
+        win32._send(hwnd, 0xB1, 1, 1)
+        guard = win32.NativeEditGuard.open(hwnd)
 
-def edit_host():
-    c.WinDLL("Msftedit.dll")
-    hwnd = WindowsTests().make_edit("RICHEDIT50W", "first\r\nlast")
-    print(hwnd, flush=True)
-    message = w.MSG()
-    user32 = win32.user32
-    while user32.GetMessageW(c.byref(message), None, 0, 0) > 0:
-        user32.TranslateMessage(c.byref(message))
-        user32.DispatchMessageW(c.byref(message))
+        for erase, suffix, expected in [(0, "北经", "北经"), (1, "京。", "北京。")]:
+            win32.send_typing_delta(erase, suffix, lambda: win32.focused_target() == (hwnd, hwnd))
+            deadline = monotonic() + 1
+            message = w.MSG()
+            while not guard.matches(expected) and monotonic() < deadline:
+                while user32.PeekMessageW(c.byref(message), None, 0, 0, 1):
+                    user32.TranslateMessage(c.byref(message))
+                    user32.DispatchMessageW(c.byref(message))
+                sleep(0.01)
+            self.assertTrue(guard.matches(expected))
+
+    @unittest.skipUnless(os.getenv("LOCAL_DICTATION_TEST_INPUT") == "1", "requires an interactive desktop")
+    def test_actual_sendinput_with_ctrl_in_a_custom_widget(self):
+        import tkinter as tk
+        from tkinter import ttk
+
+        user32 = win32.user32
+        user32.GetForegroundWindow.restype = w.HWND
+        user32.SetForegroundWindow.argtypes = (w.HWND,)
+        previous = user32.GetForegroundWindow()
+        if previous:
+            self.addCleanup(user32.SetForegroundWindow, previous)
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        entry = ttk.Entry(root)
+        entry.pack()
+        entry.insert(0, "前后")
+        entry.icursor(1)
+        root.update()
+        hwnd = win32.root_window(root.winfo_id())
+        user32.SetForegroundWindow(hwnd)
+        entry.focus_force()
+        root.update()
+        target = win32.focused_target()
+        self.assertEqual(target[0], hwnd)
+        self.assertIsNone(win32.NativeEditGuard.open(target[1]))
+        observed = []
+        unhook = win32.install_hotkey("right ctrl", observed.append)
+
+        def inject_ctrl(flags):
+            item = win32._Input(1, win32._InputUnion(key=win32._KeyInput(0xA3, 0, flags, 0, 0)))
+            self.assertEqual(user32.SendInput(1, c.byref(item), c.sizeof(item)), 1)
+
+        def wait_for(condition):
+            deadline = monotonic() + 1
+            while not condition() and monotonic() < deadline:
+                root.update()
+                sleep(0.01)
+            self.assertTrue(condition())
+
+        try:
+            inject_ctrl(1)
+            wait_for(lambda: observed == ["down"])
+            win32.send_typing_delta(0, "北经", lambda: win32.focused_target() == target)
+            wait_for(lambda: entry.get() == "前北经后")
+            win32.send_typing_delta(1, "京。", lambda: win32.focused_target() == target)
+            wait_for(lambda: entry.get() == "前北京。后")
+        finally:
+            inject_ctrl(3)
+            root.update()
+            unhook()

@@ -2,7 +2,7 @@
 
 ## 启动
 
-把整个 ZIP 解压到一个文件夹，打开 `LocalDictation.exe`。程序自带 Python 运行时和中英 X-ASR INT8 模型，语音在本机 CPU 处理。切到记事本等普通编辑器，按住 F8 说话。当前源码构建的便携包在目标输入框或目标窗口显示预览，松手后向原来的焦点控件提交文字。
+把整个 ZIP 解压到一个文件夹，打开 `LocalDictation.exe`。程序自带 Python 运行时和中英 X-ASR INT8 模型，语音在本机 CPU 处理。切到编辑器按住 F8 说话。当前源码构建的便携包用差分键盘输入把临时稿直接打在光标处，松手定稿。
 
 请将 `LocalDictation.exe`、`_internal` 和 `model` 放在同一目录。在 PowerShell 运行下列命令可回放内置 WAV 并检查语音运行库：
 
