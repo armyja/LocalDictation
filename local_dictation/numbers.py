@@ -31,6 +31,8 @@ DECIMAL_FOLLOWERS = "倍万元米度秒分斤克吨升"
 _CJK = re.compile(r"[\u3400-\u9fff]")
 
 ALIASED = re.compile(rf"[{_SPOKEN_DIGITS}点]+")
+# The model sometimes puts spaces between digits, as it does between letters.
+SPACED = re.compile(rf"[{_SPOKEN_DIGITS}点](?:[ \t\u3000]*[{_SPOKEN_DIGITS}点])*")
 PERCENT = re.compile(rf"百分之([{_NUMBER}]+(?:点[{DIGIT}]+)?)")
 YEAR = re.compile(rf"([{DIGIT}]{{4}})年")
 ADDRESS = re.compile(rf"[{DIGIT}]+(?:点[{DIGIT}]+){{2,}}")
@@ -121,10 +123,11 @@ def number_text(token):
 
 
 def _keeps_measure(run, following):
+    following = following[:1]
     if run == "十":
-        return following[:1] not in SHI_FOLLOWERS
+        return following not in SHI_FOLLOWERS
     if run in _DIGITS:
-        return following[:1] in MEASURES
+        return bool(following) and following in MEASURES
     return False
 
 
@@ -174,6 +177,15 @@ def _percent(match):
     return f"{text}%" if text is not None else match[0]
 
 
+def _tighten(match):
+    run = match[0]
+    if not re.search(r"[ \t\u3000]", run):
+        return run
+    if sum(char in _SPOKEN_DIGITS for char in run) < 3:
+        return run
+    return re.sub(r"[ \t\u3000]+", "", run)
+
+
 def _unalias(match):
     run = match[0]
     spelled = [char for char in run if char in _SPOKEN_DIGITS]
@@ -188,6 +200,7 @@ def to_arabic(text, operators=False):
     """Rewrite spoken numbers, percentages and addresses. ``operators`` adds + - × ÷ =."""
     if not text:
         return text
+    text = SPACED.sub(_tighten, text)
     text = ALIASED.sub(_unalias, text)
     text = PERCENT.sub(_percent, text)
     text = YEAR.sub(lambda match: f"{digits(match[1])}年", text)

@@ -48,6 +48,19 @@ class ArabicTests(unittest.TestCase):
         self.check("幺点五倍", "1.5倍")
         self.check("洞幺", "01")
 
+    def test_digits_the_model_spaced_out(self):
+        self.check("三 四 五 六 九", "34569")
+        self.check("三四 五六 九", "34569")
+        self.check("验证码是 三 四 五 六 九", "验证码是 34569")
+        self.check("幺 九 二 点 幺 六 八 点 幺 点 幺", "192.168.1.1")
+        self.check("一 二", "一 二")
+        self.check("百 度 一 下", "百 度 一 下")
+
+    def test_trailing_single_digit_stays_chinese(self):
+        self.check("一共五", "一共五")
+        self.check("第 三 个", "第 三 个")
+        self.check("还有三", "还有三")
+
     def test_words_with_yao_or_dong_are_left_alone(self):
         for text in ("黑洞洞的天", "山洞里", "幺妹来了", "漏洞百出"):
             self.check(text, text)
