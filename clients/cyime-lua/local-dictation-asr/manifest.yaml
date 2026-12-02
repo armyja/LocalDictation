@@ -1,0 +1,19 @@
+id: com.localdictation.cyime.speech
+name: LocalDictation 个人语音
+icon: "麦"
+description: 连接自建 LocalDictation 个人语音服务端，支持 WebSocket 流式边说边出字，并自动应用个人词库、数字和英文缩写规范。
+version: 0.2.1
+type: speech
+activation: single
+entry: main.lua
+minHostVersion: 1.15.101
+network:
+  hosts: []
+  allowCustomHosts: true
+capabilities:
+  speech:
+    inputMode: streaming
+    supportsPartialResults: true
+    requiresNetwork: true
+    keepsPunctuation: true
+    languages: any
