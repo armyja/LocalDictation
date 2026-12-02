@@ -95,6 +95,25 @@ class WindowsTests(unittest.TestCase):
             mouse(0, 0x0201, 0)
         self.assertEqual(events, ["down", "up", "interrupt", "down", "up", "interrupt"])
 
+    def test_learning_and_snippet_have_distinct_hotkey_events(self):
+        events, callbacks = [], {}
+
+        def install(kind, callback):
+            callbacks[kind] = callback
+            return lambda: None
+
+        with patch.object(win32, "_install_hook", side_effect=install):
+            win32.install_hotkey("F8", events.append, {"learn": "right ctrl", "snippet": "MOUSE5"})
+            ctrl = win32._KeyboardEvent(vk=0xA3)
+            side = win32._MouseEvent(data=2 << 16)
+            callbacks[13](0, 0x0100, c.addressof(ctrl))
+            callbacks[13](0, 0x0101, c.addressof(ctrl))
+            callbacks[14](0, 0x020B, c.addressof(side))
+            callbacks[14](0, 0x020C, c.addressof(side))
+            with self.assertRaises(ValueError):
+                win32.install_hotkey("MOUSE5", events.append, {"snippet": "xbutton2"})
+        self.assertEqual(events, ["learndown", "learnup", "snippetdown", "snippetup"])
+
     @unittest.skipUnless(os.getenv("LOCAL_DICTATION_TEST_INPUT") == "1", "requires an interactive desktop")
     def test_actual_sendinput_revises_text_in_an_edit_control(self):
         hwnd = self.make_edit("前后", visible=True)
@@ -173,3 +192,32 @@ class WindowsTests(unittest.TestCase):
             inject_ctrl(3)
             root.update()
             unhook()
+
+    @unittest.skipUnless(os.getenv("LOCAL_DICTATION_TEST_INPUT") == "1", "requires an interactive desktop")
+    def test_actual_sendinput_inserts_a_multiline_snippet(self):
+        import tkinter as tk
+
+        user32 = win32.user32
+        user32.GetForegroundWindow.restype = w.HWND
+        user32.SetForegroundWindow.argtypes = (w.HWND,)
+        previous = user32.GetForegroundWindow()
+        if previous:
+            self.addCleanup(user32.SetForegroundWindow, previous)
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        widget = tk.Text(root, height=4)
+        widget.pack()
+        root.update()
+        hwnd = win32.root_window(root.winfo_id())
+        user32.SetForegroundWindow(hwnd)
+        widget.focus_force()
+        root.update()
+        target = win32.focused_target()
+        self.assertEqual(target[0], hwnd)
+        template = "今日完成：\n明日计划："
+        win32.send_typing_delta(0, template, lambda: win32.focused_target() == target)
+        deadline = monotonic() + 1
+        while widget.get("1.0", "end-1c") != template and monotonic() < deadline:
+            root.update()
+            sleep(0.01)
+        self.assertEqual(widget.get("1.0", "end-1c"), template)

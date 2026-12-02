@@ -1,0 +1,8 @@
+{
+  "corrections": {"秦海洋": "覃海洋"},
+  "context_hotwords": true,
+  "context_terms": ["覃海洋", "马龙", "Local Dictation"],
+  "hotwords": [],
+  "final_punctuation": true,
+  "snippets": {"插入日报模板": "今日完成：\n遇到的问题：\n明日计划："}
+}

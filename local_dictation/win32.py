@@ -90,19 +90,38 @@ def _install_hook(kind, callback):
     return unhook
 
 
-def install_hotkey(name, publish):
+def install_hotkey(name, publish, extra_hotkeys=None):
     import keyboard
 
-    key = name.strip().lower()
-    mouse_button = {"mouse4": 1, "xbutton1": 1, "mouse5": 2, "xbutton2": 2}.get(key)
-    ctrl_keys = {"ctrl": (0xA2, 0xA3), "left ctrl": (0xA2,), "right ctrl": (0xA3,)}.get(key, ())
-    scans = ()
-    if not mouse_button and not ctrl_keys:
-        try:
-            scans = keyboard.key_to_scan_codes(key)
-        except (ValueError, KeyError) as error:
-            raise ValueError(f"Invalid hotkey {name!r}. Use one key such as F8, right ctrl or MOUSE5.") from error
-    held = set()
+    mouse, ctrl, scans = {}, {}, {}
+    held = {}
+    for action, key in {"": name, **(extra_hotkeys or {})}.items():
+        key = key.strip().lower()
+        button = {"mouse4": 1, "xbutton1": 1, "mouse5": 2, "xbutton2": 2}.get(key)
+        ctrl_codes = {"ctrl": (0xA2, 0xA3), "left ctrl": (0xA2,), "right ctrl": (0xA3,)}.get(key)
+        if button:
+            mapping, codes = mouse, (button,)
+        elif ctrl_codes:
+            mapping, codes = ctrl, ctrl_codes
+        else:
+            try:
+                mapping, codes = scans, keyboard.key_to_scan_codes(key)
+            except (ValueError, KeyError) as error:
+                raise ValueError(f"Invalid hotkey {key!r}. Use F8, right ctrl or MOUSE5.") from error
+        if any(code in mapping for code in codes):
+            raise ValueError("听写、纠错和模板需要不同的快捷键")
+        mapping.update(dict.fromkeys(codes, action))
+        held[action] = set()
+
+    def transition(action, code, down):
+        keys = held[action]
+        was_held = bool(keys)
+        if down:
+            keys.add(code)
+        else:
+            keys.discard(code)
+        if was_held != bool(keys):
+            publish(action + ("down" if keys else "up"))
 
     @_hook_proc
     def on_key(code, message, address):
@@ -110,14 +129,9 @@ def install_hotkey(name, publish):
             event = c.cast(address, c.POINTER(_KeyboardEvent)).contents
             down = message in (0x100, 0x104)
             if not (event.flags & 0x10 and event.extra == _input_tag):
-                if event.vk in ctrl_keys or (event.scan or -event.vk) in scans:
-                    was_held = bool(held)
-                    if down:
-                        held.add(event.vk)
-                    else:
-                        held.discard(event.vk)
-                    if was_held != bool(held):
-                        publish("down" if held else "up")
+                action = ctrl.get(event.vk, scans.get(event.scan or -event.vk))
+                if action is not None:
+                    transition(action, event.vk, down)
                     return 1
                 if down:
                     publish("interrupt")
@@ -126,10 +140,11 @@ def install_hotkey(name, publish):
     @_hook_proc
     def on_mouse(code, message, address):
         if code == 0:
-            if mouse_button and message in (0x20B, 0x20C):  # WM_XBUTTONDOWN / UP
+            if message in (0x20B, 0x20C):  # WM_XBUTTONDOWN / UP
                 event = c.cast(address, c.POINTER(_MouseEvent)).contents
-                if event.data >> 16 == mouse_button:
-                    publish("down" if message == 0x20B else "up")
+                button = event.data >> 16
+                if button in mouse:
+                    transition(mouse[button], button, message == 0x20B)
                     return 1
             if message in (0x201, 0x204, 0x207, 0x20B):  # Button down, including the other side key.
                 publish("interrupt")
@@ -224,3 +239,10 @@ class NativeEditGuard:
         emitted = typed.encode("utf-16-le")
         caret = self.start + len(emitted) // 2
         return self._snapshot() == (self.prefix + emitted + self.suffix, caret, caret)
+
+    def selected_text(self):
+        text, start, end = self.initial
+        return text[start * 2:end * 2].decode("utf-16-le", errors="replace")
+
+    def nearby_text(self):
+        return (self.prefix[-1536:] + self.suffix[:512]).decode("utf-16-le", errors="replace")

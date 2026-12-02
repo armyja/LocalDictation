@@ -5,55 +5,90 @@ from time import perf_counter
 import wave
 
 from .core import Dictation, SAMPLE_RATE
+from .personalization import Personalization, settings_path
 from .sherpa_cpu import XasrEngine
+from .stability import REVISION_DELAY, StablePreview
 
 
-def transcribe_wav(engine: XasrEngine, path: Path, show_partials: bool) -> int:
+def transcribe_wav(engine, settings, args) -> int:
+    path = args.file
+    stream = engine.open(settings.terms_for(args.context) if not args.snippets else ())
+    preview = StablePreview(0 if args.raw_previews else REVISION_DELAY)
     with wave.open(str(path), "rb") as audio:
         if (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) != (SAMPLE_RATE, 1, 2):
             raise ValueError("WAV must be 16 kHz, mono, 16-bit PCM.")
-        session = Dictation(engine.open())
+        session = Dictation(stream)
         start = perf_counter()
         first_audio_ms = None
         while pcm := audio.readframes(640):
             update = session.feed(pcm)
-            if update and update.text:
-                if first_audio_ms is None:
+            if not args.snippets:
+                now = audio.tell() / SAMPLE_RATE
+                text = (preview.offer(settings.format(update.text), now) if update else preview.flush(now))
+                if text and first_audio_ms is None:
                     first_audio_ms = audio.tell() * 1000 // SAMPLE_RATE
-                if show_partials:
-                    print(f"partial: {update.text}")
+                if text is not None and args.partials:
+                    print(f"partial: {text}")
         finish_start = perf_counter()
         result = session.finish()
         end = perf_counter()
         seconds = audio.tell() / SAMPLE_RATE
-    print(f"final: {result.text}")
+    if args.snippets:
+        text = settings.snippet(result.text) or ""
+    else:
+        text = settings.format(result.text, final=True)
+        preview.offer(text, seconds, final=True)
+    print(f"final: {text}")
     print(f"audio_s={seconds:.3f} first_preview_audio_ms={first_audio_ms} "
           f"finalize_ms={(end - finish_start) * 1000:.1f} "
-          f"decode_rtf={(end - start) / max(seconds, 0.001):.3f}")
-    return 0 if result.text else 1
+          f"decode_rtf={(end - start) / max(seconds, 0.001):.3f} "
+          f"rewrites={preview.rewrites} rewrites_per_min={preview.rewrites * 60 / max(seconds, 0.001):.1f} "
+          f"max_backspaces={preview.max_backspaces} "
+          f"hotwords={stream.hotword_count}")
+    return 0 if text else 1
 
 
 def main() -> int:
     parser = ArgumentParser(description="Local CPU dictation prototype")
-    parser.add_argument("--model", required=True, type=Path)
+    parser.add_argument("--model", type=Path)
+    parser.add_argument("--settings", type=Path, default=settings_path())
     parser.add_argument("--threads", default=2, type=int, choices=range(1, 9), metavar="1..8")
     commands = parser.add_subparsers(dest="mode", required=True)
     wav = commands.add_parser("wav", help="Validate offline streaming with a WAV")
     wav.add_argument("file", type=Path)
     wav.add_argument("--partials", action="store_true")
+    wav.add_argument("--context", default="", help="Local sample context for hotword testing")
+    wav.add_argument("--raw-previews", action="store_true", help="Disable revision smoothing for comparison")
+    wav.add_argument("--snippets", action="store_true", help="Only output a matching configured voice snippet")
     live = commands.add_parser("live", help="Windows microphone, live preview and final insertion")
     live.add_argument("--hotkey", default="f8", help="Hold one key or mouse button (F8, right ctrl, MOUSE5)")
+    live.add_argument("--correct-hotkey", help="Open the correction dialog with the selected word")
+    live.add_argument("--snippet-hotkey", help="Hold to say a configured voice snippet trigger")
     live.add_argument("--preview", choices=("inline", "overlay", "window"), help=SUPPRESS)
+    settings_command = commands.add_parser("config", help="Show or initialize the local settings path")
+    settings_command.add_argument("--init", action="store_true", help="Create a blank settings object if missing")
     args = parser.parse_args()
     try:
-        engine = XasrEngine(args.model, args.threads)
+        if args.mode == "config":
+            if args.init:
+                args.settings.parent.mkdir(parents=True, exist_ok=True)
+                if not args.settings.exists():
+                    with args.settings.open("x", encoding="utf-8") as file:
+                        file.write("{}\n")
+            print(args.settings)
+            return 0
+        if args.model is None:
+            parser.error("--model is required for wav and live")
+        settings = Personalization(args.settings)
+        engine = XasrEngine(args.model, args.threads, settings.uses_hotwords, settings.hotword_score)
         if args.mode == "wav":
-            return transcribe_wav(engine, args.file, args.partials)
+            return transcribe_wav(engine, settings, args)
         if sys.platform != "win32":
             raise RuntimeError("Live input is currently supported only on Windows.")
         from .windows import run
 
-        run(engine, args.hotkey)
+        extra = {name: key for name, key in (("learn", args.correct_hotkey), ("snippet", args.snippet_hotkey)) if key}
+        run(engine, args.hotkey, settings, extra)
         return 0
     except (ValueError, OSError, RuntimeError, wave.Error) as error:
         parser.exit(1, f"Error: {error}\n")

@@ -18,6 +18,7 @@ try {
     & $Python -m PyInstaller --onedir --noconfirm --noupx --name LocalDictation `
         --paths $Root --workpath $Work --specpath $Work --distpath $Dist `
         --collect-all sherpa_onnx --collect-binaries _sounddevice_data `
+        --collect-all sentencepiece --collect-data pypinyin `
         --copy-metadata sounddevice --copy-metadata keyboard `
         --python-option 'X utf8' (Join-Path $PSScriptRoot 'entry.py')
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller build failed.' }

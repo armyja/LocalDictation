@@ -2,3 +2,5 @@ sherpa-onnx==1.13.8
 numpy==2.5.3
 sounddevice==0.5.6
 keyboard==0.13.5
+sentencepiece==0.2.3
+pypinyin==0.55.0

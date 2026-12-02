@@ -33,6 +33,14 @@ $model = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\downl
 
 把 `MOUSE5` 换成 `MOUSE4`、`ctrl`、`left ctrl`、`right ctrl`、`F9` 等单键即可。程序打开时会接管所选键，`ctrl` 会占用两侧 Ctrl 并影响 Ctrl 组合键。可只指定右 Ctrl，保留左 Ctrl 的正常操作。详细行为见 [Windows 听写交互](docs/windows-dictation.md)。
 
+### 本地纠错、上下文与模板
+
+```powershell
+& $python -m local_dictation --model $model live --hotkey MOUSE5 --correct-hotkey F9 --snippet-hotkey F10
+```
+
+先把示例设置复制到自己的目录再编辑，避免把个人词表写进 Git。选中原生输入框里的错词，按 **F9** 打开纠错候选；状态窗的「添加纠错」也能手动填写。按住 **F10** 说「插入日报模板」，松手后仅在口令匹配时填入模板。词表字段、默认设置位置、热词与延迟对比见 [离线个性化与长句稳字](docs/offline-personalization.md)。
+
 ## 模型与源码目录
 
 脚本从 Sherpa-ONNX 的发布页下载带标点的中英 **X-ASR 480 ms INT8 流式模型**（约 134 MB），验证 SHA-256 后解压到 `models/`。也可直接下载同一归档，在本地解压，然后把 `--model` 指向包含 `tokens.txt`、`encoder.int8.onnx`、`decoder.onnx` 和 `joiner.int8.onnx` 的目录。样例音频随归档提供。[模型说明](https://k2-fsa.github.io/sherpa/onnx/x-asr/index.html#streaming-models) · [官方归档](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2)

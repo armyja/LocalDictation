@@ -5,7 +5,7 @@ $url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$name
 $sha256 = 'FA5F63D618E5A01526E275A358BB7772E403F84808A4769FBA52CFFD8160BF74'
 $models = Join-Path (Split-Path -Parent $PSScriptRoot) 'models'
 $destination = Join-Path $models $name
-$required = @('tokens.txt', 'encoder.int8.onnx', 'decoder.onnx', 'joiner.int8.onnx', 'test_wavs\0.wav')
+$required = @('tokens.txt', 'encoder.int8.onnx', 'decoder.onnx', 'joiner.int8.onnx', 'bpe.model', 'test_wavs\0.wav')
 
 function Assert-ModelFiles([string]$folder) {
     foreach ($file in $required) {
