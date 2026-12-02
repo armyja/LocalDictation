@@ -164,6 +164,12 @@ class WindowsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             guard.replace_last("新稿", "无效", lambda: True)
         self.assertEqual(guard._snapshot()[0].decode("utf-16-le"), "前新稿后")
+        win32._send(hwnd, 0x00B1, 1, 3)
+        changed = c.create_unicode_buffer("手改")
+        win32._send(hwnd, 0x00C2, 1, c.addressof(changed))
+        with self.assertRaises(RuntimeError):
+            guard.replace_last("新稿", "无效", lambda: True)
+        self.assertEqual(guard._snapshot()[0].decode("utf-16-le"), "前手改后")
 
     @unittest.skipUnless(os.getenv("LOCAL_DICTATION_TEST_INPUT") == "1", "requires an interactive desktop")
     def test_actual_sendinput_revises_text_in_an_edit_control(self):
