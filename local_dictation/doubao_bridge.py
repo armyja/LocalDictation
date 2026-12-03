@@ -150,6 +150,10 @@ else if exists button "不保存" of sh then
 click button "不保存" of sh
 else if exists button "删除" of sh then
 click button "删除" of sh
+else if (name of targetWin is "doubao-scratch.txt") and (exists button "复原" of sh) then
+click button "复原" of sh
+else if (name of targetWin is "doubao-scratch.txt") and (exists button "Revert" of sh) then
+click button "Revert" of sh
 else if exists button "Discard Changes" of sh then
 click button "Discard Changes" of sh
 else if exists button "Delete" of sh then
@@ -169,6 +173,10 @@ else if exists button "不保存" of sh then
 click button "不保存" of sh
 else if exists button "删除" of sh then
 click button "删除" of sh
+else if (name of targetWin is "doubao-scratch.txt") and (exists button "复原" of sh) then
+click button "复原" of sh
+else if (name of targetWin is "doubao-scratch.txt") and (exists button "Revert" of sh) then
+click button "Revert" of sh
 else if exists button "Discard Changes" of sh then
 click button "Discard Changes" of sh
 else if exists button "Delete" of sh then
@@ -200,13 +208,16 @@ def focus_textedit_doc(doc_path: Path) -> None:
     if status == "ok":
         return
 
-    if status in {"dirty_sheet", "has_stale", "duplicate"}:
+    if status in {"dirty_sheet", "duplicate"}:
+        close_textedit_doc(doc_name)
+    elif status == "has_stale":
         close_textedit_doc("")
-        if doc_path.exists():
-            doc_path.write_text("", encoding="utf-8")
 
-    if not doc_path.exists():
-        doc_path.write_text("", encoding="utf-8")
+    # TextEdit owns the open file. A concurrent disk write raises an autosave conflict sheet.
+    try:
+        doc_path.touch(exist_ok=False)
+    except FileExistsError:
+        pass
 
     subprocess.run(["open", "-a", "TextEdit", str(doc_path)], check=True, timeout=6)
     last_err = ""
@@ -561,3 +572,5 @@ class DoubaoLiveSession:
                 ms = self.since_finish_ms
             if utt_id and text and not self._cancelled:
                 self._fire_callback(utt_id, text, ms)
+            elif self.error and not self._cancelled:
+                print(f"[doubao-live] deferred: {self.error}", flush=True)
