@@ -55,7 +55,7 @@ Pop-Location
 
 ### 本地纠错、上下文与模板
 
-日常遇到重复错词，可从托盘打开「手动添加纠错」，也可选中错词按 **F9**。点「记住纠错」后，可从托盘的 MyGo「个人词库」查看或撤销。经常输入的段落可以配置成语音模板，模板键可选用 F10。[个性化和模板说明](docs/offline-personalization.md) · [产品路线图](docs/mouse-first.md)
+日常遇到重复错词，可从托盘打开「手动添加纠错」，也可选中错词按 **F9**。从托盘打开 MyGo「个人词库」可以给同一个词批量添加变体、设置缩写或试句预览。经常输入的段落可以配置成语音模板，模板键可选用 F10。[个人词库用法](docs/tray-and-settings.md#在个人词库里编辑词汇和缩写) · [个性化和模板说明](docs/offline-personalization.md) · [产品路线图](docs/mouse-first.md)
 
 英文缩写默认会被拼回去：说「我用 H T M L 写页面」得到 `我用 HTML 写页面`，缩写表同时交给解码器，多数情况直接就不拆。想一律拼接把 `join_letters` 设为 `"always"`，想自己补充缩写用 `letter_words`。见 [英文缩写](docs/english-letters.md)。
 

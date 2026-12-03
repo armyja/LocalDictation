@@ -117,10 +117,21 @@ class Personalization:
                 if alias_str and alias_str not in pron_map:
                     pron_map[alias_str] = term
         self.pronunciations = lexicon.pronunciation_index(pron_map)
-        self.corrections = {word: term for word, term in self.manual_corrections.items()
-                            if word not in self.learned}
-        self.corrections.update((word, term) for word, term in self.learned.items() if len(word) > 1)
+        self.alias_candidates = pron_map
+        self.personal_terms = set(self.learned.values()) | {entry["term"] for entry in entries
+                                                           if not entry["disabled"]}
         self.learned_hotwords = tuple(dict.fromkeys(hotwords))
+        self._set_corrections(self.learned)
+
+    def _set_corrections(self, learned):
+        self.corrections = {word: term for word, term in self.manual_corrections.items()
+                            if word not in learned}
+        self.corrections.update((word, term) for word, term in learned.items() if len(word) > 1)
+        self.abbreviations = {}
+        for word, term in tuple(self.corrections.items()):
+            if letters.abbreviation_pair(word, term):
+                self.abbreviations.setdefault(term.casefold(), term)
+                del self.corrections[word]
         self._compile_corrections()
 
     def _compile_corrections(self):
@@ -183,10 +194,16 @@ class Personalization:
             self._load_lexicon()
         return removed
 
-    def format(self, text, final=False):
+    def format(self, text, final=False, *, on_match=None):
         if self.pattern:
-            text = self.pattern.sub(lambda match: self.corrections[match[0]], text)
-        text = letters.join(text, self.join_letters, self.letter_words)
+            def replace(match):
+                result = self.corrections[match[0]]
+                if on_match is not None:
+                    on_match(match[0], result)
+                return result
+            text = self.pattern.sub(replace, text)
+        text = letters.join(text, self.join_letters, self.letter_words,
+                            registered=self.abbreviations, final=final, on_join=on_match)
         if self.number_style != "off":
             text = numbers.to_arabic(text, self.number_style == "math")
         if self.punctuation:
@@ -223,7 +240,7 @@ class Personalization:
             return pinyin(word, style=Style.NORMAL, heteronym=True)
 
         source = readings(wrong)
-        exact = self.learned.get(wrong, self.corrections.get(wrong))
+        exact = self.corrections.get(wrong, self.alias_candidates.get(wrong))
         phonetic = self.pronunciations.get(lexicon.pronunciation(wrong), ()) if self.pronunciations else ()
         candidates = [*self._nearby_terms(context), *self.hotwords, *self.context_terms]
         matching = (term for term in candidates if len(term) == len(wrong) and

@@ -18,7 +18,7 @@ from . import lexicon_transfer
 from .core import Dictation, SAMPLE_RATE, Transcript
 from .correction_dialog import CorrectionDialog
 from .edit_learning import correction_candidate
-from .lexicon import forget, load_corrections
+from .lexicon_editor import LexiconEditor
 from .personalization import Personalization
 from .selection import Selection, read_selection
 from .settings import SettingsWatcher, initialize_settings, save_hotkey
@@ -340,10 +340,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         if worker is not None or learning or loading or settings_process is not None:
             return
         try:
-            entries = None
-            if dictionary:
-                entries = [{"Original": original, "Replacement": replacement} for original, replacement
-                           in load_corrections(personalization.lexicon_path).items()]
+            editor = LexiconEditor(personalization.path) if dictionary else None
             process = subprocess.Popen([str(settings_exe), "--lexicon" if dictionary else binding[0]],
                                        stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, text=True, encoding="utf-8",
@@ -354,10 +351,26 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         settings_process = process
 
         def read_choice():
-            if entries is not None:
+            if editor is not None:
                 with suppress(OSError):
-                    process.stdin.write(json.dumps(entries, ensure_ascii=False) + "\n")
-                    process.stdin.flush()
+                    def reply(payload):
+                        process.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                        process.stdin.flush()
+
+                    try:
+                        initial = {"groups": editor.groups()}
+                    except OSError as error:
+                        initial = {"error": str(error)}
+                    reply(initial)
+                    with process.stdout:
+                        for line in process.stdout:
+                            try:
+                                response = editor.request(json.loads(line))
+                            except (OSError, KeyError, TypeError, ValueError) as error:
+                                response = {"error": str(error)}
+                            reply(response)
+                events.put(("settings-choice", (process.wait(), "", True)))
+                return
             with process.stdout:
                 choice = process.stdout.read()
             events.put(("settings-choice", (process.wait(), choice.strip(), dictionary)))
@@ -545,13 +558,6 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 code, choice, dictionary = event[1]
                 if code:
                     status.set("无法打开个人词库" if dictionary else "无法打开听写键设置")
-                elif dictionary and choice:
-                    try:
-                        item = json.loads(choice)
-                        removed = forget(personalization.lexicon_path, item["Original"], item["Replacement"])
-                        status.set("已移除纠错" if removed else "词条已变化，请重新打开词库")
-                    except (OSError, KeyError, TypeError, ValueError) as error:
-                        status.set(str(error))
                 elif not dictionary and choice in {"MOUSE4", "MOUSE5", "F8", "right ctrl"} and choice != binding[0]:
                     try:
                         bind_hotkeys((choice, *binding[1:]))()  # Check collisions before saving.

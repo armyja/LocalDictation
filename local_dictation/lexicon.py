@@ -347,6 +347,75 @@ def list_entries(path):
         return items
 
 
+def _remove_alias(db, term, alias):
+    row = db.execute("SELECT aliases_json FROM personal_entries WHERE term = ?", (term,)).fetchone()
+    if row:
+        aliases = [item for item in json.loads(row[0]) if item != alias]
+        db.execute("UPDATE personal_entries SET aliases_json = ? WHERE term = ?",
+                   (json.dumps(aliases, ensure_ascii=False), term))
+
+
+def edit_term(path, term, automatic, candidates, *, previous=None, move=False,
+              remove=False, read_group, find_conflicts):
+    """Apply a complete editor change and its history in one transaction."""
+    now = time_ns()
+    with _connect(path, write=True) as db:
+        # Lock before comparing the editor snapshot with the current database.
+        db.execute("UPDATE schema_meta SET value = value WHERE key = 'schema_version'")
+        rules = dict(db.execute("SELECT original, replacement FROM corrections"))
+        entries = {word: (json.loads(aliases), disabled) for word, aliases, disabled in
+                   db.execute("SELECT term, aliases_json, disabled FROM personal_entries")}
+        group = read_group(rules, entries, term)
+        if group != previous:
+            raise ValueError("词条已变化，请重新载入后再编辑。")
+        conflicts = find_conflicts(rules, entries, term, (*automatic, *candidates))
+        if conflicts and conflicts != [tuple(item) for item in (move or ())]:
+            return conflicts
+
+        def event(action, alias, target):
+            db.execute("""
+                INSERT INTO correction_events (
+                    event_type, original, revised, wrong_span, right_span, source, created_at
+                ) VALUES (?, ?, ?, ?, ?, 'mygo', ?)
+            """, (action, alias or target, target, alias, target, now))
+
+        def remove_rule(alias, target):
+            db.execute("DELETE FROM corrections WHERE original = ? AND replacement = ?", (alias, target))
+            event("forget", alias, target)
+
+        for alias, target in conflicts:
+            if rules.get(alias) == target:
+                remove_rule(alias, target)
+            _remove_alias(db, target, alias)
+            event("remove_alias", alias, target)
+
+        old_automatic = group["automatic"] if group else []
+        old_candidates = group["candidates"] if group else []
+        for alias in old_automatic:
+            if alias not in automatic:
+                remove_rule(alias, term)
+        for alias in (*old_automatic, *old_candidates):
+            if alias not in automatic and alias not in candidates:
+                _remove_alias(db, term, alias)
+                event("remove_alias", alias, term)
+        if not remove and (term not in entries or entries[term][1]):
+            _upsert_entry(db, term, "", source="mygo", timestamp=now)
+            event("hotword", "", term)
+        for alias in automatic:
+            if alias not in old_automatic:
+                db.execute("INSERT INTO corrections VALUES (?, ?, ?)", (alias, term, now))
+                _upsert_entry(db, term, alias, source="mygo", timestamp=now)
+                event("confirm", alias, term)
+        for alias in candidates:
+            if term not in entries or alias not in entries[term][0]:
+                _upsert_entry(db, term, alias, source="mygo", timestamp=now)
+                event("hotword", alias, term)
+        if remove:
+            db.execute("DELETE FROM personal_entries WHERE term = ?", (term,))
+            event("remove_term", "", term)
+        return []
+
+
 def rebuild_from_events(path):
     """Reconstruct active corrections and personal_entries from immutable events."""
     if not path.is_file():
@@ -373,6 +442,10 @@ def rebuild_from_events(path):
                 _upsert_entry(database, right_span, wrong_span, source=source or "rebuild", timestamp=created_at)
             elif event_type in ("forget", "undo") and wrong_span:
                 database.execute("DELETE FROM corrections WHERE original = ?", (wrong_span,))
+            elif event_type == "remove_alias":
+                _remove_alias(database, right_span, wrong_span)
+            elif event_type == "remove_term":
+                database.execute("DELETE FROM personal_entries WHERE term = ?", (right_span,))
         return dict(database.execute(
             "SELECT original, replacement FROM corrections ORDER BY confirmed_at DESC, original"
         ))

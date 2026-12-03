@@ -26,19 +26,42 @@ MIXED = {"wifi": "WiFi", "macos": "macOS", "github": "GitHub",
          "iphone": "iPhone", "ipad": "iPad", "ios": "iOS", "npm": "npm", "markdown": "Markdown"}
 CANONICAL = {word.casefold(): word for word in GLOSSARY} | MIXED
 
-SPELLED = re.compile(r"(?<![A-Za-z])[A-Za-z](?:[ \t]+[A-Za-z])+(?![A-Za-z])")
+SPELLED = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z](?:[ \t]+[A-Za-z])+(?![A-Za-z0-9_]|[ \t]+[A-Za-z][0-9_])"
+)
 
 
-def join(text, mode="known", extra=()):
+def abbreviation_pair(original, replacement):
+    """Return whether a correction represents spelling out the same letters."""
+    return bool(SPELLED.fullmatch(original) and
+                "".join(original.split()).casefold() == replacement.casefold())
+
+
+def join(text, mode="known", extra=(), *, registered=None, final=True, on_join=None):
     """Join spaced single letters. ``mode`` is off, known or always."""
-    if mode == "off" or not text:
+    if not text or (mode == "off" and not registered):
         return text
     table = dict(CANONICAL)
     table.update({word.casefold(): word for word in extra})
-    return SPELLED.sub(
-        lambda match: (lambda joined: joined if mode == "always"
-                       else table.get(joined.casefold(), match[0]))("".join(match[0].split())),
-        text)
+    def replace(match):
+        joined = "".join(match[0].split())
+        key = joined.casefold()
+        if registered and key in registered:
+            # The next preview can extend an unfinished group, e.g. M A → M A S.
+            if not final and not text[match.end():].strip():
+                return match[0]
+            result = registered[key]
+        elif mode == "always":
+            result = joined
+        elif mode == "known":
+            result = table.get(key, match[0])
+        else:
+            result = match[0]
+        if on_join is not None and result != match[0]:
+            on_join(match[0], result)
+        return result
+
+    return SPELLED.sub(replace, text)
 
 
 def hotwords(extra=()):

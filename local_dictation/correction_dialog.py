@@ -20,6 +20,7 @@ class CorrectionDialog(simpledialog.Dialog):
         original.grid(row=0, column=1, sticky="ew", padx=(0, 10))
         ttk.Label(parent, text="正确词").grid(row=1, column=0, sticky="w", padx=(10, 8), pady=6)
         self.replacement = ttk.Combobox(parent, textvariable=self.right, width=36)
+        self.replacement.configure(postcommand=self._include_existing_terms)
         self.replacement.grid(row=1, column=1, sticky="ew", padx=(0, 10))
         ttk.Label(parent, textvariable=self.feedback, wraplength=340).grid(row=2, column=0, columnspan=2, sticky="w", padx=10)
         self.wrong.trace_add("write", self._suggest)
@@ -29,6 +30,13 @@ class CorrectionDialog(simpledialog.Dialog):
     def _suggest(self, *_):
         word = self.wrong.get().strip()
         self.replacement.configure(values=self.settings.suggestions(word, self.selection.nearby) if word else ())
+
+    def _include_existing_terms(self):
+        self._suggest()
+        values = self.replacement.cget("values") or ()
+        self.replacement.configure(values=tuple(dict.fromkeys((
+            *values, *sorted(self.settings.personal_terms, key=str.casefold),
+        ))))
 
     def buttonbox(self):
         buttons = ttk.Frame(self)
