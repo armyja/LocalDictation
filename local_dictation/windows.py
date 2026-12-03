@@ -220,7 +220,8 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         if event == "learndown":
             events.put(("learn", focused_target()))
         elif event in ("down", "snippetdown", "retrydown"):
-            if learning or settings_process is not None:
+            if learning or (settings_process is not None
+                            and foreground_process_id() == settings_process.pid):
                 return
             requested_mode = event.removesuffix("down")
             focus = focused_target()
