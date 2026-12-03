@@ -190,6 +190,96 @@ class WindowsTests(unittest.TestCase):
             guard.replace_last("新稿", "无效", lambda: True)
         self.assertEqual(guard._snapshot()[0].decode("utf-16-le"), "前手改后")
 
+    @unittest.skipUnless(os.getenv("LOCAL_DICTATION_TEST_INPUT") == "1", "requires an interactive desktop")
+    def test_rapid_repress_buffers_the_next_turn_without_mixing_audio(self):
+        from array import array
+        from types import SimpleNamespace
+        import tkinter as tk
+        from time import sleep
+        from local_dictation import windows
+        from local_dictation.personalization import Personalization
+        from local_dictation.settings import initialize_settings
+
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "settings.toml"
+        initialize_settings(path)
+        profile = Personalization(path)
+        root = tk.Tk()
+        hwnd = self.make_edit("")
+        hooks, streams, final_audio, notices = [], [], [], []
+
+        class InputStream:
+            def __init__(self, *, callback, **_):
+                self.callback = callback
+                streams.append(self)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+        class Decoder:
+            def __init__(self):
+                self.samples = []
+
+            def feed(self, pcm):
+                values = array("h")
+                values.frombytes(pcm)
+                self.samples.extend(values[::640])
+                return ""
+
+            def finish(self):
+                sleep(0.20)
+                final_audio.append(self.samples)
+                return ("第一段", "第二段", "第三段")[len(final_audio) - 1]
+
+        def bind(_name, publish, *_args, **_kwargs):
+            hooks.append(publish)
+            return lambda: None
+
+        def speak(sample):
+            streams[0].callback(array("h", [sample] * 640).tobytes(), 640, None,
+                                SimpleNamespace(input_overflow=False))
+
+        def insert(backspaces, suffix, still_focused):
+            self.assertEqual(backspaces, 0)
+            self.assertTrue(still_focused())
+            value = c.create_unicode_buffer(suffix)
+            win32._send(hwnd, 0xC2, 1, c.addressof(value))
+
+        def report(status):
+            notices.append(status)
+            if notices.count("已在输入框定稿") == 3:
+                root.after_idle(root.quit)
+
+        fake_audio = SimpleNamespace(RawInputStream=InputStream, PortAudioError=OSError)
+        with patch.dict(sys.modules, {"sounddevice": fake_audio}), \
+             patch.object(windows.tk, "Tk", return_value=root), \
+             patch.object(windows, "install_hotkey", side_effect=bind), \
+             patch.object(windows, "focused_target", return_value=(hwnd, hwnd)), \
+             patch.object(windows, "send_typing_delta", side_effect=insert), \
+             patch.object(windows, "TrayIcon") as tray:
+            tray.return_value.status.side_effect = report
+            for index in range(3):
+                start = 100 + index * 180
+                root.after(start, lambda: hooks[0]("down"))
+                root.after(start + 55, lambda value=index + 1: speak(value))
+                root.after(start + 80, lambda: hooks[0]("up"))
+            for offset in range(480, 800, 40):
+                root.after(offset, lambda: speak(0))
+            root.after(3000, root.quit)
+            windows.run(SimpleNamespace(open=lambda _hotwords: Decoder()), profile,
+                        lambda _: None, (None, None, None))
+
+        self.assertEqual(len(streams), 1)
+        self.assertEqual([[value for value in samples if value] for samples in final_audio],
+                         [[1], [2], [3]], notices)
+        buf = c.create_unicode_buffer(128)
+        win32._send(hwnd, 0x000D, len(buf), c.addressof(buf))
+        self.assertEqual(buf.value, "第一段。第二段。第三段。")
+
     def test_manual_edit_requires_the_original_surrounding_text_and_range(self):
         hwnd = self.make_edit("前😀旧后")
         win32._send(hwnd, 0xB1, 3, 4)
@@ -247,7 +337,7 @@ class WindowsTests(unittest.TestCase):
              patch.object(windows, "install_hotkey", side_effect=bind), \
              patch.object(windows, "focused_target", return_value=(hwnd, hwnd)), \
              patch.object(windows, "send_typing_delta", side_effect=insert), \
-             patch.object(windows, "_listen", side_effect=lambda _, __, ___, publish, ____:
+             patch.object(windows, "_listen", side_effect=lambda _, __, ___, publish, ____, **_kwargs:
                           publish(Transcript("用瑞迪斯缓存", True))), \
              patch.object(windows, "TrayIcon") as tray, \
              patch.object(windows, "CorrectionDialog", side_effect=confirm):

@@ -1,7 +1,8 @@
 """Windows prototype for push-to-talk, microphone capture and text insertion."""
 
+from collections import deque
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -39,20 +40,93 @@ class _EditWatch:
     check_at: float | None = None
 
 
-def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=monotonic):
+@dataclass
+class _CaptureTurn:
+    stop: threading.Event = field(default_factory=threading.Event)
+    cut: threading.Event = field(default_factory=threading.Event)
+    dropped: threading.Event = field(default_factory=threading.Event)
+    chunks: queue.Queue = field(default_factory=lambda: queue.Queue(maxsize=128))
+    recorded_bytes: int = 0
+    released_bytes: int | None = None
+
+
+@dataclass
+class _Press:
+    mode: str
+    target: tuple
+    turn: _CaptureTurn
+
+
+class _Microphone:
+    """Keep one input stream across adjacent presses and route each PCM block once."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._turn = None
+        self._stream = None
+
+    def route(self, turn):
+        with self._lock:
+            if self._turn is not None:
+                if not self._turn.stop.is_set():
+                    return False
+                self._turn.cut.set()
+            self._turn = turn
+            return True
+
+    def release(self, turn):
+        with self._lock:
+            turn.released_bytes = turn.recorded_bytes
+            turn.stop.set()
+
+    def detach(self, turn):
+        with self._lock:
+            if self._turn is turn:
+                self._turn = None
+            turn.cut.set()
+
+    def _capture(self, data, _frames, _time, status):
+        with self._lock:
+            turn = self._turn
+            if turn is None:
+                return
+            if status.input_overflow:
+                turn.dropped.set()
+            try:
+                turn.chunks.put_nowait(bytes(data))
+                turn.recorded_bytes += len(data)
+            except queue.Full:
+                turn.dropped.set()
+
+    def open(self):
+        if self._stream is None:
+            import sounddevice as sd
+
+            stream = sd.RawInputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16",
+                                       blocksize=640, callback=self._capture)
+            try:
+                stream.__enter__()
+            except BaseException:
+                stream.close()
+                raise
+            self._stream = stream
+
+    def close(self):
+        if self._stream is not None:
+            stream, self._stream = self._stream, None
+            stream.__exit__(None, None, None)
+
+
+def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=monotonic,
+            *, microphone=None, turn=None):
     import sounddevice as sd
 
     gate = gate if gate is not None else TailGate()
-    chunks: queue.Queue[bytes] = queue.Queue(maxsize=128)
-    dropped = threading.Event()
-
-    def capture(data, _frames, _time, status):
-        if status.input_overflow:
-            dropped.set()
-        try:
-            chunks.put_nowait(bytes(data))
-        except queue.Full:
-            dropped.set()
+    owns_microphone = microphone is None
+    if owns_microphone:
+        microphone = _Microphone()
+        turn = _CaptureTurn(stop=stop)
+        microphone.route(turn)
 
     try:
         session = Dictation(engine.open(hotwords))
@@ -63,35 +137,38 @@ def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=m
             if update := session.feed(pcm):
                 publish(update)
 
-        def next_block(timeout):
-            try:
-                return chunks.get(timeout=timeout)
-            except queue.Empty:
-                return None
-
-        with sd.RawInputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16",
-                               blocksize=640, callback=capture):
-            while not dropped.is_set():
-                pcm = next_block(0.01 if released else 0.05)
+        microphone.open()
+        try:
+            while not turn.dropped.is_set() and not turn.cut.is_set():
+                try:
+                    pcm = turn.chunks.get(timeout=0.01 if released else 0.05)
+                except queue.Empty:
+                    pcm = None
                 now = clock()
                 if pcm is not None:
                     gate.observe(pcm)
                 if stop.is_set() and not released:
                     released = True
-                    if gate.released(captured / BYTES_PER_MS, now) == "short":
+                    held_bytes = captured if turn.released_bytes is None else turn.released_bytes
+                    if gate.released(held_bytes / BYTES_PER_MS, now) == "short" and not turn.cut.is_set():
                         publish(("note", "松手太快，正在补录尾音"))
-                if released and not gate.keep(pcm, now):
+                if released and not turn.cut.is_set() and not gate.keep(pcm, now):
                     break
-                if pcm is None:
-                    continue
-                captured += len(pcm)
-                decode(pcm)
-        if dropped.is_set():
+                if pcm is not None:
+                    captured += len(pcm)
+                    decode(pcm)
+        finally:
+            microphone.detach(turn)
+            if owns_microphone:
+                microphone.close()
+
+        if turn.dropped.is_set():
             raise RuntimeError("Audio was dropped. Try again with fewer CPU-intensive apps.")
-        while not chunks.empty():
-            decode(chunks.get_nowait())
+        while not turn.chunks.empty():
+            decode(turn.chunks.get_nowait())
         publish(session.finish())
     except (OSError, ValueError, RuntimeError, sd.PortAudioError) as error:
+        microphone.detach(turn)
         publish(error)
 
 
@@ -103,7 +180,10 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
     events: queue.SimpleQueue = queue.SimpleQueue()
     reload_results: queue.SimpleQueue = queue.SimpleQueue()
     watcher = SettingsWatcher(personalization.path, personalization.lexicon_path)
-    stop = threading.Event()
+    microphone = _Microphone()
+    held = {}
+    pending = deque()
+    active_turn = None
     worker = None
     target = None
     guard = None
@@ -139,6 +219,24 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
     def publish(event):
         if event == "learndown":
             events.put(("learn", focused_target()))
+        elif event in ("down", "snippetdown", "retrydown"):
+            if learning or settings_process is not None:
+                return
+            requested_mode = event.removesuffix("down")
+            focus = focused_target()
+            if focus is None or focus[0] == own_window:
+                events.put(("note", "先将光标放进要输入的窗口"))
+                return
+            turn = _CaptureTurn()
+            if not microphone.route(turn):
+                events.put(("note", "请先松开当前听写键"))
+                return
+            held[requested_mode] = turn
+            events.put(_Press(requested_mode, focus, turn))
+        elif event in ("up", "snippetup", "retryup"):
+            turn = held.pop(event.removesuffix("up"), None)
+            if turn is not None:
+                microphone.release(turn)
         else:
             events.put(event)
 
@@ -216,7 +314,8 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
     def cancel(message):
         nonlocal interrupted
         interrupted = True
-        stop.set()
+        if active_turn is not None:
+            microphone.detach(active_turn)
         status.set(message)
 
     def show_correction(selection):
@@ -361,8 +460,59 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         except RuntimeError:
             edit_watch = None
 
+    def discard_pending():
+        while pending:
+            microphone.detach(pending.popleft().turn)
+
+    def start_pending():
+        nonlocal active_turn, worker, target, guard, typed, interrupted, mode, preview
+        nonlocal last_dictation, retry_original, edit_watch, pending_correction
+        while pending and worker is None:
+            request = pending.popleft()
+            turn = request.turn
+            if learning or settings_process is not None or request.target != focused_target():
+                microphone.detach(turn)
+                status.set("输入位置已变化，已取消待处理听写")
+                continue
+            edit_watch = None
+            pending_correction = None
+            mode, target = request.mode, request.target
+            if mode == "snippet" and not personalization.snippets:
+                microphone.detach(turn)
+                status.set("请先在本地设置中添加语音模板")
+                continue
+            try:
+                retry_original = None
+                if mode == "retry":
+                    if last_dictation is None or last_dictation[0] != target:
+                        raise RuntimeError("当前输入框没有可重说的上一段")
+                    _, guard, retry_original = last_dictation
+                    if not guard.matches(retry_original):
+                        last_dictation = None
+                        raise RuntimeError("上次文字或光标已变化，已取消重说")
+                else:
+                    last_dictation = None
+                    guard = NativeEditGuard.open(target[1])
+                context = guard.nearby_text() if guard else ""
+                hotwords = personalization.session_terms(context) if mode != "snippet" else ()
+            except (OSError, RuntimeError, ValueError) as error:
+                microphone.detach(turn)
+                status.set(str(error))
+                continue
+            typed = None
+            preview = StablePreview()
+            interrupted = False
+            active_turn = turn
+            status.set({"snippet": "正在听取模板口令", "retry": "正在重说 · 松手确认"}.get(mode, "正在听写"))
+            gate = TailGate(personalization.short_hold_ms, personalization.tail_grace_ms)
+            worker = threading.Thread(
+                target=_listen, args=(engine, hotwords, turn.stop, events.put, gate),
+                kwargs={"microphone": microphone, "turn": turn}, daemon=True,
+            )
+            worker.start()
+
     def poll():
-        nonlocal worker, target, guard, typed, interrupted, mode, preview, learning, settings_process
+        nonlocal active_turn, worker, typed, learning, settings_process
         nonlocal last_dictation, retry_original, edit_watch, pending_correction, poll_timer
         focus = focused_target() if worker is not None or last_dictation is not None or edit_watch else None
         now = monotonic()
@@ -377,6 +527,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             if event == "traymenu":
                 last_dictation = None
                 edit_watch = None
+                discard_pending()
                 tray_command()
                 continue
             if isinstance(event, tuple) and event[0] == "settings-side":
@@ -424,11 +575,18 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                     clipboard_owner = tray.window if personalization.selection_clipboard else None
                     threading.Thread(target=capture_selection, args=(event[1], clipboard_owner), daemon=True).start()
                 continue
-            if isinstance(event, str):
+            if isinstance(event, _Press):
+                pending.append(event)
+                if worker is None:
+                    start_pending()
+                else:
+                    status.set("上一句正在定稿 · 已开始收音下一句")
+            elif isinstance(event, str):
                 if learning or settings_process is not None:
                     continue
                 if event in ("interrupt", "shift"):
                     if event == "interrupt":
+                        discard_pending()
                         last_dictation = None
                         if edit_watch is not None:
                             if edit_watch.verified:
@@ -437,49 +595,12 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                                 edit_watch = None
                     if worker is not None and not interrupted:
                         cancel("检测到键盘或鼠标操作，已停止上屏")
-                    continue
-                if worker is not None and event == mode + "up":
-                    stop.set()
-                elif worker is None and event in ("down", "snippetdown", "retrydown"):
-                    edit_watch = None
-                    pending_correction = None
-                    mode = event.removesuffix("down")
-                    if mode == "snippet" and not personalization.snippets:
-                        status.set("请先在本地设置中添加语音模板")
-                        continue
-                    target = focused_target()
-                    if target is None or target[0] == own_window:
-                        status.set("先将光标放进要输入的窗口")
-                        continue
-                    try:
-                        retry_original = None
-                        if mode == "retry":
-                            if last_dictation is None or last_dictation[0] != target:
-                                raise RuntimeError("当前输入框没有可重说的上一段")
-                            _, guard, retry_original = last_dictation
-                            if not guard.matches(retry_original):
-                                last_dictation = None
-                                raise RuntimeError("上次文字或光标已变化，已取消重说")
-                        else:
-                            last_dictation = None
-                            guard = NativeEditGuard.open(target[1])
-                    except RuntimeError as error:
-                        status.set(str(error))
-                        continue
-                    stop.clear()
-                    typed = None
-                    preview = StablePreview()
-                    interrupted = False
-                    status.set({"snippet": "正在听取模板口令", "retry": "正在重说 · 松手确认"}.get(mode, "正在听写"))
-                    context = guard.nearby_text() if guard else ""
-                    hotwords = personalization.session_terms(context) if mode != "snippet" else ()
-                    gate = TailGate(personalization.short_hold_ms, personalization.tail_grace_ms)
-                    worker = threading.Thread(target=_listen, args=(engine, hotwords, stop, events.put, gate),
-                                              daemon=True)
-                    worker.start()
             elif isinstance(event, Transcript):
                 latest = event
             else:
+                if active_turn is not None:
+                    microphone.detach(active_turn)
+                active_turn = None
                 worker = None
                 latest = None
                 status.set(str(event))
@@ -509,6 +630,9 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             except (OSError, RuntimeError, ValueError) as error:
                 cancel(str(error))
         if latest is not None and latest.final:
+            if active_turn is not None:
+                microphone.detach(active_turn)
+            active_turn = None
             worker = None
             if not interrupted and mode != "snippet":
                 if typed and guard is not None:
@@ -519,6 +643,13 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                     status.set("已替换上一段" if typed else "没有识别到语音，已保留上一段")
                 else:
                     status.set("已在输入框定稿" if typed else "没有识别到语音")
+        if worker is None:
+            start_pending()
+            if worker is None:
+                try:
+                    microphone.close()
+                except (OSError, RuntimeError) as error:
+                    status.set(str(error))
         check_settings()
         poll_timer = root.after(35, poll)
 
@@ -541,7 +672,10 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 settings_process.stdin.close()
         if tray is not None:
             tray.close()
-        stop.set()
+        discard_pending()
+        if active_turn is not None:
+            microphone.detach(active_turn)
         if worker is not None:
             worker.join(timeout=2)
+        microphone.close()
         root.destroy()

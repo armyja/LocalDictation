@@ -139,6 +139,11 @@ class CaptureTailTests(unittest.TestCase):
         self.assertAlmostEqual(clock.elapsed, 0.32, delta=0.12)
         self.assertNotIn(("note", "松手太快，正在补录尾音"), events)
 
+    def test_zero_short_hold_threshold_uses_only_the_device_drain(self):
+        clock, events = self.listen([block(6000)] * 60, release_at=5, short_hold_ms=0)
+        self.assertAlmostEqual(clock.elapsed, 0.16 + 0.16, delta=0.12)
+        self.assertNotIn(("note", "松手太快，正在补录尾音"), events)
+
 
 if __name__ == "__main__":
     unittest.main()
