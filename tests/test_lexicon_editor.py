@@ -69,4 +69,11 @@ class LexiconEditorTests(unittest.TestCase):
             self.edit("RediSearch", "瑞迪斯")
         with self.assertRaisesRegex(ValueError, "单字"):
             self.edit("源", "元")
-        self.assertEqual(self.editor.groups(), [])
+        group = self.editor.groups()[0]
+        self.assertEqual(group["term"], "Redis")
+        self.assertEqual(group["automatic"], ["瑞迪斯"])
+        self.assertEqual(group["configured"], ["瑞迪斯"])
+        migrated = self.editor.request({"action": "migrate_config"})
+        self.assertEqual(migrated["groups"][0]["configured"], [])
+        self.assertEqual(Personalization(self.path).manual_corrections, {})
+        self.assertEqual(Personalization(self.path).learned, {"瑞迪斯": "Redis"})
