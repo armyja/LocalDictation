@@ -1,0 +1,44 @@
+# 家庭语音服务
+
+在家用手机 CyIME 听写时，可以让同一局域网内的 Mac 或 Windows 运行 LocalDictation。服务器负责识别和词库，手机负责录音和上屏。公司单机离线使用见 [Windows 便携包](windows-portable.md)。
+
+## 启动本地识别
+
+准备中英 X-ASR INT8 模型目录，方式见 [README 的模型说明](../README.md#模型与源码目录)。Windows 从源码运行时可复用 [Windows 虚拟环境](../README.md#windows-从源码运行)，Mac 服务需要 Python 3.11 或更新版本。Mac 可在仓库根目录准备虚拟环境：
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install sherpa-onnx numpy sentencepiece pypinyin tomlkit
+```
+
+给启动服务的本机环境设置 `LOCAL_DICTATION_API_KEY`，使用自己生成的密钥。以下是 Mac 的局域网启动命令，Windows 用 `.\.venv\Scripts\python.exe` 执行同样的参数。替换模型目录为本机的实际路径。
+
+```bash
+.venv/bin/python -m local_dictation --model /path/to/x-asr serve \
+  --host 0.0.0.0 --port 8765 --no-save-audio --no-live-doubao
+```
+
+在服务器本机打开 `http://127.0.0.1:8765/healthz`，检查 `ok` 和 `provider`。手机上的连接步骤见 [CyIME 接入](../clients/cyime-lua/README.md)。Mac 服务和 CyIME 已联测。Windows 提供相同的服务入口，手机连接家庭 Windows 仍待实测。
+
+## 数据与联网
+
+| 项目 | 当前行为 |
+| --- | --- |
+| 局域网访问 | 默认绑定 `127.0.0.1`。绑定局域网并设置密钥后，手机需提供同一个密钥。空密钥时服务不会鉴权。示例使用家庭局域网 HTTP。 |
+| 录音归档 | 当前代码默认保存录音，音频上限默认 500 MB。示例显式加了 `--no-save-audio`。该选项仅关闭 WAV 保存，已启用学习时仍可留存转写与纠错事件。 |
+| 联网候选 | 本地 X-ASR 的基础听写在服务器本机完成。当前 CyIME 纠错面板会请求联网候选，服务端可能用文本片段查词。配置上游 ASR 后，听写会改由上游处理。 |
+| 手机取词库 | 手机浏览器打开服务器上的 `/lexicon-transfer`，可以下载只含词条、别名和当前规则的 JSON，再带到离线 Windows。 |
+
+默认配置、词库和语料目录位于 Mac 的 `~/.config/LocalDictation/` 或 Windows 的 `%LOCALAPPDATA%\LocalDictation\`。启用归档后，WAV 默认写入同目录下的 `utterances/`。豆包对照的现有诊断输出也可能包含识别文字。
+
+## 可选的 Mac 豆包对照
+
+在 Mac 上准备可用的豆包输入法、BlackHole 2ch、Swift 编译工具，以及接收器操作桌面所需的系统权限。保持 Mac 解锁，移除启动命令中的 `--no-live-doubao` 即可启用流式伴随。LocalDictation 的原生接收窗口承接豆包文字，X-ASR 仍独立回传预览和定稿。
+
+后台补跑需要可读取的归档 WAV。要启用后台对照，启动服务时移除 `--no-save-audio`，再在同一个密钥环境下运行：
+
+```bash
+.venv/bin/python scripts/doubao_idle_daemon.py --base-url http://127.0.0.1:8765
+```
+
+锁屏、桌面正在使用或通道忙时，豆包可能延后。已打开的纠错面板需要重新查询才能看到稍晚到达的结果。

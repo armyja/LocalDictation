@@ -6,7 +6,15 @@
 - **一次按住就能输入。** 在当前输入框直接听写，日常不用切窗口、按回车或复制粘贴。
 - **常用人名和术语可以越用越准。** 纠错确认后会记入本机词库。以后遇到同音错写，在纠错候选里能找到正确术语。已确认的多字原词可按原样匹配纠正。
 
-## 快速开始
+## 选择用法
+
+| 场景 | 从这里开始 |
+| --- | --- |
+| 公司或单机 Windows 侧键听写 | [Windows 离线便携包](docs/windows-portable.md)，识别、上屏和词库都在本机运行 |
+| 家里用手机 CyIME 听写 | [家庭语音服务](docs/home-service.md) + [CyIME 接入](clients/cyime-lua/README.md)，音频发到你自己的局域网电脑 |
+| 把家里学到的词带到公司 | [导出与离线导入词库](docs/windows-portable.md#从家庭服务导入个人词库) |
+
+## Windows 快速开始
 
 1. 解压 [Windows 便携包](docs/windows-portable.md)，打开 `LocalDictation.exe`。
 2. 首次启动时，在「听写键设置」中按一下鼠标侧键，确认识别出的键并保存。侧键布局因鼠标而异，也可直接选 MOUSE5。
@@ -53,16 +61,6 @@ Pop-Location
 
 数字默认已经转成阿拉伯写法：说「一百加三等于一百零三」得到 `100+3=103`，说「百分之七十六」得到 `76%`，说「一九二点一六八点一点一」或「幺九二点幺六八点幺点幺」都得到 `192.168.1.1`，说「幺三八零零幺三八零零零」得到 `13800138000`。想保留汉字就把 `number_style` 设为 `"off"`，只转数字而保留「加」「等于」就设为 `"arabic"`。规则和边界见 [数字与算式转写](docs/numbers.md)。
 
-### 手机端零魔改直连 CyIME（个人语音服务端）
-
-除了 Windows 侧键听写，也可以把 LocalDictation 作为个人语音与词库服务端运行，让手机端 [Cyletix/CyIME](https://github.com/Cyletix/CyIME) **无需修改 APK** 直接复用个人词库、数字和缩写规则，并配合原生 Lua 插件完成手机端纠错闭环（详见 [手机优先路线图](docs/mobile-first-roadmap.md) 与 [CyIME 插件说明](clients/cyime-lua/README.md)）：
-
-```bash
-python3 -m local_dictation --model /path/to/x-asr serve --host 0.0.0.0 --port 8765
-```
-
-打包 CyIME 原生 `.xipk` 插件可执行 `python3 scripts/build_cyime_plugins.py`（输出到 `dist/cyime-plugins/`）。
-
 ## 模型与源码目录
 
 脚本从 Sherpa-ONNX 的发布页下载带标点的中英 **X-ASR 480 ms INT8 流式模型**（约 134 MB），验证 SHA-256 后解压到 `models/`。也可直接下载同一归档，在本地解压，然后把 `--model` 指向包含 `tokens.txt`、`encoder.int8.onnx`、`decoder.onnx`、`joiner.int8.onnx` 和 `bpe.model` 的目录。`bpe.model` 是热词和英文缩写表切分词元用的，缺了会启动失败。样例音频随归档提供。[模型说明](https://k2-fsa.github.io/sherpa/onnx/x-asr/index.html#streaming-models) · [官方归档](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2)
@@ -75,7 +73,8 @@ python3 -m local_dictation --model /path/to/x-asr serve --host 0.0.0.0 --port 87
 | [`local_dictation/server.py`](local_dictation/server.py) | OpenAI `/v1/audio/transcriptions` 兼容网关与纠错学习 HTTP 接口 |
 | [`local_dictation/sherpa_cpu.py`](local_dictation/sherpa_cpu.py) | X-ASR 的本机 CPU 解码 |
 | [`clients/cyime-lua/`](clients/cyime-lua/README.md) | CyIME 原生 Lua 纠错助手与个人语音插件源码 |
-| [`docs/mobile-first-roadmap.md`](docs/mobile-first-roadmap.md) | 手机优先架构分工与重排优先级 |
+| [`docs/home-service.md`](docs/home-service.md) | 家庭服务部署、安全设置和可选 Mac 豆包对照 |
+| [`docs/mobile-first-roadmap.md`](docs/mobile-first-roadmap.md) | 手机优先路线图、实测与待验收范围 |
 | [`local_dictation/windows.py`](local_dictation/windows.py) | Windows 录音、听写状态和差分上屏的协调 |
 | [`local_dictation/tail.py`](local_dictation/tail.py) | 松手后的补录时长与安静判断 |
 | [`local_dictation/numbers.py`](local_dictation/numbers.py) | 把汉字数字、百分比、地址和算式转成阿拉伯写法 |

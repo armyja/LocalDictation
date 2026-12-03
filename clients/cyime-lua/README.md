@@ -1,33 +1,31 @@
-# CyIME 原生 Lua 插件（零魔改接入 LocalDictation）
+# 手机 CyIME 接入 LocalDictation
 
-这两个插件直接遵循上游 [Cyletix/CyIME](https://github.com/Cyletix/CyIME) 的 Lua 插件契约，不需要修改或重新编译 CyIME APK：
+用原生 Lua 插件接入 [Cyletix/CyIME](https://github.com/Cyletix/CyIME)，无需改 APK。先准备 [家庭语音服务](../../docs/home-service.md)，手机和服务端电脑连同一局域网。下文的 `HOST` 指服务器的局域网地址，端口与服务的 `--port` 一致，默认是 `8765`。
 
-- `local-dictation-tool`（`type: tool`）：配合 CyIME 内置「在线语音 API」或下方的语音插件使用。订阅 `text_committed` 记住最近一次语音上屏文本，在工具栏打开「语音纠错」面板后，可查询同音候选、编辑错字并提交回 LocalDictation 服务端入库。
-- `local-dictation-asr`（`type: speech`）：可选的原生 Lua 流式语音识别插件，通过 WebSocket `/v1/audio/stream` 实时推流 16 kHz PCM 音频，边说话边返回 `partial` 预览，松手后定稿。
+## 选择语音入口
 
-## 打包为 `.xipk`
+| 入口 | 配置 |
+| --- | --- |
+| CyIME 内置在线语音 | 在线语音 API 地址填 `http://HOST:8765/v1`，对应服务端的音频上传接口。 |
+| LocalDictation 流式插件 | 导入 `local-dictation-asr` 后选为语音入口。服务端地址填 `http://HOST:8765`，插件会拼接 WebSocket 路径并边说边显示预览。 |
+
+服务配置了访问密钥时，手机端填同一个密钥。使用插件时，在 CyIME 中授权访问该服务器地址。
+
+## 纠错助手
+
+`local-dictation-tool` 可搭配任一语音入口使用，服务端地址填 `http://HOST:8765`。在工具栏打开「语音纠错」可查询词库、音近及可用的豆包候选，选中候选后可替换并上报学习。当前面板还会请求联网候选。豆包结果稍后到达时，已打开的面板需要再次查询。
+
+## 从源码打包
+
+在仓库根目录执行：
 
 ```bash
 python3 scripts/build_cyime_plugins.py
 ```
 
-产物输出在 `dist/cyime-plugins/`：
+当前清单要求 CyIME `1.15.101` 或更新版本。输出到 `dist/cyime-plugins/`，文件名随各插件的 `manifest.yaml` 版本变化，当前是：
 
-- `local-dictation-tool-0.1.0.xipk`
 - `local-dictation-asr-0.2.1.xipk`
+- `local-dictation-tool-0.3.0.xipk`
 
-## 安装与配置
-
-1. 先在电脑或服务器启动服务端：
-   ```bash
-   python3 -m local_dictation --model /path/to/x-asr serve --host 0.0.0.0 --port 8765
-   ```
-   如果没有本地 X-ASR 模型，也可转接上游 OpenAI 兼容识别（服务端仍会套用你的个人词库与数字/缩写规范）：
-   ```bash
-   python3 -m local_dictation serve --host 0.0.0.0 --port 8765 \
-     --upstream-url https://api.siliconflow.cn/v1 \
-     --upstream-key "$UPSTREAM_KEY" \
-     --upstream-model FunAudioLLM/SenseVoiceSmall
-   ```
-2. **零魔改基础用法**：在 CyIME「设置 › 语音转文本 › 在线语音」填入 `http://<服务器IP>:8765/v1`（密钥未设 `--api-key` 时填任意非空字符如 `local`，模型填 `x-asr`）。
-3. **手机端纠错闭环**：在 CyIME 插件管理中导入 `local-dictation-tool-0.1.0.xipk`，填写同一个服务端地址并授权自定义域名即可。
+在 CyIME 的插件管理中导入所需的文件。
