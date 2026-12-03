@@ -58,15 +58,22 @@ class LexiconEditor:
         if action == "migrate_config":
             manual = profile.manual_corrections
             learned = profile.learned
+            configured_hotwords = profile.hotwords
             migrated = 0
             for wrong, right in manual.items():
                 if wrong not in learned:
                     lexicon.confirm(self.path, wrong, right, source="settings-migration",
                                     original_text=wrong, revised_text=right)
                     migrated += 1
-            removed = clear_manual_corrections(self.settings_path)
+            existing = {entry["term"] for entry in lexicon.list_entries(self.path)}
+            for term in configured_hotwords:
+                if term not in existing:
+                    lexicon.add_hotword(self.path, term, source="settings-migration",
+                                        original_text=term, revised_text=term)
+                    migrated += 1
+            removed = clear_manual_corrections(self.settings_path, clear_hotwords=True)
             return {"groups": self.groups(),
-                    "message": f"已统一 {migrated} 条配置规则到个人词库（清除配置项 {removed} 条）"}
+                    "message": f"已统一 {migrated} 条配置词条到个人词库（清除配置项 {removed} 条）"}
         if action == "preview" and not request.get("term", "").strip():
             return self._preview(profile, request["text"])
         if action not in ("save", "preview"):

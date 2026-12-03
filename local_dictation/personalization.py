@@ -25,6 +25,9 @@ class Personalization:
         if not isinstance(self.data, dict):
             raise ValueError("配置文件必须包含键值设置")
         self.hotkey = self._key("hotkey", DEFAULT_HOTKEY)
+        self.dictation_mode = self.data.get("dictation_mode", "hold")
+        if self.dictation_mode not in ("hold", "toggle"):
+            raise ValueError("'dictation_mode' 只能是 hold 或 toggle")
         self.correct_hotkey = self._key("correct_hotkey", "F9")
         self.snippet_hotkey = self._key("snippet_hotkey", "")
         if not self.hotkey:

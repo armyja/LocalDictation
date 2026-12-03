@@ -13,6 +13,8 @@ DEFAULTS = f'''# LocalDictation 本地设置。用 UTF-8 保存，修改在空�
 
 # 普通听写键。GUI 支持 MOUSE4、MOUSE5、F1–F12 和 right ctrl。
 hotkey = "{DEFAULT_HOTKEY}"
+# hold：按住说话、松开结束；toggle：按一下开始、再按一下结束。
+dictation_mode = "hold"
 # 选中错词后按此键。留空可关闭全局纠错键，托盘仍可手动添加。
 correct_hotkey = "F9"
 # true：原生接口读不到选区时，可临时复制文字并恢复系统剪贴板。
@@ -105,17 +107,17 @@ def initialize_settings(path):
         pass
 
 
-def save_hotkey(path, key):
+def save_hotkey(path, key, field="hotkey"):
     if uses_json(path):
         document = read_settings(path)
-        document["hotkey"] = key
+        document[field] = key
         text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
     else:
         import tomlkit
 
         initialize_settings(path)
         document = tomlkit.parse(path.read_text(encoding="utf-8-sig"))
-        document["hotkey"] = key
+        document[field] = key
         text = tomlkit.dumps(document)
     _replace_settings(path, text)
 
@@ -137,12 +139,52 @@ def save_boolean_setting(path, key, value):
     _replace_settings(path, text)
 
 
-def clear_manual_corrections(path):
-    """Remove legacy TOML/JSON correction rules after importing them into SQLite."""
+def save_dictation_mode(path, value):
+    if value not in ("hold", "toggle"):
+        raise ValueError("听写模式只能是 hold 或 toggle")
+    if uses_json(path):
+        document = read_settings(path)
+        document["dictation_mode"] = value
+        text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    else:
+        import tomlkit
+
+        initialize_settings(path)
+        document = tomlkit.parse(path.read_text(encoding="utf-8-sig"))
+        document["dictation_mode"] = value
+        text = tomlkit.dumps(document)
+    _replace_settings(path, text)
+
+
+def save_snippets(path, snippets):
+    if not isinstance(snippets, dict):
+        raise ValueError("语音模板必须是口令到文本的映射")
+    if uses_json(path):
+        document = read_settings(path)
+        document["snippets"] = snippets
+        text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    else:
+        import tomlkit
+
+        initialize_settings(path)
+        document = tomlkit.parse(path.read_text(encoding="utf-8-sig"))
+        table = tomlkit.table()
+        for trigger, body in snippets.items():
+            table[trigger] = body
+        document["snippets"] = table
+        text = tomlkit.dumps(document)
+    _replace_settings(path, text)
+
+
+def clear_manual_corrections(path, *, clear_hotwords=False):
+    """Remove legacy dictionary entries after importing them into SQLite."""
     if uses_json(path):
         document = read_settings(path)
         removed = len(document.get("corrections", {}))
         document["corrections"] = {}
+        if clear_hotwords:
+            removed += len(document.get("hotwords", []))
+            document["hotwords"] = []
         text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
     else:
         import tomlkit
@@ -154,6 +196,9 @@ def clear_manual_corrections(path):
         if corrections is not None:
             for key in list(corrections):
                 del corrections[key]
+        if clear_hotwords:
+            removed += len(document.get("hotwords", []))
+            document["hotwords"] = []
         text = tomlkit.dumps(document)
     _replace_settings(path, text)
     return removed

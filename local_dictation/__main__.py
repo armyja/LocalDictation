@@ -310,6 +310,15 @@ def main() -> int:
             initialize_settings(args.settings)
         settings = Personalization(args.settings)
 
+        # TOML correction rules predate the SQLite dictionary. Move them once at startup so
+        # the Windows GUI and recognizer share a single authoritative correction store.
+        if (args.mode == "live" and sys.platform == "win32"
+                and (settings.manual_corrections or settings.hotwords)):
+            from .lexicon_editor import LexiconEditor
+
+            LexiconEditor(args.settings).request({"action": "migrate_config"})
+            settings = Personalization(args.settings)
+
         def build_engine(profile):
             return XasrEngine(args.model, args.threads, profile.uses_hotwords, profile.hotword_score)
 

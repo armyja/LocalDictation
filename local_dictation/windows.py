@@ -21,7 +21,8 @@ from .edit_learning import correction_candidate
 from .lexicon_editor import LexiconEditor
 from .personalization import Personalization
 from .selection import Selection, read_selection
-from .settings import SettingsWatcher, initialize_settings, save_boolean_setting, save_hotkey
+from .settings import (SettingsWatcher, initialize_settings, save_boolean_setting,
+                       save_dictation_mode, save_hotkey, save_snippets)
 from .stability import StablePreview
 from .tail import BYTES_PER_MS, TailGate
 from .tray import TrayIcon
@@ -48,6 +49,7 @@ class _CaptureTurn:
     chunks: queue.Queue = field(default_factory=lambda: queue.Queue(maxsize=128))
     recorded_bytes: int = 0
     released_bytes: int | None = None
+    toggle: bool = False
 
 
 @dataclass
@@ -207,6 +209,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
     binding = None
     settings_process = None
     detecting_hotkey = False
+    detecting_hotkey_target = "dictation"
     gui_dir = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
                else Path(__file__).resolve().parents[1] / "gui")
     settings_exe = gui_dir / "LocalDictationSettings.exe"
@@ -215,7 +218,10 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
     active_engine_key = personalization.hotword_score if personalization.uses_hotwords else None
 
     def ready():
-        status.set(f"待命 · 按住 {binding[0].upper()} 说话")
+        if personalization.dictation_mode == "toggle":
+            status.set(f"待命 · 按 {binding[0].upper()} 开始/停止")
+        else:
+            status.set(f"待命 · 按住 {binding[0].upper()} 说话")
 
     def publish(event):
         if event == "learndown":
@@ -224,18 +230,27 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             if learning:
                 return
             requested_mode = event.removesuffix("down")
+            toggle = requested_mode == "" and personalization.dictation_mode == "toggle"
+            if toggle and (turn := held.get("")) is not None and turn.toggle:
+                held.pop("", None)
+                microphone.release(turn)
+                events.put(("note", "录音已停止，正在定稿"))
+                return
             focus = focused_target()
             if focus is None or focus[0] == own_window:
                 events.put(("note", "先将光标放进要输入的窗口"))
                 return
-            turn = _CaptureTurn()
+            turn = _CaptureTurn(toggle=toggle)
             if not microphone.route(turn):
                 events.put(("note", "请先松开当前听写键"))
                 return
             held[requested_mode] = turn
             events.put(_Press(requested_mode, focus, turn))
         elif event in ("up", "snippetup", "retryup"):
-            turn = held.pop(event.removesuffix("up"), None)
+            key = event.removesuffix("up")
+            if held.get(key) is not None and held[key].toggle:
+                return
+            turn = held.pop(key, None)
             if turn is not None:
                 microphone.release(turn)
         else:
@@ -246,7 +261,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         if (detecting_hotkey and settings_process is not None
                 and foreground_process_id() == settings_process.pid):
             detecting_hotkey = False
-            events.put(("settings-side", key))
+            events.put(("settings-side", key, detecting_hotkey_target))
             return True
         return False
 
@@ -255,7 +270,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         if (detecting_hotkey and settings_process is not None
                 and foreground_process_id() == settings_process.pid):
             detecting_hotkey = False
-            events.put(("settings-key", key))
+            events.put(("settings-key", key, detecting_hotkey_target))
             return True
         return False
 
@@ -328,6 +343,9 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         nonlocal interrupted
         interrupted = True
         if active_turn is not None:
+            for key, turn in tuple(held.items()):
+                if turn is active_turn:
+                    held.pop(key, None)
             microphone.detach(active_turn)
         status.set(message)
 
@@ -376,7 +394,10 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             initial = {
                 "selected": binding[0],
                 "page": page,
+                "dictation_mode": personalization.dictation_mode,
+                "snippet_hotkey": personalization.snippet_hotkey,
                 "join_spaced_uppercase": personalization.join_spaced_uppercase,
+                "snippets": personalization.data.get("snippets", {}),
                 "groups": editor.groups(),
                 "candidate": ({"wrong": pending_correction[0], "right": pending_correction[1]}
                               if pending_correction else None),
@@ -433,7 +454,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             root.quit()
 
     def handle_settings_request(request):
-        nonlocal pending_correction, unhook, binding, detecting_hotkey
+        nonlocal pending_correction, unhook, binding, detecting_hotkey, detecting_hotkey_target
         action = request.get("action")
         if action == "dictionary":
             try:
@@ -462,6 +483,26 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                     replacement()
                     return {"error": str(error), "selected": binding[0]}
             return {"selected": key, "message": "听写键已保存"}
+        if action == "save_snippet_hotkey":
+            key = request.get("key", "")
+            if key and key not in {"MOUSE4", "MOUSE5", "right ctrl", *(f"F{i}" for i in range(1, 13))}:
+                return {"error": "模板快捷键支持鼠标侧键 MOUSE4/MOUSE5、F1–F12 和 right ctrl。",
+                        "snippet_hotkey": personalization.snippet_hotkey}
+            if key and key in binding[:2]:
+                return {"error": "模板快捷键不能与听写键或纠错键相同。",
+                        "snippet_hotkey": personalization.snippet_hotkey}
+            try:
+                replacement = bind_hotkeys((binding[0], binding[1], key))
+                save_hotkey(personalization.path, key, field="snippet_hotkey")
+                if unhook is not None:
+                    unhook()
+                unhook, binding = replacement, (binding[0], binding[1], key)
+                updated = Personalization(personalization.path)
+                apply_settings(updated, engine)
+                watcher.previous = watcher.signature()
+                return {"snippet_hotkey": key, "message": "模板快捷键已保存并生效" if key else "模板快捷键已关闭"}
+            except (OSError, ValueError) as error:
+                return {"error": str(error), "snippet_hotkey": personalization.snippet_hotkey}
         if action == "save_option":
             key = request.get("key")
             enabled = request.get("enabled")
@@ -476,10 +517,48 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                         "message": "字母合并选项已保存并生效"}
             except (OSError, ValueError) as error:
                 return {"error": str(error), "join_spaced_uppercase": personalization.join_spaced_uppercase}
+        if action == "save_dictation_mode":
+            value = request.get("mode")
+            if value not in {"hold", "toggle"}:
+                return {"error": "请选择按住说话或按一下开始/停止。",
+                        "dictation_mode": personalization.dictation_mode}
+            try:
+                save_dictation_mode(personalization.path, value)
+                updated = Personalization(personalization.path)
+                apply_settings(updated, engine)
+                watcher.previous = watcher.signature()
+                if worker is None:
+                    ready()
+                return {"dictation_mode": updated.dictation_mode, "message": "听写模式已保存并生效"}
+            except (OSError, ValueError) as error:
+                return {"error": str(error), "dictation_mode": personalization.dictation_mode}
+        if action == "save_snippet":
+            trigger = request.get("trigger", "").strip()
+            text = request.get("text", "")
+            if not trigger:
+                return {"error": "请填写语音模板口令。", "snippets": personalization.data.get("snippets", {})}
+            snippets = dict(personalization.data.get("snippets", {}))
+            if text:
+                snippets[trigger] = text
+            else:
+                snippets.pop(trigger, None)
+            try:
+                save_snippets(personalization.path, snippets)
+                updated = Personalization(personalization.path)
+                apply_settings(updated, engine)
+                watcher.previous = watcher.signature()
+                return {"snippets": personalization.data.get("snippets", {}),
+                        "message": "语音模板已保存并生效" if text else "语音模板已删除"}
+            except (OSError, ValueError) as error:
+                return {"error": str(error), "snippets": personalization.data.get("snippets", {})}
         if action == "detect_hotkey":
             detecting_hotkey = bool(request.get("enabled"))
+            detecting_hotkey_target = request.get("target", "dictation")
+            if detecting_hotkey_target not in {"dictation", "snippet"}:
+                detecting_hotkey_target = "dictation"
             message = "请按支持的按键或鼠标侧键" if detecting_hotkey else "已取消按键识别"
-            return {"detecting_hotkey": detecting_hotkey, "message": message}
+            return {"detecting_hotkey": detecting_hotkey, "detecting_target": detecting_hotkey_target,
+                    "message": message}
         if action == "open_folder":
             try:
                 personalization.path.parent.mkdir(parents=True, exist_ok=True)
@@ -567,6 +646,9 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             request = pending.popleft()
             turn = request.turn
             if learning or request.target != focused_target():
+                for key, held_turn in tuple(held.items()):
+                    if held_turn is turn:
+                        held.pop(key, None)
                 microphone.detach(turn)
                 status.set("输入位置已变化，已取消待处理听写")
                 continue
@@ -574,6 +656,9 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             pending_correction = None
             mode, target = request.mode, request.target
             if mode == "snippet" and not personalization.snippets:
+                for key, held_turn in tuple(held.items()):
+                    if held_turn is turn:
+                        held.pop(key, None)
                 microphone.detach(turn)
                 status.set("请先在本地设置中添加语音模板")
                 continue
@@ -592,6 +677,9 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 context = guard.nearby_text() if guard else ""
                 hotwords = personalization.session_terms(context) if mode != "snippet" else ()
             except (OSError, RuntimeError, ValueError) as error:
+                for key, held_turn in tuple(held.items()):
+                    if held_turn is turn:
+                        held.pop(key, None)
                 microphone.detach(turn)
                 status.set(str(error))
                 continue
@@ -630,7 +718,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 if settings_process is not None:
                     try:
                         settings_process.stdin.write(json.dumps({
-                            "action": "key_detected", "selected": event[1]
+                            "action": "key_detected", "selected": event[1], "detecting_target": event[2]
                         }, ensure_ascii=False) + "\n")
                         settings_process.stdin.flush()
                     except OSError:
@@ -640,7 +728,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 if settings_process is not None:
                     try:
                         settings_process.stdin.write(json.dumps({
-                            "action": "key_detected", "selected": event[1]
+                            "action": "key_detected", "selected": event[1], "detecting_target": event[2]
                         }, ensure_ascii=False) + "\n")
                         settings_process.stdin.flush()
                     except OSError:
@@ -703,6 +791,9 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 latest = event
             else:
                 if active_turn is not None:
+                    for key, turn in tuple(held.items()):
+                        if turn is active_turn:
+                            held.pop(key, None)
                     microphone.detach(active_turn)
                 active_turn = None
                 worker = None
@@ -735,6 +826,9 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 cancel(str(error))
         if latest is not None and latest.final:
             if active_turn is not None:
+                for key, turn in tuple(held.items()):
+                    if turn is active_turn:
+                        held.pop(key, None)
                 microphone.detach(active_turn)
             active_turn = None
             worker = None

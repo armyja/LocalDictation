@@ -1,5 +1,6 @@
 # 快捷键从示例复制到个人配置后可自定义，三种功能使用不同的键。
 hotkey = "MOUSE5" # 普通听写
+dictation_mode = "hold" # hold 按住说话；toggle 按一下开始、再按一下结束
 correct_hotkey = "F9" # 选区纠错
 snippet_hotkey = "F10" # 语音模板；空字符串可禁用
 selection_clipboard = true # 控件读不到选区时允许临时复制文字

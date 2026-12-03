@@ -14,6 +14,10 @@ type settingsRequest struct {
 	Action    string         `json:"action"`
 	Page      string         `json:"page,omitempty"`
 	Key       string         `json:"key,omitempty"`
+	Mode      string         `json:"mode,omitempty"`
+	Trigger   string         `json:"trigger,omitempty"`
+	Text      string         `json:"text,omitempty"`
+	Target    string         `json:"target,omitempty"`
 	Enabled   bool           `json:"enabled,omitempty"`
 	Operation string         `json:"operation,omitempty"`
 	Request   lexiconRequest `json:"request,omitempty"`
@@ -34,13 +38,23 @@ type settingsUpdate struct {
 	Error               string                `json:"error"`
 	Dictionary          *lexiconReply         `json:"dictionary"`
 	JoinSpacedUppercase *bool                 `json:"join_spaced_uppercase"`
+	DictationMode       string                `json:"dictation_mode"`
+	Snippets            map[string]string     `json:"snippets"`
+	SnippetHotkey       string                `json:"snippet_hotkey"`
 	DetectingHotkey     *bool                 `json:"detecting_hotkey"`
+	DetectingTarget     string                `json:"detecting_target"`
 }
 
 type settingsWindow struct {
 	page                string
 	selected            string
 	joinSpacedUppercase bool
+	dictationMode       string
+	snippets            map[string]string
+	snippetHotkey       string
+	snippetTrigger      string
+	snippetText         string
+	detectingTarget     string
 	detectingHotkey     bool
 	message             string
 	busy                bool
@@ -62,10 +76,19 @@ func runSettings() error {
 	view := &settingsWindow{
 		page: initial.Page, selected: initial.Selected, candidate: initial.Candidate,
 		joinSpacedUppercase: initial.JoinSpacedUppercase != nil && *initial.JoinSpacedUppercase,
+		dictationMode:       initial.DictationMode,
+		snippets:            initial.Snippets,
+		snippetHotkey:       initial.SnippetHotkey,
 		dictionary:          lexiconWindow{groups: valueOrEmpty(initial.Groups), message: initial.Error},
 	}
 	if view.page == "" {
 		view.page = "keys"
+	}
+	if view.dictationMode == "" {
+		view.dictationMode = "hold"
+	}
+	if view.snippets == nil {
+		view.snippets = map[string]string{}
 	}
 	view.dictionary.sendRequest = func(request lexiconRequest) {
 		view.send(settingsRequest{Action: "dictionary", Request: request})
@@ -117,8 +140,13 @@ func (v *settingsWindow) send(request settingsRequest) {
 
 func (v *settingsWindow) receive(update settingsUpdate) {
 	if update.Action == "key_detected" {
-		v.selected = update.Selected
+		if update.DetectingTarget == "snippet" {
+			v.snippetHotkey = update.Selected
+		} else {
+			v.selected = update.Selected
+		}
 		v.detectingHotkey = false
+		v.detectingTarget = ""
 		v.busy = false
 		v.message = "识别到 " + update.Selected + "，点击保存后生效。"
 		return
@@ -134,8 +162,20 @@ func (v *settingsWindow) receive(update settingsUpdate) {
 	if update.JoinSpacedUppercase != nil {
 		v.joinSpacedUppercase = *update.JoinSpacedUppercase
 	}
+	if update.DictationMode != "" {
+		v.dictationMode = update.DictationMode
+	}
+	if update.Snippets != nil {
+		v.snippets = update.Snippets
+	}
 	if update.DetectingHotkey != nil {
 		v.detectingHotkey = *update.DetectingHotkey
+	}
+	if update.DetectingTarget != "" {
+		v.detectingTarget = update.DetectingTarget
+	}
+	if update.SnippetHotkey != "" || update.Message == "模板快捷键已关闭" {
+		v.snippetHotkey = update.SnippetHotkey
 	}
 	if update.Page != "" {
 		v.page = update.Page
@@ -199,11 +239,20 @@ func (v *settingsWindow) navButton(c *ui.Context, page, label string) {
 
 func (v *settingsWindow) renderKeys(c *ui.Context) {
 	ui.Text(c, "听写键").FontSize(24)
-	ui.Text(c, "按住侧键说话，松开后完成这一段听写。")
+	ui.Text(c, "选择听写键的触发方式，保存后立即生效。")
 	ui.Text(c, "当前听写键  "+v.selected).FontSize(16)
 	if ui.Button(c.Key("detect-hotkey"), map[bool]string{true: "取消按键识别", false: "点击后按下要绑定的按键"}[v.detectingHotkey]).Disabled(v.busy).Clicked() {
-		v.send(settingsRequest{Action: "detect_hotkey", Enabled: !v.detectingHotkey})
+		v.send(settingsRequest{Action: "detect_hotkey", Enabled: !v.detectingHotkey, Target: "dictation"})
 	}
+	ui.Row(c).Gap(8).Children(func() {
+		if ui.Button(c.Key("mode-hold"), map[bool]string{true: "✓ 按住说话（默认）", false: "按住说话（默认）"}[v.dictationMode == "hold"]).Disabled(v.busy || v.dictationMode == "hold").Clicked() {
+			v.send(settingsRequest{Action: "save_dictation_mode", Mode: "hold"})
+		}
+		if ui.Button(c.Key("mode-toggle"), map[bool]string{true: "✓ 按一下开始，再按一下停止", false: "按一下开始，再按一下停止"}[v.dictationMode == "toggle"]).Disabled(v.busy || v.dictationMode == "toggle").Clicked() {
+			v.send(settingsRequest{Action: "save_dictation_mode", Mode: "toggle"})
+		}
+	})
+	ui.Text(c, "按住模式松开后定稿；开关模式按一次开始录音、再按一次结束并定稿。")
 	ui.Text(c, "支持 MOUSE4、MOUSE5、F1–F12 和右 Ctrl。字母、数字、Enter、Esc 等会保留正常输入，不作为全局听写键。")
 	ui.Text(c, "识别和词库处理都在本机完成。")
 	if ui.Checkbox(c, &v.joinSpacedUppercase, "合并空格分开的连续大写字母（X Y Z → XYZ）").Disabled(v.busy).Changed() {
@@ -218,6 +267,51 @@ func (v *settingsWindow) renderKeys(c *ui.Context) {
 func (v *settingsWindow) renderFiles(c *ui.Context) {
 	ui.Text(c, "数据与配置").FontSize(24)
 	ui.Text(c, "听写设置保存在本机，个人词库可导出后带到离线电脑。")
+	ui.Text(c, "语音模板").FontSize(18)
+	ui.Text(c, "按住模板键说出下面的口令，就会插入对应长文本。模板内容保存在本机设置中。")
+	keyLabel := v.snippetHotkey
+	if keyLabel == "" {
+		keyLabel = "未设置"
+	}
+	if v.detectingHotkey && v.detectingTarget == "snippet" {
+		keyLabel = "正在识别…"
+	}
+	ui.Text(c, "模板快捷键  "+keyLabel)
+	ui.Row(c).Gap(8).Children(func() {
+		label := "识别模板快捷键"
+		if v.detectingHotkey && v.detectingTarget == "snippet" {
+			label = "取消识别"
+		}
+		if ui.Button(c.Key("detect-snippet-hotkey"), label).Disabled(v.busy || (v.detectingHotkey && v.detectingTarget != "snippet")).Clicked() {
+			v.send(settingsRequest{Action: "detect_hotkey", Enabled: !(v.detectingHotkey && v.detectingTarget == "snippet"), Target: "snippet"})
+		}
+		if ui.Button(c.Key("save-snippet-hotkey"), "保存模板快捷键").Disabled(v.busy || v.snippetHotkey == "").Clicked() {
+			v.send(settingsRequest{Action: "save_snippet_hotkey", Key: v.snippetHotkey})
+		}
+		if ui.Button(c.Key("clear-snippet-hotkey"), "关闭模板快捷键").Disabled(v.busy || v.snippetHotkey == "").Clicked() {
+			v.send(settingsRequest{Action: "save_snippet_hotkey", Key: ""})
+		}
+	})
+	if len(v.snippets) == 0 {
+		ui.Text(c, "还没有模板。")
+	} else {
+		for trigger, body := range v.snippets {
+			ui.Row(c).Gap(8).Children(func() {
+				ui.Text(c, trigger+" → "+body)
+				if ui.Button(c.Key("edit-snippet-"+trigger), "编辑").Disabled(v.busy).Clicked() {
+					v.snippetTrigger, v.snippetText = trigger, body
+				}
+				if ui.Button(c.Key("remove-snippet-"+trigger), "删除").Disabled(v.busy).Clicked() {
+					v.send(settingsRequest{Action: "save_snippet", Trigger: trigger})
+				}
+			})
+		}
+	}
+	ui.TextInput(c.Key("snippet-trigger"), &v.snippetTrigger).Width(450).Placeholder("口令，例如：插入日报模板").Disabled(v.busy)
+	ui.TextArea(c.Key("snippet-text"), &v.snippetText).Width(600).Height(100).Placeholder("要展开的文字，可包含换行").Disabled(v.busy)
+	if ui.Button(c.Key("save-snippet"), "保存语音模板").Disabled(v.busy).Clicked() {
+		v.send(settingsRequest{Action: "save_snippet", Trigger: v.snippetTrigger, Text: v.snippetText})
+	}
 	ui.Row(c).Gap(10).Children(func() {
 		if ui.Button(c.Key("open-config"), "编辑 TOML 配置").Disabled(v.busy).Clicked() {
 			v.send(settingsRequest{Action: "open_config"})
