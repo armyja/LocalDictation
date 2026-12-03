@@ -134,6 +134,7 @@ class UtteranceArchiveTests(unittest.TestCase):
                 provider=_DummyProvider(),
                 settings_path=settings_path,
                 api_key="tok",
+                save_audio=True,
             )
             server = create_server("127.0.0.1", 0, runtime)
             port = server.server_address[1]

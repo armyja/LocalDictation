@@ -114,8 +114,14 @@ def main() -> int:
     serve.add_argument("--no-google-search", action="store_true", help="Disable Gemini google_search grounding tool")
     serve.add_argument("--utterance-dir", type=Path, default=None, help="Directory for saved utterance WAV clips")
     serve.add_argument("--max-audio-mb", type=int, default=500, help="Max disk budget (MB) for archived WAV clips")
-    serve.add_argument("--no-save-audio", action="store_true", help="Disable saving utterance WAV recordings")
-    serve.add_argument("--no-live-doubao", action="store_true", help="Disable simultaneous live Doubao companion on macOS")
+    archive = serve.add_mutually_exclusive_group()
+    archive.add_argument("--save-audio", dest="save_audio", action="store_true", help="Opt in to saving utterance WAV recordings")
+    archive.add_argument("--no-save-audio", dest="save_audio", action="store_false", help="Keep WAV archiving disabled (default)")
+    teacher = serve.add_mutually_exclusive_group()
+    teacher.add_argument("--live-doubao", dest="live_doubao", action="store_true", help="Opt in to the Mac Doubao companion")
+    teacher.add_argument("--no-live-doubao", dest="live_doubao", action="store_false", help="Keep the Doubao companion disabled (default)")
+    serve.add_argument("--online-correction", action="store_true", help="Allow text queries to external correction services")
+    serve.set_defaults(save_audio=False, live_doubao=False)
     settings_command = commands.add_parser("config", help="Show or initialize the local settings path")
     settings_command.add_argument("--init", action="store_true", help="Create an annotated settings file if missing")
     lexicon_command = commands.add_parser("lexicon", help="Inspect, export, rebuild or remove local corrections")
@@ -275,17 +281,17 @@ def main() -> int:
                 settings_path=args.settings,
                 api_key=args.api_key,
                 llm_config=llm_config,
-                save_audio=not args.no_save_audio,
+                save_audio=args.save_audio,
                 utterance_dir=args.utterance_dir,
                 max_audio_mb=args.max_audio_mb,
-                live_doubao=(sys.platform == "darwin" and not args.no_live_doubao),
+                live_doubao=(sys.platform == "darwin" and args.live_doubao),
+                online_correction=args.online_correction,
             )
             server = create_server(args.host, args.port, runtime)
-            llm_info = (
-                f"{llm_config.resolved_provider}:{llm_config.resolved_model}"
-                if llm_config.enabled
-                else "wiki+phonetic"
-            )
+            llm_info = "local phonetic"
+            if args.online_correction:
+                llm_info = (f"{llm_config.resolved_provider}:{llm_config.resolved_model}"
+                            if llm_config.enabled else "wiki+phonetic")
             print(f"LocalDictation server listening on http://{args.host}:{args.port} "
                   f"(provider={provider.name}, model={provider.model_id}, smart_correct={llm_info})", flush=True)
             try:

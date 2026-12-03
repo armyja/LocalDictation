@@ -260,7 +260,38 @@ class GatewayServerTests(unittest.TestCase):
         self.assertTrue(any("Redis" in item for item in suggestions))
         self.assertTrue(any("Claude Code" in item for item in suggestions))
 
+    def test_privacy_defaults_make_recording_and_external_queries_opt_in(self):
+        from unittest.mock import patch
+
+        from local_dictation.provider import encode_wav_bytes
+        from local_dictation import utterances
+
+        self.assertFalse(self.runtime.save_audio)
+        self.assertFalse(self.runtime.live_doubao)
+        self.assertFalse(self.runtime.online_correction)
+        result = self.runtime.transcribe_wav(encode_wav_bytes(b"\x01\x00" * 800))
+        db_path, audio_root = self.runtime._utterance_paths()
+        self.assertFalse(utterances.get_utterance(db_path, result["utterance_id"])["has_audio"])
+        self.assertFalse(audio_root.exists())
+        with patch("local_dictation.smart_correct.search_wikipedia", side_effect=AssertionError("network query")):
+            self.runtime.ai_correct({"original": "我用瑞迪斯"})
+            self.runtime.instant_candidates({"text": "我用瑞迪斯", "run_wiki": True})
+
+    def test_nonloopback_needs_key_and_query_string_cannot_authorize(self):
+        from urllib.error import HTTPError
+
+        unkeyed = GatewayRuntime(provider=self.provider, settings_path=self.settings_path)
+        with self.assertRaisesRegex(ValueError, "requires --api-key"):
+            create_server("0.0.0.0", 0, unkeyed)
+        local = create_server("127.0.0.1", 0, unkeyed)
+        local.server_close()
+        with self.assertRaises(HTTPError) as error:
+            urlopen(f"http://127.0.0.1:{self.port}/v1/lexicon?api_key=secret-token", timeout=3)
+        self.assertEqual(error.exception.code, 401)
+        error.exception.close()
+
     def test_ai_correct_endpoint_resolves_search_and_phonetic_candidates(self):
+        self.runtime.online_correction = True
         from unittest.mock import patch
 
         fake_wiki = lambda query, **kwargs: (

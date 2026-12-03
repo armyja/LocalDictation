@@ -1,3 +1,4 @@
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -13,7 +14,7 @@ class LexiconV2Tests(unittest.TestCase):
         self.db_path = Path(self.folder.name) / "settings.lexicon.sqlite3"
 
     def test_v1_database_migrates_cleanly_and_rebuilds_from_events(self):
-        with sqlite3.connect(self.db_path) as db:
+        with closing(sqlite3.connect(self.db_path)) as db:
             db.execute("CREATE TABLE corrections (original TEXT PRIMARY KEY, replacement TEXT NOT NULL, confirmed_at INTEGER NOT NULL)")
             db.execute("INSERT INTO corrections VALUES ('旧词', '新词', 123)")
             db.commit()

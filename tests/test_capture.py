@@ -8,11 +8,11 @@ import types
 import unittest
 from unittest.mock import patch
 
-from local_dictation import windows
-from local_dictation.tail import TailGate
-
 if sys.platform != "win32":
     raise unittest.SkipTest("the capture loop needs the Windows audio and text stack")
+
+from local_dictation import windows
+from local_dictation.tail import TailGate
 
 
 def block(amplitude, samples=640):

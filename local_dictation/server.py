@@ -7,6 +7,7 @@ from email.parser import BytesParser
 from email.policy import default as email_default_policy
 import hashlib
 import html
+from ipaddress import ip_address
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from os.path import commonprefix
@@ -123,10 +124,11 @@ class GatewayRuntime:
     profile_factory: Callable[[Path], Personalization] = Personalization
     api_key: str = ""
     llm_config: LlmConfig | None = None
-    save_audio: bool = True
+    save_audio: bool = False
     utterance_dir: Path | None = None
     max_audio_mb: int = 500
     live_doubao: bool = False
+    online_correction: bool = False
 
     def __post_init__(self) -> None:
         self._lock = Lock()
@@ -167,7 +169,7 @@ class GatewayRuntime:
                     },
                 )
                 print(
-                    f"[doubao-live] utt={target_id[:8]} since_finish_ms={since_finish_ms} text={teacher_text}",
+                    f"[doubao-live] utt={target_id[:8]} since_finish_ms={since_finish_ms}",
                     flush=True,
                 )
             except Exception as exc:
@@ -569,7 +571,11 @@ class GatewayRuntime:
             learned = dict(self.profile.learned)
             manual_terms = tuple(self.profile.manual_corrections.values())
         index = PhoneticIndex(extra_terms=manual_terms, learned=learned)
-        return smart_correct(original, hint=hint, phonetic_index=index, llm_config=self.llm_config)
+        return smart_correct(
+            original, hint=hint, phonetic_index=index,
+            llm_config=self.llm_config if self.online_correction else None,
+            search_fn=None if self.online_correction else lambda _: [],
+        )
 
     @staticmethod
     def _strip_punct(text: str) -> str:
@@ -733,7 +739,7 @@ class GatewayRuntime:
         for item in sug.get("suggestions", ()):
             _add_candidate(str(item), reason="个人词库")
 
-        if run_wiki:
+        if run_wiki and self.online_correction:
             with self._lock:
                 self._reload_if_needed()
                 learned = dict(self.profile.learned)
@@ -876,6 +882,14 @@ def create_server(
 ) -> ThreadingHTTPServer:
     """Create a ThreadingHTTPServer bound to (host, port) backed by runtime."""
 
+    if not runtime.api_key.strip():
+        try:
+            loopback = ip_address(host).is_loopback
+        except ValueError:
+            loopback = host.lower() == "localhost"
+        if not loopback:
+            raise ValueError("Binding outside loopback requires --api-key or LOCAL_DICTATION_API_KEY.")
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -887,6 +901,7 @@ def create_server(
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -895,6 +910,7 @@ def create_server(
             self.send_response(status)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -902,6 +918,7 @@ def create_server(
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -923,14 +940,11 @@ def create_server(
                 raise ValueError("JSON body must be an object.")
             return data
 
-        def _check_auth(self, query_params: dict | None = None) -> bool:
+        def _check_auth(self) -> bool:
             if runtime.authorize(self.headers):
                 return True
-            if query_params and runtime.api_key:
-                token = (query_params.get("api_key") or [""])[0].strip()
-                if token == runtime.api_key:
-                    return True
             self._send_json(401, {"error": {"message": "Invalid API key", "code": "unauthorized"}})
+            self.close_connection = True
             return False
 
         def _handle_ws_stream(self, query_params: dict) -> None:
@@ -1090,7 +1104,7 @@ def create_server(
             path = parsed.path
             query_params = parse_qs(parsed.query)
             if path in ("/healthz", "/v1/health"):
-                self._send_json(200, runtime.health())
+                self._send_json(200, runtime.health() if runtime.authorize(self.headers) else {"ok": True})
                 return
             if path == "/lexicon-transfer":
                 self._send_bytes(200, "text/html; charset=utf-8", """<!doctype html>
@@ -1175,7 +1189,7 @@ document.getElementById('download').addEventListener('submit', async (event) => 
                 else:
                     self._send_json(404, {"error": {"message": f"Plugin not found: {name}"}})
                 return
-            if not self._check_auth(query_params):
+            if not self._check_auth():
                 return
             if path == "/v1/audio/stream" and self.headers.get("Upgrade", "").lower() == "websocket":
                 self._handle_ws_stream(query_params)

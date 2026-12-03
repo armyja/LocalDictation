@@ -168,9 +168,9 @@ def main() -> int:
                 lr = labeled.get("learn_result") or {}
                 hotwords = [h.get("term") for h in (lr.get("learned_hotwords") or []) if h.get("term")]
                 label = utt.get("error_category_label") or utt.get("error_category") or ""
-                msg = f"[ok] {utt_id[:8]} [{label}] Doubao={teacher_text}"
-                if hotwords:
-                    msg += f" | +hotwords={hotwords}"
+                msg = f"[ok] {utt_id[:8]} [{label}]"
+                if hotword_count:
+                    msg += f" | hotwords_added={hotword_count}"
                 print(msg, flush=True)
 
             if args.once:

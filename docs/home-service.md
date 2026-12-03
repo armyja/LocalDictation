@@ -15,27 +15,27 @@ python3 -m venv .venv
 
 ```bash
 .venv/bin/python -m local_dictation --model /path/to/x-asr serve \
-  --host 0.0.0.0 --port 8765 --no-save-audio --no-live-doubao
+  --host 0.0.0.0 --port 8765
 ```
 
-在服务器本机打开 `http://127.0.0.1:8765/healthz`，检查 `ok` 和 `provider`。手机上的连接步骤见 [CyIME 接入](../clients/cyime-lua/README.md)。Mac 服务和 CyIME 已联测。Windows 提供相同的服务入口，手机连接家庭 Windows 仍待实测。
+在服务器本机打开 `http://127.0.0.1:8765/healthz`，检查 `ok`，带访问密钥的请求还可查看识别器 `provider`。手机上的连接步骤见 [CyIME 接入](../clients/cyime-lua/README.md)。Mac 服务和 CyIME 已联测。Windows 提供相同的服务入口，手机连接家庭 Windows 仍待实测。
 
 ## 数据与联网
 
 | 项目 | 当前行为 |
 | --- | --- |
-| 局域网访问 | 默认绑定 `127.0.0.1`。绑定局域网并设置密钥后，手机需提供同一个密钥。空密钥时服务不会鉴权。示例使用家庭局域网 HTTP。 |
-| 录音归档 | 当前代码默认保存录音，音频上限默认 500 MB。示例显式加了 `--no-save-audio`。该选项仅关闭 WAV 保存，已启用学习时仍可留存转写与纠错事件。 |
-| 联网候选 | 本地 X-ASR 的基础听写在服务器本机完成。当前 CyIME 纠错面板会请求联网候选，服务端可能用文本片段查词。配置上游 ASR 后，听写会改由上游处理。 |
+| 局域网访问 | 默认绑定 `127.0.0.1`。监听局域网前必须设置密钥，手机需提供同一个密钥。密钥通过请求头发送。示例使用家庭局域网 HTTP，避免转发端口到公网。 |
+| 录音归档 | 默认不写入 WAV。使用 `--save-audio` 开启后，上限默认 500 MB。已启用学习时仍可留存转写与纠错事件，分应用历史开关也适用于语料归档。 |
+| 联网候选 | 本地 X-ASR 的基础听写在服务器本机完成。默认只提供本地纠错候选。显式加 `--online-correction` 后，纠错查询才可能把文本片段发给搜索或配置的模型服务。显式配置上游 ASR 则会将音频交给上游识别。 |
 | 手机取词库 | 手机浏览器打开服务器上的 `/lexicon-transfer`，可以下载只含词条、别名和当前规则的 JSON，再带到离线 Windows。 |
 
-默认配置、词库和语料目录位于 Mac 的 `~/.config/LocalDictation/` 或 Windows 的 `%LOCALAPPDATA%\LocalDictation\`。启用归档后，WAV 默认写入同目录下的 `utterances/`。豆包对照的现有诊断输出也可能包含识别文字。
+默认配置、词库和语料目录位于 Mac 的 `~/.config/LocalDictation/` 或 Windows 的 `%LOCALAPPDATA%\LocalDictation\`。启用归档后，WAV 默认写入同目录下的 `utterances/`。运行日志记录时序和结果状态。旧版本留下的日志和 WAV 仍保存在原目录。
 
 ## 可选的 Mac 豆包对照
 
-在 Mac 上准备可用的豆包输入法、BlackHole 2ch、Swift 编译工具，以及接收器操作桌面所需的系统权限。保持 Mac 解锁，移除启动命令中的 `--no-live-doubao` 即可启用流式伴随。LocalDictation 的原生接收窗口承接豆包文字，X-ASR 仍独立回传预览和定稿。
+在 Mac 上准备可用的豆包输入法、BlackHole 2ch、Swift 编译工具，以及接收器操作桌面所需的系统权限。保持 Mac 解锁，在启动命令中加 `--live-doubao` 即可启用流式伴随。LocalDictation 的原生接收窗口承接豆包文字，X-ASR 仍独立回传预览和定稿。
 
-后台补跑需要可读取的归档 WAV。要启用后台对照，启动服务时移除 `--no-save-audio`，再在同一个密钥环境下运行：
+后台补跑需要可读取的归档 WAV。要启用后台对照，启动服务时加 `--save-audio`，再在同一个密钥环境下运行：
 
 ```bash
 .venv/bin/python scripts/doubao_idle_daemon.py --base-url http://127.0.0.1:8765

@@ -679,8 +679,10 @@ def corpus_workbench_html() -> str:
   <div id="list"></div>
 <script>
 const keyEl = document.getElementById('apiKey');
-keyEl.value = localStorage.getItem('ld_api_key') || '';
-keyEl.addEventListener('change', () => localStorage.setItem('ld_api_key', keyEl.value.trim()));
+localStorage.removeItem('ld_api_key');
+keyEl.addEventListener('change', loadAll);
+const baselineById = new Map();
+const audioObjects = new Set();
 function headers() {
   const h = {'Content-Type': 'application/json'};
   const k = keyEl.value.trim();
@@ -696,9 +698,14 @@ async function loadAll() {
     fetch('/v1/utterances/stats', {headers: headers()}),
     fetch('/v1/utterances?limit=50' + (st ? '&status=' + encodeURIComponent(st) : ''), {headers: headers()})
   ]);
+  const sEl = document.getElementById('stats');
+  if (!statsResp.ok || !listResp.ok) {
+    sEl.textContent = '无法读取语料，请核对访问密钥';
+    document.getElementById('list').replaceChildren();
+    return;
+  }
   const stats = await statsResp.json();
   const listData = await listResp.json();
-  const sEl = document.getElementById('stats');
   sEl.innerHTML = `<span class="pill">总数 ${stats.total || 0}</span>` +
     `<span class="pill">音频占用 ${stats.audio_mb || 0} MB</span>` +
     Object.entries(stats.by_status || {}).map(([k, v]) => `<span class="pill">${esc(k)}: ${v}</span>`).join('') +
@@ -712,9 +719,12 @@ async function loadAll() {
   }
 
   const el = document.getElementById('list');
+  for (const url of audioObjects) URL.revokeObjectURL(url);
+  audioObjects.clear();
+  baselineById.clear();
   el.innerHTML = (listData.utterances || []).map(u => {
+    baselineById.set(u.id, u.final_text || u.raw_text);
     const t = new Date(Math.floor(u.created_at / 1e6)).toLocaleString();
-    const audioUrl = u.has_audio ? `/v1/utterances/${u.id}/audio` + (keyEl.value.trim() ? '?api_key=' + encodeURIComponent(keyEl.value.trim()) : '') : '';
     const ref = u.revised_text || u.teacher_text || u.final_text;
     const cat = u.error_category ? `<span class="pill ${u.error_category === 'matched' ? 'ok' : 'err'}">${esc(u.error_category_label || u.error_category)}</span>` : `<span class="pill">${esc(u.status)}</span>`;
     return `<div class="card">
@@ -722,12 +732,12 @@ async function loadAll() {
       <div><b>X-ASR 输出：</b>${esc(u.final_text || u.raw_text)}</div>
       ${u.raw_text && u.raw_text !== u.final_text ? `<div class="meta">原始模型输出：${esc(u.raw_text)}</div>` : ''}
       ${u.wrong_span ? `<div class="meta err">差异：${esc(u.wrong_span)} → ${esc(u.right_span)} (CER ${(u.cer * 100).toFixed(1)}%)</div>` : ''}
-      ${audioUrl ? `<audio controls preload="none" src="${audioUrl}"></audio>` : '<div class="meta">无音频文件</div>'}
+      ${u.has_audio ? `<button onclick="playAudio('${u.id}')" id="play-${u.id}">播放录音</button><audio controls hidden id="audio-${u.id}"></audio>` : '<div class="meta">无音频文件</div>'}
       <textarea id="txt-${u.id}" rows="2" placeholder="光标点这里用豆包输入法输入或粘贴正确文本">${esc(ref)}</textarea>
       <div class="row" style="margin-top:8px">
         <button class="primary" onclick="saveLabel('${u.id}', 'doubao-mac', true)">保存豆包/人工对照并学习词库</button>
         <button onclick="saveLabel('${u.id}', 'doubao-mac', false)">仅记录对照与错因</button>
-        <button class="good" onclick="markMatched('${u.id}', '${esc(u.final_text || u.raw_text)}')">标为完全正确</button>
+        <button class="good" onclick="markMatched('${u.id}')">标为完全正确</button>
       </div>
     </div>`;
   }).join('') || '<div class="card">暂无语音记录，先对着手机或本地服务说几句话。</div>';
@@ -741,7 +751,24 @@ async function saveLabel(id, src, autoLearn) {
   });
   await loadAll();
 }
-async function markMatched(id, text) {
+async function playAudio(id) {
+  const button = document.getElementById('play-' + id);
+  const player = document.getElementById('audio-' + id);
+  const response = await fetch(`/v1/utterances/${id}/audio`, {headers: headers(), cache: 'no-store'});
+  if (!response.ok) {
+    button.textContent = '无法读取录音，请核对访问密钥';
+    return;
+  }
+  const blob = await response.blob();
+  if (!player.isConnected) return;
+  player.src = URL.createObjectURL(blob);
+  audioObjects.add(player.src);
+  button.hidden = true;
+  player.hidden = false;
+  await player.play().catch(() => {});
+}
+async function markMatched(id) {
+  const text = baselineById.get(id);
   await fetch(`/v1/utterances/${id}/label`, {
     method: 'POST', headers: headers(),
     body: JSON.stringify({teacher_text: text, teacher_source: 'human-ok', auto_learn: false})
