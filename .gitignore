@@ -14,3 +14,12 @@ build/
 *.zip
 *.tar.bz2
 *.lexicon.sqlite3*
+*.utterances.sqlite3*
+localdictation-lexicon*.json
+.env
+.env.*
+!.env.example
+*.log
+*.aiff
+*.m4a
+*.xipk
