@@ -1,6 +1,6 @@
 #!/usr/bin/env swift
 // Stream live 16kHz mono PCM16LE chunks from stdin (4-byte LE length-prefixed; length 0 = finish)
-// into BlackHole 2ch via AudioQueue while Doubao IME transcribes into a temporary TextEdit doc.
+// into BlackHole 2ch while Doubao IME transcribes into an in-memory AppKit editor.
 
 import AppKit
 import AudioToolbox
@@ -9,7 +9,6 @@ import CoreAudio
 import Foundation
 
 struct StreamConfig {
-    var docName: String = ""
     var audioDevice: String = "BlackHole 2ch"
     var hotkey: String = "ralt"
     var minIdleSeconds: Double = 3.0
@@ -24,8 +23,6 @@ func parseArgs() -> StreamConfig {
     var it = CommandLine.arguments.dropFirst().makeIterator()
     while let arg = it.next() {
         switch arg {
-        case "--doc-name":
-            cfg.docName = it.next() ?? ""
         case "--device":
             cfg.audioDevice = it.next() ?? cfg.audioDevice
         case "--hotkey":
@@ -97,6 +94,16 @@ func findAudioDeviceID(named target: String) -> AudioDeviceID? {
     return nil
 }
 
+func audioDeviceUID(_ device: AudioDeviceID) -> CFString? {
+    var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+                                         mScope: kAudioObjectPropertyScopeGlobal,
+                                         mElement: kAudioObjectPropertyElementMain)
+    var uid: Unmanaged<CFString>?
+    var size = UInt32(MemoryLayout.size(ofValue: uid))
+    guard AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &uid) == noErr else { return nil }
+    return uid?.takeRetainedValue()
+}
+
 func isAudioDeviceRunning(_ deviceID: AudioDeviceID?) -> Bool? {
     guard let deviceID else { return nil }
     var running: UInt32 = 0
@@ -119,7 +126,7 @@ func waitForDeviceRunning(_ deviceID: AudioDeviceID?, expected: Bool, timeoutSec
         if isAudioDeviceRunning(deviceID) == expected {
             return true
         }
-        Thread.sleep(forTimeInterval: 0.04)
+        pumpUI(0.015)
     }
     return isAudioDeviceRunning(deviceID) == expected
 }
@@ -178,7 +185,7 @@ func sendHotkey(down: Bool, hotkey: String) {
 func startVoiceCapture(hotkey: String) {
     if hotkey == "ralt" || hotkey == "right-option" {
         sendHotkey(down: true, hotkey: hotkey)
-        Thread.sleep(forTimeInterval: 0.06)
+        pumpUI(0.06)
         sendHotkey(down: false, hotkey: hotkey)
     } else {
         sendHotkey(down: true, hotkey: hotkey)
@@ -188,54 +195,53 @@ func startVoiceCapture(hotkey: String) {
 func stopVoiceCapture(hotkey: String) {
     if hotkey == "ralt" || hotkey == "right-option" {
         sendHotkey(down: true, hotkey: hotkey)
-        Thread.sleep(forTimeInterval: 0.06)
+        pumpUI(0.06)
         sendHotkey(down: false, hotkey: hotkey)
     } else {
         sendHotkey(down: false, hotkey: hotkey)
     }
 }
 
-func focusedTextArea(editorPid: pid_t, docName: String) -> AXUIElement? {
-    for attempt in 0..<3 {
-        let ax = AXUIElementCreateApplication(editorPid)
-        var front: CFTypeRef?
-        let isFront = (AXUIElementCopyAttributeValue(ax, kAXFrontmostAttribute as CFString, &front) == .success) && ((front as? Bool) == true)
-        if isFront {
-            var window: CFTypeRef?
-            var title: CFTypeRef?
-            var field: CFTypeRef?
-            var role: CFTypeRef?
-            if AXUIElementCopyAttributeValue(ax, kAXFocusedWindowAttribute as CFString, &window) == .success,
-               let window,
-               AXUIElementCopyAttributeValue(window as! AXUIElement, kAXTitleAttribute as CFString, &title) == .success,
-               (title as? String) == docName,
-               AXUIElementCopyAttributeValue(ax, kAXFocusedUIElementAttribute as CFString, &field) == .success,
-               let field {
-                let area = field as! AXUIElement
-                if AXUIElementCopyAttributeValue(area, kAXRoleAttribute as CFString, &role) == .success,
-                   (role as? String) == kAXTextAreaRole {
-                    return area
-                }
-            }
-        }
-        if attempt < 2 { Thread.sleep(forTimeInterval: 0.05) }
+func pumpUI(_ seconds: TimeInterval) {
+    let deadline = Date().addingTimeInterval(seconds)
+    while let event = NSApp.nextEvent(matching: .any, until: deadline, inMode: .default, dequeue: true) {
+        NSApp.sendEvent(event)
+        if Date() >= deadline { break }
     }
-    return nil
 }
 
-func readText(area: AXUIElement) -> String {
-    var value: CFTypeRef?
-    AXUIElementCopyAttributeValue(area, kAXValueAttribute as CFString, &value)
-    return value as? String ?? ""
-}
+final class CaptureEditor {
+    let window: NSWindow
+    let textView: NSTextView
 
-func clearTextArea(area: AXUIElement) -> Bool {
-    if readText(area: area).isEmpty { return true }
-    if AXUIElementSetAttributeValue(area, kAXValueAttribute as CFString, "" as CFTypeRef) == .success {
-        Thread.sleep(forTimeInterval: 0.05)
-        if readText(area: area).isEmpty { return true }
+    init() {
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApp.finishLaunching()
+        let frame = NSRect(x: 0, y: 0, width: 360, height: 96)
+        window = NSWindow(contentRect: frame, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.title = "LocalDictation 语音对照"
+        window.isReleasedWhenClosed = false
+        window.center()
+        textView = NSTextView(frame: window.contentView?.bounds ?? frame)
+        textView.autoresizingMask = [.width, .height]
+        textView.isRichText = false
+        window.contentView?.addSubview(textView)
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(textView)
+        NSApp.activate(ignoringOtherApps: true)
+        let app = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
+        AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
     }
-    return false
+
+    var hasFocus: Bool {
+        NSApp.isActive && window.isKeyWindow && window.firstResponder === textView
+    }
+
+    func waitForFocus() -> Bool {
+        let deadline = Date().addingTimeInterval(0.8)
+        while !hasFocus && Date() < deadline { pumpUI(0.02) }
+        return hasFocus
+    }
 }
 
 func emitJSON(_ payload: [String: Any]) {
@@ -252,7 +258,8 @@ final class LiveAudioPlayer {
     private var inflight = 0
     private var started = false
 
-    init?() {
+    init?(device: AudioDeviceID) {
+        guard let uid = audioDeviceUID(device) else { return nil }
         var asbd = AudioStreamBasicDescription(
             mSampleRate: 16000.0,
             mFormatID: kAudioFormatLinearPCM,
@@ -274,6 +281,16 @@ final class LiveAudioPlayer {
             me.lock.unlock()
         }, selfPtr, nil, nil, 0, &queue)
         guard status == noErr, let queue else { return nil }
+        var deviceUID = Unmanaged.passUnretained(uid)
+        let deviceStatus = withUnsafePointer(to: &deviceUID) { pointer in
+            AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, pointer,
+                                  UInt32(MemoryLayout<Unmanaged<CFString>>.size))
+        }
+        guard deviceStatus == noErr else {
+            AudioQueueDispose(queue, true)
+            self.queue = nil
+            return nil
+        }
         AudioQueueSetParameter(queue, kAudioQueueParam_Volume, 1.0)
     }
 
@@ -375,11 +392,9 @@ final class StdinPacketReader {
 
 let outputSelector = kAudioHardwarePropertyDefaultOutputDevice
 let inputSelector = kAudioHardwarePropertyDefaultInputDevice
-if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--restore-devices",
-   let output = AudioDeviceID(CommandLine.arguments[2]), let input = AudioDeviceID(CommandLine.arguments[3]) {
-    let outputRestored = setDefaultDevice(outputSelector, output)
-    let inputRestored = setDefaultDevice(inputSelector, input)
-    exit(outputRestored && inputRestored ? 0 : 1)
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--restore-input",
+   let input = AudioDeviceID(CommandLine.arguments[2]) {
+    exit(setDefaultDevice(inputSelector, input) ? 0 : 1)
 }
 
 let cfg = parseArgs()
@@ -393,10 +408,6 @@ if cfg.probe {
     emitJSON(["ready": ready, "error": error, "output": prevOut, "input": prevIn])
     exit(0)
 }
-guard !cfg.docName.isEmpty else {
-    fputs("Usage: doubao_stream_feeder.swift --doc-name <name> [--hotkey ralt] | --probe\n", stderr)
-    exit(2)
-}
 let prevSource = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
 let (ready, readyErr) = isMacReadyForStream(minIdle: cfg.minIdleSeconds, outputDevice: prevOut)
 guard ready else {
@@ -404,32 +415,30 @@ guard ready else {
     exit(1)
 }
 
-guard let editor = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.TextEdit").first else {
-    emitJSON(["event": "error", "error": "textedit_not_running"])
-    exit(1)
-}
-let editorPid = editor.processIdentifier
-
 func runStream() -> Int32 {
-    guard let area0 = focusedTextArea(editorPid: editorPid, docName: cfg.docName) else {
-        emitJSON(["event": "error", "error": "textedit_not_focused"])
-        return 1
+    let previousApp = NSWorkspace.shared.frontmostApplication
+    let editor = CaptureEditor()
+    defer {
+        let stillActive = NSApp.isActive
+        editor.window.orderOut(nil)
+        if stillActive { previousApp?.activate() }
     }
-    guard clearTextArea(area: area0) else {
-        emitJSON(["event": "error", "error": "failed_to_clear"])
+    guard editor.waitForFocus() else {
+        emitJSON(["event": "error", "error": "receiver_not_focused",
+                  "active": NSApp.isActive, "key": editor.window.isKeyWindow,
+                  "frontmost": NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"])
         return 1
     }
 
     let reader = StdinPacketReader()
     reader.start()
 
-    guard let player = LiveAudioPlayer() else {
+    guard let player = LiveAudioPlayer(device: blackHoleID) else {
         emitJSON(["event": "error", "error": "audio_queue_init_failed"])
         return 1
     }
     defer {
         player.dispose()
-        setDefaultDevice(outputSelector, prevOut)
         setDefaultDevice(inputSelector, prevIn)
         if let prevSource {
             _ = TISSelectInputSource(prevSource)
@@ -440,7 +449,8 @@ func runStream() -> Int32 {
         emitJSON(["event": "error", "error": "doubao_source_unavailable"])
         return 1
     }
-    guard setDefaultDevice(outputSelector, blackHoleID), setDefaultDevice(inputSelector, blackHoleID) else {
+    emitJSON(["event": "input_device", "id": prevIn])
+    guard setDefaultDevice(inputSelector, blackHoleID) else {
         emitJSON(["event": "error", "error": "blackhole_switch_failed"])
         return 1
     }
@@ -451,11 +461,9 @@ func runStream() -> Int32 {
         _ = waitForDeviceRunning(blackHoleID, expected: false, timeoutSeconds: 1.0)
     }
 
-    for down in [true, false] {
-        CGEvent(keyboardEventSource: nil, virtualKey: 124, keyDown: down)?.postToPid(editorPid)
-    }
-
-    guard focusedTextArea(editorPid: editorPid, docName: cfg.docName) != nil else {
+    editor.textView.inputContext?.activate()
+    pumpUI(0.02)
+    guard editor.hasFocus else {
         emitJSON(["event": "error", "error": "focus_lost_before_start"])
         return 1
     }
@@ -481,13 +489,13 @@ func runStream() -> Int32 {
 
     while true {
         if cfg.idleAbort && Date().timeIntervalSince(lastSyntheticAt) > 1.8 && sessionIdleSeconds() < 1.2 {
-            if focusedTextArea(editorPid: editorPid, docName: cfg.docName) != nil {
+            if editor.hasFocus {
                 stopVoiceCapture(hotkey: cfg.hotkey)
             }
             emitJSON(["event": "error", "error": "user_activity_detected"])
             return 1
         }
-        guard let curArea = focusedTextArea(editorPid: editorPid, docName: cfg.docName) else {
+        guard editor.hasFocus else {
             emitJSON(["event": "error", "error": "focus_lost"])
             return 1
         }
@@ -509,7 +517,7 @@ func runStream() -> Int32 {
             player.flushAndStop()
         }
 
-        let value = readText(area: curArea)
+        let value = editor.textView.string
         if value != last {
             last = value
             lastChangeAt = Date()
@@ -520,11 +528,11 @@ func runStream() -> Int32 {
             playbackDoneAt = Date()
             break
         }
-        Thread.sleep(forTimeInterval: 0.03)
+        pumpUI(0.03)
     }
 
-    Thread.sleep(forTimeInterval: 0.15)
-    guard focusedTextArea(editorPid: editorPid, docName: cfg.docName) != nil else {
+    pumpUI(0.15)
+    guard editor.hasFocus else {
         emitJSON(["event": "error", "error": "focus_lost_before_stop"])
         return 1
     }
@@ -538,24 +546,24 @@ func runStream() -> Int32 {
             emitJSON(["event": "error", "error": "user_activity_detected"])
             return 1
         }
-        guard let curArea = focusedTextArea(editorPid: editorPid, docName: cfg.docName) else {
+        guard editor.hasFocus else {
             emitJSON(["event": "error", "error": "focus_lost_after_stop"])
             return 1
         }
-        let value = readText(area: curArea)
+        let value = editor.textView.string
         if value != last {
             last = value
             lastChangeAt = Date()
             emitJSON(["event": "partial", "text": value])
         }
-        if !last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        if !editor.textView.hasMarkedText() && !last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             Date().timeIntervalSince(lastChangeAt) >= cfg.stableSeconds {
             break
         }
-        Thread.sleep(forTimeInterval: 0.1)
+        pumpUI(0.1)
     }
 
-    let final = last.trimmingCharacters(in: .whitespacesAndNewlines)
+    let final = editor.textView.hasMarkedText() ? "" : last.trimmingCharacters(in: .whitespacesAndNewlines)
     let sinceFinishMs = finishSeenAt.map { Int((Date().timeIntervalSince($0) * 1000).rounded()) } ?? 0
     let sincePlayEndMs = playbackDoneAt.map { Int((Date().timeIntervalSince($0) * 1000).rounded()) } ?? 0
     emitJSON([

@@ -3,7 +3,7 @@
 
 Watches LocalDictation's archived utterances and, only when the Mac is idle,
 unlocked, on console, and not actively playing audio, replays one clip at a time
-through Doubao IME in a temporary TextEdit buffer, labels the utterance, and
+through Doubao IME in the LocalDictation receiver, labels the utterance, and
 promotes safe hotwords back into the personal lexicon.
 """
 
@@ -91,7 +91,7 @@ def main() -> int:
     parser.add_argument("--once", action="store_true", help="Process at most one eligible clip and exit.")
     args = parser.parse_args()
 
-    doubao_bridge.ensure_batch_binary()
+    doubao_bridge.ensure_stream_binary()
     lock_path = Path(args.lock_path)
     live_marker = lock_path.with_name("doubao-live.active")
     failures: dict[str, int] = {}
@@ -142,7 +142,7 @@ def main() -> int:
                 wait_lock_seconds=0.5,
             )
             if not teacher_text:
-                if status in ("doubao_busy", "mac_user_active", "mac_audio_busy", "mac_screen_locked"):
+                if status in ("doubao_busy", "mac_user_active", "mac_audio_busy", "mac_screen_locked", "mac_off_console", "user_activity_detected"):
                     if args.once:
                         print(f"Deferred ({status})", flush=True)
                         break
