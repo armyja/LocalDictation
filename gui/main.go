@@ -21,6 +21,13 @@ func main() {
 		}
 		return
 	}
+	if os.Args[1] == "--settings" {
+		if err := runSettings(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	selected := os.Args[1]
 	saved := ""
 	mygo.App.WhenReady(func() {

@@ -55,6 +55,7 @@ type lexiconWindow struct {
 	result        string
 	matches       string
 	previewed     bool
+	sendRequest   func(lexiconRequest)
 }
 
 func runLexicon() error {
@@ -97,6 +98,12 @@ func runLexicon() error {
 }
 
 func (v *lexiconWindow) send(request lexiconRequest) {
+	if v.sendRequest != nil {
+		v.pending = request
+		v.busy = true
+		v.sendRequest(request)
+		return
+	}
 	v.pending = request
 	v.busy = true
 	v.message = ""

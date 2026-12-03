@@ -242,8 +242,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             events.put(event)
 
     def capture_side(key):
-        if (settings_process is not None and settings_process.args[-1] != "--lexicon"
-                and foreground_process_id() == settings_process.pid):
+        if settings_process is not None and foreground_process_id() == settings_process.pid:
             events.put(("settings-side", key))
             return True
         return False
@@ -336,13 +335,22 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             selected = Selection()
         events.put(selected)
 
-    def open_settings_window(dictionary=False):
+    def open_settings_window(page="keys"):
         nonlocal settings_process
-        if worker is not None or learning or loading or settings_process is not None:
+        if settings_process is not None:
+            try:
+                settings_process.stdin.write(json.dumps(
+                    {"action": "navigate", "page": page}, ensure_ascii=False
+                ) + "\n")
+                settings_process.stdin.flush()
+            except OSError:
+                pass
+            return
+        if worker is not None or learning or loading:
             return
         try:
-            editor = LexiconEditor(personalization.path) if dictionary else None
-            process = subprocess.Popen([str(settings_exe), "--lexicon" if dictionary else binding[0]],
+            editor = LexiconEditor(personalization.path)
+            process = subprocess.Popen([str(settings_exe), "--settings"],
                                        stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, text=True, encoding="utf-8",
                                        creationflags=subprocess.CREATE_NO_WINDOW)
@@ -351,40 +359,38 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             return
         settings_process = process
 
-        def read_choice():
-            if editor is not None:
-                with suppress(OSError):
-                    def reply(payload):
-                        process.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-                        process.stdin.flush()
+        try:
+            initial = {
+                "selected": binding[0],
+                "page": page,
+                "groups": editor.groups(),
+                "candidate": ({"wrong": pending_correction[0], "right": pending_correction[1]}
+                              if pending_correction else None),
+            }
+            process.stdin.write(json.dumps(initial, ensure_ascii=False) + "\n")
+            process.stdin.flush()
+        except (OSError, ValueError) as error:
+            process.terminate()
+            settings_process = None
+            status.set(f"无法打开设置：{error}")
+            return
 
-                    try:
-                        initial = {"groups": editor.groups()}
-                    except OSError as error:
-                        initial = {"error": str(error)}
-                    reply(initial)
-                    with process.stdout:
-                        for line in process.stdout:
-                            try:
-                                response = editor.request(json.loads(line))
-                            except (OSError, KeyError, TypeError, ValueError) as error:
-                                response = {"error": str(error)}
-                            reply(response)
-                events.put(("settings-choice", (process.wait(), "", True)))
-                return
+        def read_requests():
             with process.stdout:
-                choice = process.stdout.read()
-            events.put(("settings-choice", (process.wait(), choice.strip(), dictionary)))
+                for line in process.stdout:
+                    try:
+                        events.put(("settings-request", json.loads(line)))
+                    except ValueError:
+                        continue
+            events.put(("settings-closed", process.wait()))
 
-        threading.Thread(target=read_choice, daemon=True).start()
+        threading.Thread(target=read_requests, daemon=True).start()
 
     def transfer_dictionary(undo):
         nonlocal learning, pending_correction
         learning = True
         try:
             if undo:
-                if not messagebox.askyesno("个人词库", "撤销最近一次导入？", parent=root):
-                    return
                 restored = lexicon_transfer.undo_import(personalization.lexicon_path)
                 result = "已撤销导入" if restored else "没有可以撤销的导入"
             else:
@@ -399,43 +405,87 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                     )
                 result = f"已合并 {entries} 个词条、{rules} 条纠错规则"
             pending_correction = None
-            messagebox.showinfo("个人词库", result, parent=root)
+            return result
         except (OSError, ValueError) as error:
-            messagebox.showerror("个人词库", str(error), parent=root)
+            return str(error)
         finally:
             learning = False
 
     def tray_command():
-        nonlocal learning, pending_correction
-        command = tray.menu(status.get(), has_trigger_settings=has_trigger_settings, has_lexicon=has_gui,
-                            has_candidate=pending_correction is not None)
-        try:
-            if command == 1:
+        command = tray.menu(status.get())
+        if command == 1:
+            open_settings_window()
+        elif command == 2:
+            root.quit()
+
+    def handle_settings_request(request):
+        nonlocal pending_correction, unhook, binding
+        action = request.get("action")
+        if action == "dictionary":
+            try:
+                result = LexiconEditor(personalization.path).request(request["request"])
+                return {"dictionary": result}
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                return {"error": str(error)}
+        if action == "save_hotkey":
+            key = request.get("key")
+            if key not in {"MOUSE4", "MOUSE5", "F8", "right ctrl"}:
+                return {"error": "请选择 MOUSE4、MOUSE5、F8 或 right ctrl。"}
+            if key != binding[0]:
+                replacement = None
+                try:
+                    replacement = bind_hotkeys((key, *binding[1:]))
+                    save_hotkey(personalization.path, key)
+                except (OSError, ValueError) as error:
+                    if replacement is not None:
+                        replacement()
+                    return {"error": str(error), "selected": binding[0]}
+                try:
+                    if unhook is not None:
+                        unhook()
+                    unhook, binding = replacement, (key, *binding[1:])
+                except (OSError, ValueError) as error:
+                    replacement()
+                    return {"error": str(error), "selected": binding[0]}
+            return {"selected": key, "message": "听写键已保存"}
+        if action == "open_folder":
+            try:
                 personalization.path.parent.mkdir(parents=True, exist_ok=True)
                 os.startfile(str(personalization.path.parent))
-            elif command == 2:
+                return {"message": "已打开数据文件夹"}
+            except OSError as error:
+                return {"error": str(error)}
+        if action == "open_config":
+            try:
                 initialize_settings(personalization.path)
                 subprocess.Popen(["notepad.exe", str(personalization.path)])
-            elif command == 3 and worker is None and not learning and settings_process is None:
-                learning = True
-                root.after_idle(show_correction, Selection())
-            elif command == 4:
-                root.quit()
-            elif command == 5:
-                open_settings_window()
-            elif command == 6:
-                open_settings_window(dictionary=True)
-            elif command in (8, 9) and worker is None and not learning and not loading and settings_process is None:
-                transfer_dictionary(undo=command == 9)
-            elif command == 7 and worker is None and not learning and settings_process is None:
-                if pending_correction is not None and personalization.learning_enabled:
-                    original, replacement = pending_correction
-                    pending_correction = None
-                    learning = True
-                    root.after_idle(show_correction, Selection(text=original, replacement=replacement,
-                                                               notice="来自上次听写后的手动改字"))
-        except (OSError, ValueError) as error:
-            status.set(str(error))
+                return {"message": "已打开 TOML 配置"}
+            except OSError as error:
+                return {"error": str(error)}
+        if action in {"import_lexicon", "undo_import"}:
+            return {"message": transfer_dictionary(undo=action == "undo_import")}
+        if action == "candidate_refresh":
+            candidate = ({"wrong": pending_correction[0], "right": pending_correction[1]}
+                         if pending_correction else None)
+            return {"action": "candidate", "candidate": candidate}
+        if action == "candidate_ignore":
+            pending_correction = None
+            return {"action": "candidate", "candidate": None, "message": "已忽略"}
+        if action == "candidate_learn":
+            if pending_correction is None or not personalization.learning_enabled:
+                return {"action": "candidate", "candidate": None,
+                        "error": "没有待确认建议，或本地学习已暂停。"}
+            wrong, right = pending_correction
+            try:
+                personalization.remember(
+                    wrong, right, source="manual", original_text=wrong, revised_text=right
+                )
+            except (OSError, ValueError) as error:
+                return {"action": "candidate", "candidate": {"wrong": wrong, "right": right},
+                        "error": str(error)}
+            pending_correction = None
+            return {"action": "candidate", "candidate": None, "message": "已加入个人词库"}
+        return {"error": "无法识别的设置操作"}
 
     def type_text(text):
         nonlocal typed
@@ -484,7 +534,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         while pending and worker is None:
             request = pending.popleft()
             turn = request.turn
-            if learning or settings_process is not None or request.target != focused_target():
+            if learning or request.target != focused_target():
                 microphone.detach(turn)
                 status.set("输入位置已变化，已取消待处理听写")
                 continue
@@ -547,24 +597,28 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             if isinstance(event, tuple) and event[0] == "settings-side":
                 if settings_process is not None:
                     try:
-                        settings_process.stdin.write(event[1] + "\n")
+                        settings_process.stdin.write(json.dumps({
+                            "action": "key_detected", "selected": event[1]
+                        }, ensure_ascii=False) + "\n")
                         settings_process.stdin.flush()
                     except OSError:
                         pass
                 continue
-            if isinstance(event, tuple) and event[0] == "settings-choice":
+            if isinstance(event, tuple) and event[0] == "settings-request":
+                if settings_process is not None:
+                    response = handle_settings_request(event[1])
+                    try:
+                        settings_process.stdin.write(json.dumps(response, ensure_ascii=False) + "\n")
+                        settings_process.stdin.flush()
+                    except OSError:
+                        pass
+                continue
+            if isinstance(event, tuple) and event[0] == "settings-closed":
                 with suppress(OSError):
                     settings_process.stdin.close()
                 settings_process = None
-                code, choice, dictionary = event[1]
-                if code:
-                    status.set("无法打开个人词库" if dictionary else "无法打开听写键设置")
-                elif not dictionary and choice in {"MOUSE4", "MOUSE5", "F8", "right ctrl"} and choice != binding[0]:
-                    try:
-                        bind_hotkeys((choice, *binding[1:]))()  # Check collisions before saving.
-                        save_hotkey(personalization.path, choice)
-                    except (OSError, ValueError) as error:
-                        status.set(str(error))
+                if event[1]:
+                    status.set("设置窗口已关闭")
                 continue
             if isinstance(event, tuple) and event[0] == "note":
                 if not interrupted and not learning:
@@ -666,7 +720,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         apply_settings(personalization, engine)
         ready()
         if first_run and has_trigger_settings:
-            root.after_idle(open_settings_window)
+            root.after_idle(open_settings_window, "keys")
         poll_timer = root.after(35, poll)
         root.mainloop()
     finally:

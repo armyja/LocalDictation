@@ -4,7 +4,7 @@
 
 便携包以本机离线听写为默认入口。解压后直接启动桌面听写，语音服务、手机和 Mac 都不是运行依赖。
 
-把整个 ZIP 解压到一个文件夹，打开 `LocalDictation.exe`。程序自带 Python 运行时和中英 X-ASR INT8 模型，语音在本机 CPU 处理。首次启动会打开 MyGo 听写键设置。按一下鼠标侧键并保存，也可直接选择默认的 MOUSE5 或键盘备选。当前源码构建的便携包用差分键盘输入把临时稿直接打在光标处，松手定稿。托盘、F9 选区纠错、数字与缩写转写、松手补录这些默认行为与源码运行一致，配置在 `%LOCALAPPDATA%\LocalDictation\settings.toml`。
+把整个 ZIP 解压到一个文件夹，打开 `LocalDictation.exe`。程序自带 Python 运行时和中英 X-ASR INT8 模型，语音在本机 CPU 处理。首次启动会打开「设置」里的听写键页。按一下鼠标侧键并保存，也可直接选择默认的 MOUSE5 或键盘备选。当前源码构建的便携包用差分键盘输入把临时稿直接打在光标处，松手定稿。托盘、F9 选区纠错、数字与缩写转写、松手补录这些默认行为与源码运行一致，配置在 `%LOCALAPPDATA%\LocalDictation\settings.toml`。
 
 请将 `LocalDictation.exe`、`_internal`、`LocalDictationSettings.exe` 和 `model` 放在同一目录。在 PowerShell 运行下列命令可回放内置 WAV 并检查语音运行库：
 
@@ -37,4 +37,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build.ps
 
 手机和家庭 Windows 或 Mac 在同一局域网时，用手机浏览器打开家庭服务的 `/lexicon-transfer`，按提示下载 `localdictation-lexicon.json`。也可以从语料对照台点击「下载个人词库到手机」。文件包含热词、别名与当前纠错规则。录音、整句转写历史和服务密钥留在原电脑。见 [家庭语音服务](home-service.md)。
 
-把文件转到公司 Windows。右键 LocalDictation 托盘图标，选择「导入个人词库文件」。导入在本机完成，已有同键纠错优先。重复导入同一个文件不会重复计入词条或规则。若导入后还没有新的词库改动，托盘的「撤销最近一次词库导入」可恢复导入前状态。
+把文件转到公司 Windows。右键 LocalDictation 托盘图标打开「设置」，进入「数据与配置」并选择「导入个人词库」。导入在本机完成，已有同键纠错优先。重复导入同一个文件不会重复计入词条或规则。若导入后还没有新的词库改动，可在同一页撤销最近一次导入。

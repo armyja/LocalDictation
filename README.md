@@ -17,7 +17,7 @@
 ## Windows 快速开始
 
 1. 解压 [Windows 便携包](docs/windows-portable.md)，打开 `LocalDictation.exe`。
-2. 首次启动时，在「听写键设置」中按一下鼠标侧键，确认识别出的键并保存。侧键布局因鼠标而异，也可直接选 MOUSE5。
+2. 首次启动时，在「设置」的「听写键」页按一下鼠标侧键，确认识别出的键并保存。侧键布局因鼠标而异，也可直接选 MOUSE5。
 3. 把光标放进输入框，按住选定侧键说话，松手定稿。
 
 ## Windows 从源码运行
@@ -51,11 +51,11 @@ Pop-Location
 
 ### 更换按住说话的键
 
-从托盘打开「听写键设置」，可换用另一个鼠标侧键 MOUSE4，或选 F8、右 Ctrl。程序运行时会拦截选定的侧键，避免浏览器或资源管理器同时执行导航。已有配置继续使用已保存的键。也可以改 `settings.toml` 中的 `hotkey`，或用 `live --hotkey F8` 临时覆盖。详见 [Windows 听写交互](docs/windows-dictation.md)。
+右键托盘打开「设置」，用侧边栏切换听写键、个人词库、改字建议和数据配置。程序运行时会拦截选定的侧键，避免浏览器或资源管理器同时执行导航。也可以改 `settings.toml` 中的 `hotkey`，或用 `live --hotkey F8` 临时覆盖。详见 [Windows 听写交互](docs/windows-dictation.md)。
 
 ### 本地纠错、上下文与模板
 
-日常遇到重复错词，可从托盘打开「手动添加纠错」，也可选中错词按 **F9**。从托盘打开 MyGo「个人词库」可以给同一个词批量添加变体、设置缩写或试句预览。经常输入的段落可以配置成语音模板，模板键可选用 F10。[个人词库用法](docs/tray-and-settings.md#在个人词库里编辑词汇和缩写) · [个性化和模板说明](docs/offline-personalization.md) · [产品路线图](docs/mouse-first.md)
+日常遇到重复错词，可选中错词按 **F9**。在托盘「设置」的个人词库页，可以批量添加变体、设置缩写或试句预览。经常输入的段落可以配置成语音模板，模板键可选用 F10。[个人词库用法](docs/tray-and-settings.md#在个人词库里编辑词汇和缩写) · [个性化和模板说明](docs/offline-personalization.md) · [产品路线图](docs/mouse-first.md)
 
 英文缩写默认会被拼回去：说「我用 H T M L 写页面」得到 `我用 HTML 写页面`，缩写表同时交给解码器，多数情况直接就不拆。想一律拼接把 `join_letters` 设为 `"always"`，想自己补充缩写用 `letter_words`。见 [英文缩写](docs/english-letters.md)。
 

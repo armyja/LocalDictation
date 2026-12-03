@@ -82,18 +82,11 @@ class TrayIcon:
         self.data.tip = ("LocalDictation · " + text)[:63]
         _notify(1, c.byref(self.data))  # NIM_MODIFY
 
-    def menu(self, status, *, has_trigger_settings=False, has_lexicon=False, has_candidate=False):
+    def menu(self, status):
         menu = user32.CreatePopupMenu()
         if not menu:
             return None
-        entries = {1: "打开配置文件夹", 2: "打开配置文件", 3: "手动添加纠错", 4: "退出 LocalDictation"}
-        entries = {8: "导入个人词库文件", 9: "撤销最近一次词库导入", **entries}
-        if has_lexicon:
-            entries = {6: "个人词库", **entries}
-        if has_trigger_settings:
-            entries = {5: "听写键设置", **entries}
-        if has_candidate:
-            entries = {7: "查看这次改字候选", **entries}
+        entries = {1: "设置", 2: "退出 LocalDictation"}
         try:
             user32.AppendMenuW(menu, 0x0001, 0, status[:100])  # disabled status line
             user32.AppendMenuW(menu, 0x0800, 0, None)
