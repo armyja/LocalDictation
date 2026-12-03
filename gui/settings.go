@@ -201,8 +201,9 @@ func (v *settingsWindow) render(c *ui.Context) {
 			ui.Text(c, "设置").FontSize(15)
 			v.navButton(c, "keys", "听写键")
 			v.navButton(c, "dictionary", "个人词库")
+			v.navButton(c, "templates", "语音模板")
 			v.navButton(c, "correction", "改字建议")
-			v.navButton(c, "files", "数据与配置")
+			v.navButton(c, "files", "数据管理")
 		})
 		ui.Column(c.Key("settings-content")).Padding(24).Gap(12).Children(func() {
 			switch v.page {
@@ -210,6 +211,8 @@ func (v *settingsWindow) render(c *ui.Context) {
 				v.renderKeys(c)
 			case "dictionary":
 				v.dictionary.render(c)
+			case "templates":
+				v.renderTemplates(c)
 			case "correction":
 				v.renderCorrection(c)
 			case "files":
@@ -265,10 +268,38 @@ func (v *settingsWindow) renderKeys(c *ui.Context) {
 }
 
 func (v *settingsWindow) renderFiles(c *ui.Context) {
-	ui.Text(c, "数据与配置").FontSize(24)
-	ui.Text(c, "听写设置保存在本机，个人词库可导出后带到离线电脑。")
-	ui.Text(c, "语音模板").FontSize(18)
-	ui.Text(c, "按住模板键说出下面的口令，就会插入对应长文本。模板内容保存在本机设置中。")
+	ui.Text(c, "数据管理").FontSize(24)
+	ui.Text(c, "词条、热词和自动替换都在“个人词库”管理，日常使用不需要编辑配置文件。")
+	ui.Text(c, "个人词库可以导出后带到离线电脑；数据文件保存在本机。")
+	ui.Row(c).Gap(10).Children(func() {
+		if ui.Button(c.Key("open-folder"), "打开数据文件夹").Disabled(v.busy).Clicked() {
+			v.send(settingsRequest{Action: "open_folder"})
+		}
+	})
+	ui.Row(c).Gap(10).Children(func() {
+		if ui.Button(c.Key("import"), "导入个人词库").Disabled(v.busy).Clicked() {
+			v.send(settingsRequest{Action: "import_lexicon"})
+		}
+		if !v.confirmUndo {
+			if ui.Button(c.Key("undo-import"), "撤销最近导入").Disabled(v.busy).Clicked() {
+				v.confirmUndo = true
+			}
+		} else {
+			ui.Text(c, "确定撤销最近一次词库导入？")
+			if ui.Button(c.Key("confirm-undo-import"), "确认撤销").Disabled(v.busy).Clicked() {
+				v.confirmUndo = false
+				v.send(settingsRequest{Action: "undo_import"})
+			}
+			if ui.Button(c.Key("cancel-undo-import"), "保留词库").Disabled(v.busy).Clicked() {
+				v.confirmUndo = false
+			}
+		}
+	})
+}
+
+func (v *settingsWindow) renderTemplates(c *ui.Context) {
+	ui.Text(c, "语音模板").FontSize(24)
+	ui.Text(c, "按住模板键说出口令，就会插入对应长文本。口令和内容都可以在这里维护。")
 	keyLabel := v.snippetHotkey
 	if keyLabel == "" {
 		keyLabel = "未设置"
@@ -312,33 +343,6 @@ func (v *settingsWindow) renderFiles(c *ui.Context) {
 	if ui.Button(c.Key("save-snippet"), "保存语音模板").Disabled(v.busy).Clicked() {
 		v.send(settingsRequest{Action: "save_snippet", Trigger: v.snippetTrigger, Text: v.snippetText})
 	}
-	ui.Row(c).Gap(10).Children(func() {
-		if ui.Button(c.Key("open-config"), "编辑 TOML 配置").Disabled(v.busy).Clicked() {
-			v.send(settingsRequest{Action: "open_config"})
-		}
-		if ui.Button(c.Key("open-folder"), "打开数据文件夹").Disabled(v.busy).Clicked() {
-			v.send(settingsRequest{Action: "open_folder"})
-		}
-	})
-	ui.Row(c).Gap(10).Children(func() {
-		if ui.Button(c.Key("import"), "导入个人词库").Disabled(v.busy).Clicked() {
-			v.send(settingsRequest{Action: "import_lexicon"})
-		}
-		if !v.confirmUndo {
-			if ui.Button(c.Key("undo-import"), "撤销最近导入").Disabled(v.busy).Clicked() {
-				v.confirmUndo = true
-			}
-		} else {
-			ui.Text(c, "确定撤销最近一次词库导入？")
-			if ui.Button(c.Key("confirm-undo-import"), "确认撤销").Disabled(v.busy).Clicked() {
-				v.confirmUndo = false
-				v.send(settingsRequest{Action: "undo_import"})
-			}
-			if ui.Button(c.Key("cancel-undo-import"), "保留词库").Disabled(v.busy).Clicked() {
-				v.confirmUndo = false
-			}
-		}
-	})
 }
 
 func (v *settingsWindow) renderCorrection(c *ui.Context) {

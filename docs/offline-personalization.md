@@ -4,17 +4,19 @@
 
 让重复错词可以修正，前文提到的人名能参与本次解码，长句改字更稳定，常用段落能用语音口令填入。四项沿用 CPU 上的 X-ASR 和差分打字，不增加云端服务或文字浮层。
 
-## 如何使用
+## 日常使用
+
+普通使用通过 Windows 托盘「设置」完成：替换词、候选词和热词在「个人词库」页管理，短语展开在「语音模板」页管理。无需逐条编辑 TOML。
+
+## 高级配置
 
 ```powershell
 $python = '.\.venv\Scripts\python.exe'
-& $python -m pip install -r requirements-windows.txt
 $settings = & $python -m local_dictation config --init
-notepad.exe $settings
 & $python -m local_dictation --model $model live
 ```
 
-默认配置是 `%LOCALAPPDATA%\LocalDictation\settings.toml`，每个字段都有中文注释。托盘右键可打开文件和文件夹，保存后在空闲时加载。旧版默认 `settings.json` 中的有效设置会在第一次初始化时迁移，原 JSON 保留。可用全局 `--settings` 指定另一份 TOML 或兼容的 JSON。命令行显式指定的热键优先于文件配置。可将 [已启用的示例](../examples/settings.toml) 的相应字段复制到个人配置。
+默认配置是 `%LOCALAPPDATA%\LocalDictation\settings.toml`。旧版默认 `settings.json` 中的有效设置会在第一次初始化时迁移，原 JSON 保留。可用全局 `--settings` 指定另一份 TOML 或兼容的 JSON。命令行显式指定的热键优先于文件配置。下表供需要调整高级识别策略的用户参考；个人词条仍在 GUI 中维护。
 
 | 设置 | 行为 |
 | --- | --- |
@@ -22,9 +24,9 @@ notepad.exe $settings
 | `[corrections]` | 旧版原词到正确词映射。Windows 听写端首次启动会迁入 SQLite 个人词库并清空该段；此后在“个人词库”页面统一管理。 |
 | `learning_enabled` | 默认开启。设为 `false` 后暂停纠错学习，听写暂时忽略个人词库，手写规则照常使用。 |
 | `context_hotwords` | 显式开启上下文加权。从原生 Edit 或 Rich Edit 读光标前约 1,536、后约 512 个 UTF-16 单位，再取靠近光标的最后 1,024 个字符选词。每次按下热键时重新计算。 |
-| `context_terms` / `hotwords` | `context_terms` 是候选词，输入框附近出现才参与本场识别。旧版 `hotwords` 会在 Windows 听写端首次启动时迁入 SQLite 个人词库并从 TOML 清除；个人词库词条继续提供给解码器。动态候选还包含附近出现的已确认正确词，以及带有「老师」「女士」等称谓的常见中文姓名。每场最多 24 个词，其中由附近文字选出的最多 8 个；缩写表另算。 |
+| `context_terms` / `hotwords` | `context_terms` 是候选词，输入框附近出现才参与本场识别。旧版固定 `hotwords` 会在 Windows 听写端首次启动时迁入 SQLite 个人词库；普通用户可直接在个人词库页面管理词条。动态候选还包含附近出现的已确认正确词，以及带有「老师」「女士」等称谓的常见中文姓名。每场最多 24 个词，其中由附近文字选出的最多 8 个；缩写表另算。 |
 | `hotword_score` | 加权强度，默认 `1.5`，可设 `0.1` 到 `5`。提高时应复测常用同音词是否被误识别。 |
-| `[snippets]` | 语音模板口令和展开文本。Windows 设置窗口的“数据与配置”页可以新增、编辑、删除；模板快捷键也可在此识别和保存。 |
+| `[snippets]` | 兼容旧配置的语音模板数据。普通用户请在 Windows 设置窗口的“语音模板”页新增、编辑和删除，不需要编辑 TOML；模板快捷键也在该页识别和保存。 |
 | `final_punctuation` | 默认开启。预览和定稿统一处理中文标点旁的多余空格，定稿时给中文结尾补句号。可关闭。 |
 | `join_letters` / `letter_words` / `letter_hotwords` | 中文里被拆开的英文单字母（`H T M L`）按缩写表拼回去，缩写表同时作为解码热词。规则与例子见 [英文缩写](english-letters.md)。 |
 | `join_spaced_uppercase` | 默认关闭。开启后将其余空格分开的连续大写字母拼接，例如 `X Y Z` → `XYZ`；小写或混合大小写不改。Windows 设置窗口的「听写键」页可直接切换。 |

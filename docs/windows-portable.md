@@ -37,4 +37,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build.ps
 
 手机和家庭 Windows 或 Mac 在同一局域网时，用手机浏览器打开家庭服务的 `/lexicon-transfer`，按提示下载 `localdictation-lexicon.json`。也可以从语料对照台点击「下载个人词库到手机」。文件包含热词、别名与当前纠错规则。录音、整句转写历史和服务密钥留在原电脑。见 [家庭语音服务](home-service.md)。
 
-把文件转到公司 Windows。右键 LocalDictation 托盘图标打开「设置」，进入「数据与配置」并选择「导入个人词库」。导入在本机完成，已有同键纠错优先。重复导入同一个文件不会重复计入词条或规则。若导入后还没有新的词库改动，可在同一页撤销最近一次导入。
+把文件转到公司 Windows。右键 LocalDictation 托盘图标打开「设置」，进入「数据管理」并选择「导入个人词库」。导入在本机完成，已有同键纠错优先。重复导入同一个文件不会重复计入词条或规则。若导入后还没有新的词库改动，可在同一页撤销最近一次导入。日常添加词条、别名和替换规则请用「个人词库」页面，无需直接编辑配置文件。
