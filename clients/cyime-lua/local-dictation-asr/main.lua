@@ -8,6 +8,7 @@ local KEY_SERVER_URL = "serverUrl"
 local KEY_SERVER_PROFILES = "serverProfiles"
 local KEY_ACTIVE_SERVER = "activeServer"
 local KEY_API_KEY = "apiKey"
+local KEY_JOIN_SPACED_UPPERCASE = "joinSpacedUppercase"
 
 local STATE_IDLE = 0
 local STATE_LISTENING = 1
@@ -21,6 +22,66 @@ local prebuffer = {}
 
 local function trim(s)
   return (s or ""):match("^%s*(.-)%s*$")
+end
+
+local function isAsciiWord(ch)
+  return ch ~= "" and ch:match("^[A-Za-z0-9_]$") ~= nil
+end
+
+local function isUppercase(ch)
+  return ch ~= "" and ch:match("^[A-Z]$") ~= nil
+end
+
+local function joinSpacedUppercase(text)
+  local enabled = host.config.get(KEY_JOIN_SPACED_UPPERCASE)
+  if enabled == "false" or enabled == "0" then return text end
+
+  local output = {}
+  local i, copied = 1, 1
+  while i <= #text do
+    local current = text:sub(i, i)
+    local previous = i > 1 and text:sub(i - 1, i - 1) or ""
+    if isUppercase(current) and not isAsciiWord(previous) then
+      local j = i + 1
+      local letters = { current }
+      while j <= #text do
+        local nextLetter = j
+        while text:sub(nextLetter, nextLetter) == " " or text:sub(nextLetter, nextLetter) == "\t" do
+          nextLetter = nextLetter + 1
+        end
+        if nextLetter > j and isUppercase(text:sub(nextLetter, nextLetter)) then
+          letters[#letters + 1] = text:sub(nextLetter, nextLetter)
+          j = nextLetter + 1
+        else
+          break
+        end
+      end
+
+      if #letters >= 2 then
+        local nextChar = text:sub(j, j)
+        local afterSpaces = j
+        while text:sub(afterSpaces, afterSpaces) == " " or text:sub(afterSpaces, afterSpaces) == "\t" do
+          afterSpaces = afterSpaces + 1
+        end
+        local hasFollowingWord = isAsciiWord(nextChar) or
+          (afterSpaces > j and text:sub(afterSpaces, afterSpaces):match("^[A-Za-z]$") ~= nil)
+        if not hasFollowingWord then
+          output[#output + 1] = text:sub(copied, i - 1)
+          output[#output + 1] = table.concat(letters)
+          copied = j
+          i = j
+        else
+          i = i + 1
+        end
+      else
+        i = i + 1
+      end
+    else
+      i = i + 1
+    end
+  end
+  output[#output + 1] = text:sub(copied)
+  return table.concat(output)
 end
 
 local function endpointProfiles()
@@ -122,6 +183,13 @@ function plugin.getSettingsSchema()
       helpText = "与服务端 --api-key 一致；未设置时可留空。",
     },
     {
+      type = "switch",
+      key = KEY_JOIN_SPACED_UPPERCASE,
+      label = "合并分开读的大写字母",
+      defaultValue = "true",
+      helpText = "例如 A B C D E F G → ABCDEFG；只合并独立大写字母串。",
+    },
+    {
       type = "button",
       key = "testConnection",
       label = "测试连接",
@@ -188,11 +256,11 @@ function plugin.start(languageId)
       local msg = host.json.decode(text or "")
       if type(msg) ~= "table" then return end
       if msg.type == "partial" and type(msg.text) == "string" then
-        host.asr.emitPartial(msg.text)
+        host.asr.emitPartial(joinSpacedUppercase(msg.text))
       elseif msg.type == "final" and type(msg.text) == "string" then
         active = false
         wsOpen = false
-        host.asr.emitFinal(msg.text)
+        host.asr.emitFinal(joinSpacedUppercase(msg.text))
         host.asr.emitState(STATE_IDLE)
         pcall(function() host.ws.close() end)
       elseif msg.type == "error" then
