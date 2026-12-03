@@ -9,7 +9,7 @@
 | CyIME 内置在线语音 | 在线语音 API 地址填 `http://HOST:8765/v1`，对应服务端的音频上传接口。 |
 | LocalDictation 流式插件 | 导入 `local-dictation-asr` 后选为语音入口。服务端地址填 `http://HOST:8765`，插件会拼接 WebSocket 路径并边说边显示预览。 |
 
-家庭服务监听局域网时，手机端填与服务端一致的访问密钥。使用插件时，在 CyIME 中授权访问该服务器地址。
+两个插件都支持保存多个服务端地址。在插件设置中添加“家里”“VPN”等地址，再在“当前使用的服务端”下拉框切换；访问密钥仍单独配置。升级时原来的单个服务端地址会作为“旧配置”保留，不需要重新输入。使用插件时，在 CyIME 中授权访问这些服务器地址。
 
 ## 纠错助手
 
@@ -25,7 +25,7 @@ python3 scripts/build_cyime_plugins.py
 
 当前清单要求 CyIME `1.15.101` 或更新版本。输出到 `dist/cyime-plugins/`，文件名随各插件的 `manifest.yaml` 版本变化，当前是：
 
-- `local-dictation-asr-0.2.1.xipk`
-- `local-dictation-tool-0.3.0.xipk`
+- `local-dictation-asr-0.3.0.xipk`
+- `local-dictation-tool-0.4.0.xipk`
 
 在 CyIME 的插件管理中导入所需的文件。

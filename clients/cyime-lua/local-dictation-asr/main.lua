@@ -5,6 +5,8 @@
 local plugin = {}
 
 local KEY_SERVER_URL = "serverUrl"
+local KEY_SERVER_PROFILES = "serverProfiles"
+local KEY_ACTIVE_SERVER = "activeServer"
 local KEY_API_KEY = "apiKey"
 
 local STATE_IDLE = 0
@@ -21,9 +23,49 @@ local function trim(s)
   return (s or ""):match("^%s*(.-)%s*$")
 end
 
+local function endpointProfiles()
+  local raw = trim(host.config.get(KEY_SERVER_PROFILES) or "")
+  local decoded = raw ~= "" and host.json.decode(raw) or nil
+  local profiles = {}
+  if type(decoded) == "table" then
+    for _, item in ipairs(decoded) do
+      if type(item) == "table" then
+        local name = trim(item.name or "")
+        local url = trim(item.text or ""):gsub("/+$", "")
+        if url ~= "" then
+          profiles[#profiles + 1] = {
+            name = name ~= "" and name or ("服务端 " .. tostring(#profiles + 1)),
+            url = url,
+          }
+        end
+      end
+    end
+  end
+
+  -- Keep the old single-address setting as a selectable profile for upgrades.
+  local legacy = trim(host.config.get(KEY_SERVER_URL) or ""):gsub("/+$", "")
+  local legacyFound = false
+  for _, item in ipairs(profiles) do
+    if item.url == legacy then legacyFound = true end
+  end
+  if legacy ~= "" and not legacyFound then
+    profiles[#profiles + 1] = { name = "旧配置", url = legacy }
+  end
+  return profiles
+end
+
+local function profileOption(profile)
+  return profile.name .. " — " .. profile.url
+end
+
 local function baseUrl()
-  local raw = trim(host.config.get(KEY_SERVER_URL) or "")
-  return (raw:gsub("/+$", ""))
+  local selected = trim(host.config.get(KEY_ACTIVE_SERVER) or "")
+  local profiles = endpointProfiles()
+  for _, profile in ipairs(profiles) do
+    if selected == profileOption(profile) then return profile.url end
+  end
+  if #profiles > 0 then return profiles[1].url end
+  return trim(host.config.get(KEY_SERVER_URL) or ""):gsub("/+$", "")
 end
 
 local function wsUrl(languageId)
@@ -46,14 +88,23 @@ local function authHeaders()
 end
 
 function plugin.getSettingsSchema()
+  local profiles = endpointProfiles()
+  local initialSelection = profiles[1] and profileOption(profiles[1]) or ""
   return {
     {
-      type = "text",
-      key = KEY_SERVER_URL,
-      label = "服务端地址",
-      placeholder = "http://home-server.local:8765",
-      helpText = "填写运行 local_dictation serve 的地址。",
+      type = "select",
+      key = KEY_ACTIVE_SERVER,
+      label = "当前使用的服务端",
+      defaultValue = initialSelection,
+      helpText = "在家用局域网地址，外出时切换到 VPN 地址；下方可添加或管理地址。",
       required = true,
+    },
+    {
+      type = "entries",
+      key = KEY_SERVER_PROFILES,
+      label = "服务端地址列表",
+      placeholder = "例如：http://100.x.x.x:8775",
+      helpText = "每条填写一个基础地址，不要带 /v1；名称可写“家里”“VPN”。",
     },
     {
       type = "secret",
@@ -67,6 +118,15 @@ function plugin.getSettingsSchema()
       label = "测试连接",
     },
   }
+end
+
+function plugin.getOptions(key)
+  if key ~= KEY_ACTIVE_SERVER then return nil end
+  local options = {}
+  for _, profile in ipairs(endpointProfiles()) do
+    options[#options + 1] = profileOption(profile)
+  end
+  return options
 end
 
 function plugin.initialize()
