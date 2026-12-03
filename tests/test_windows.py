@@ -291,7 +291,7 @@ class WindowsTests(unittest.TestCase):
         win32._send(hwnd, 0xB1, 0, 0)
         self.assertIsNone(guard.revised_text())
 
-    def test_manual_edit_reaches_the_tray_and_only_confirmation_changes_the_lexicon(self):
+    def test_manual_edit_becomes_a_pending_settings_candidate_without_auto_learning(self):
         import tkinter as tk
         from local_dictation import windows
         from local_dictation.core import Transcript
@@ -323,7 +323,7 @@ class WindowsTests(unittest.TestCase):
             actions[0]("interrupt")
 
         def tray_menu(_status, **visibility):
-            offered.append((visibility["has_candidate"], profile.lexicon_path.exists()))
+            offered.append((visibility, profile.lexicon_path.exists()))
             return 7
 
         def confirm(_root, selection, settings):
@@ -348,9 +348,9 @@ class WindowsTests(unittest.TestCase):
             root.after(1100, lambda: actions[0]("traymenu"))
             timeout = root.after(3000, root.quit)
             windows.run(object(), profile, lambda _: object(), (None, None, None))
-        self.assertEqual(offered, [(True, False)], notices)
-        self.assertEqual(confirmed, [("瑞迪斯", "Redis")])
-        self.assertEqual(Personalization(path).learned, {"瑞迪斯": "Redis"})
+        self.assertEqual(offered, [({}, False)], notices)
+        self.assertEqual(confirmed, [])
+        self.assertEqual(Personalization(path).learned, {})
 
     def test_manual_edit_rejects_surrounding_text_changes(self):
         hwnd = self.make_edit("前😀旧后")
