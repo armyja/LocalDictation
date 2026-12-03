@@ -34,12 +34,14 @@ type settingsUpdate struct {
 	Error               string                `json:"error"`
 	Dictionary          *lexiconReply         `json:"dictionary"`
 	JoinSpacedUppercase *bool                 `json:"join_spaced_uppercase"`
+	DetectingHotkey     *bool                 `json:"detecting_hotkey"`
 }
 
 type settingsWindow struct {
 	page                string
 	selected            string
 	joinSpacedUppercase bool
+	detectingHotkey     bool
 	message             string
 	busy                bool
 	confirmUndo         bool
@@ -116,6 +118,7 @@ func (v *settingsWindow) send(request settingsRequest) {
 func (v *settingsWindow) receive(update settingsUpdate) {
 	if update.Action == "key_detected" {
 		v.selected = update.Selected
+		v.detectingHotkey = false
 		return
 	}
 	v.busy = false
@@ -128,6 +131,9 @@ func (v *settingsWindow) receive(update settingsUpdate) {
 	}
 	if update.JoinSpacedUppercase != nil {
 		v.joinSpacedUppercase = *update.JoinSpacedUppercase
+	}
+	if update.DetectingHotkey != nil {
+		v.detectingHotkey = *update.DetectingHotkey
 	}
 	if update.Page != "" {
 		v.page = update.Page
@@ -200,7 +206,10 @@ func (v *settingsWindow) renderKeys(c *ui.Context) {
 			}
 		}
 	})
-	ui.Text(c, "也可以按一下 MOUSE4 或 MOUSE5 让程序识别侧键。")
+	if ui.Button(c.Key("detect-hotkey"), map[bool]string{true: "取消识别侧键", false: "识别侧键"}[v.detectingHotkey]).Disabled(v.busy).Clicked() {
+		v.send(settingsRequest{Action: "detect_hotkey", Enabled: !v.detectingHotkey})
+	}
+	ui.Text(c, "点击后按一下 MOUSE4 或 MOUSE5；其他时候侧键照常触发语音输入。")
 	ui.Text(c, "识别和词库处理都在本机完成。")
 	if ui.Checkbox(c, &v.joinSpacedUppercase, "合并空格分开的连续大写字母（X Y Z → XYZ）").Disabled(v.busy).Changed() {
 		v.send(settingsRequest{Action: "save_option", Key: "join_spaced_uppercase", Enabled: v.joinSpacedUppercase})

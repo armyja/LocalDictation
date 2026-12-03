@@ -206,6 +206,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
     unhook = None
     binding = None
     settings_process = None
+    detecting_hotkey = False
     gui_dir = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
                else Path(__file__).resolve().parents[1] / "gui")
     settings_exe = gui_dir / "LocalDictationSettings.exe"
@@ -220,8 +221,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         if event == "learndown":
             events.put(("learn", focused_target()))
         elif event in ("down", "snippetdown", "retrydown"):
-            if learning or (settings_process is not None
-                            and foreground_process_id() == settings_process.pid):
+            if learning:
                 return
             requested_mode = event.removesuffix("down")
             focus = focused_target()
@@ -242,7 +242,10 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             events.put(event)
 
     def capture_side(key):
-        if settings_process is not None and foreground_process_id() == settings_process.pid:
+        nonlocal detecting_hotkey
+        if (detecting_hotkey and settings_process is not None
+                and foreground_process_id() == settings_process.pid):
+            detecting_hotkey = False
             events.put(("settings-side", key))
             return True
         return False
@@ -420,7 +423,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             root.quit()
 
     def handle_settings_request(request):
-        nonlocal pending_correction, unhook, binding
+        nonlocal pending_correction, unhook, binding, detecting_hotkey
         action = request.get("action")
         if action == "dictionary":
             try:
@@ -463,6 +466,10 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                         "message": "字母合并选项已保存并生效"}
             except (OSError, ValueError) as error:
                 return {"error": str(error), "join_spaced_uppercase": personalization.join_spaced_uppercase}
+        if action == "detect_hotkey":
+            detecting_hotkey = bool(request.get("enabled"))
+            message = "请按一下鼠标侧键" if detecting_hotkey else "已取消侧键识别"
+            return {"detecting_hotkey": detecting_hotkey, "message": message}
         if action == "open_folder":
             try:
                 personalization.path.parent.mkdir(parents=True, exist_ok=True)
@@ -591,7 +598,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             worker.start()
 
     def poll():
-        nonlocal active_turn, worker, typed, learning, settings_process
+        nonlocal active_turn, worker, typed, learning, settings_process, detecting_hotkey
         nonlocal last_dictation, retry_original, edit_watch, pending_correction, poll_timer
         focus = focused_target() if worker is not None or last_dictation is not None or edit_watch else None
         now = monotonic()
@@ -632,6 +639,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 with suppress(OSError):
                     settings_process.stdin.close()
                 settings_process = None
+                detecting_hotkey = False
                 if event[1]:
                     status.set("设置窗口已关闭")
                 continue
@@ -658,7 +666,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 else:
                     status.set("上一句正在定稿 · 已开始收音下一句")
             elif isinstance(event, str):
-                if learning or settings_process is not None:
+                if learning:
                     continue
                 if event in ("interrupt", "shift"):
                     if event == "interrupt":
