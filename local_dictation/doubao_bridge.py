@@ -100,6 +100,7 @@ class DoubaoLiveSession:
         self.done_event = threading.Event()
         self.final_text = ""
         self.since_finish_ms = 0
+        self.final_source = ""
         self.ready_ms: int | None = None
         self._started_at = 0.0
         self.error = ""
@@ -154,11 +155,10 @@ class DoubaoLiveSession:
         with self._callback_lock:
             self._utterance_id = utterance_id
             self._on_final = on_final
-            already_done = self.done_event.is_set()
             text = self.final_text
             ms = self.since_finish_ms
         self._queue.put(None)
-        if already_done and text and not self._callback_fired:
+        if text and not self._cancelled:
             self._fire_callback(utterance_id, text, ms)
 
     def cancel(self) -> None:
@@ -231,10 +231,15 @@ class DoubaoLiveSession:
                     self.ready_ms = round((time.monotonic() - self._started_at) * 1000)
                     print(f"[doubao-live] capture_ready_ms={self.ready_ms}", flush=True)
                 elif etype == "final":
-                    self.final_text = str(ev.get("text") or "").strip()
-                    self.since_finish_ms = int(ev.get("since_finish_ms") or 0)
+                    with self._callback_lock:
+                        self.final_text = str(ev.get("text") or "").strip()
+                        self.since_finish_ms = int(ev.get("since_finish_ms") or 0)
+                        self.final_source = str(ev.get("final_source") or "")
+                        utt_id = self._utterance_id
                     if ev.get("error"):
                         self.error = str(ev["error"])
+                    if not self._cancelled:
+                        self._fire_callback(utt_id, self.final_text, self.since_finish_ms)
                 elif etype == "error":
                     self.error = str(ev.get("error") or "stream_error")
 

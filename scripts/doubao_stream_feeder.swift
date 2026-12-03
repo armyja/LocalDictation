@@ -210,9 +210,21 @@ func pumpUI(_ seconds: TimeInterval) {
     }
 }
 
+final class CaptureTextView: NSTextView {
+    private(set) var commitCount = 0
+
+    override func insertText(_ value: Any, replacementRange: NSRange) {
+        super.insertText(value, replacementRange: replacementRange)
+        let inserted = (value as? NSAttributedString)?.string ?? (value as? String) ?? ""
+        if !inserted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            commitCount += 1
+        }
+    }
+}
+
 final class CaptureEditor {
     let window: NSWindow
-    let textView: NSTextView
+    let textView: CaptureTextView
 
     init() {
         NSApplication.shared.setActivationPolicy(.regular)
@@ -222,7 +234,7 @@ final class CaptureEditor {
         window.title = "LocalDictation 语音对照"
         window.isReleasedWhenClosed = false
         window.center()
-        textView = NSTextView(frame: window.contentView?.bounds ?? frame)
+        textView = CaptureTextView(frame: window.contentView?.bounds ?? frame)
         textView.autoresizingMask = [.width, .height]
         textView.isRichText = false
         window.contentView?.addSubview(textView)
@@ -537,9 +549,10 @@ func runStream() -> Int32 {
         return 1
     }
     lastSyntheticAt = Date()
+    let commitsBeforeStop = editor.textView.commitCount
     stopVoiceCapture(hotkey: cfg.hotkey)
-    _ = waitForDeviceRunning(blackHoleID, expected: false, timeoutSeconds: 1.2)
 
+    var finalSource = "stable"
     let postDeadline = Date().addingTimeInterval(cfg.postWaitSeconds)
     while Date() < postDeadline {
         if cfg.idleAbort && Date().timeIntervalSince(lastSyntheticAt) > 1.8 && sessionIdleSeconds() < 1.2 {
@@ -556,11 +569,16 @@ func runStream() -> Int32 {
             lastChangeAt = Date()
             emitJSON(["event": "partial", "text": value])
         }
-        if !editor.textView.hasMarkedText() && !last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            Date().timeIntervalSince(lastChangeAt) >= cfg.stableSeconds {
-            break
+        if !editor.textView.hasMarkedText() && !last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if editor.textView.commitCount > commitsBeforeStop {
+                finalSource = "ime_commit"
+                break
+            }
+            if Date().timeIntervalSince(lastChangeAt) >= cfg.stableSeconds {
+                break
+            }
         }
-        pumpUI(0.1)
+        pumpUI(0.015)
     }
 
     let final = editor.textView.hasMarkedText() ? "" : last.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -571,6 +589,7 @@ func runStream() -> Int32 {
         "text": final,
         "since_finish_ms": sinceFinishMs,
         "since_playback_end_ms": sincePlayEndMs,
+        "final_source": finalSource,
         "error": final.isEmpty ? "empty_doubao_output" : NSNull(),
     ])
     return final.isEmpty ? 1 : 0

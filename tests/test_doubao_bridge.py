@@ -38,3 +38,25 @@ class TestDoubaoBridge(unittest.TestCase):
             )
             self.assertEqual(result, (None, "expected_16khz_mono_pcm16"))
             receiver.assert_not_called()
+
+    def test_live_final_is_published_before_process_cleanup_once(self):
+        receiver = doubao_bridge.DoubaoLiveSession(lock_path=Path("test.lock"))
+        receiver._started = True
+        received = []
+        receiver.finish("utterance", on_final=lambda *result: received.append(result))
+        proc = mock.Mock()
+        proc.stdout = [b'{"event":"final","text":"test","since_finish_ms":900,"final_source":"ime_commit"}']
+        proc.poll.return_value = 0
+        proc.returncode = 0
+
+        def before_process_exit(*args, **kwargs):
+            self.assertEqual(received, [("utterance", "test", 900)])
+            self.assertFalse(receiver.done_event.is_set())
+
+        proc.wait.side_effect = before_process_exit
+        with (mock.patch.object(doubao_bridge, "ensure_stream_binary", return_value=Path("native")),
+              mock.patch.object(doubao_bridge.subprocess, "Popen", return_value=proc)):
+            receiver._run()
+        self.assertTrue(receiver.done_event.is_set())
+        self.assertEqual(receiver.error, "")
+        self.assertEqual(received, [("utterance", "test", 900)])
