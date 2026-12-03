@@ -377,6 +377,8 @@ class DoubaoLiveSession:
         self.done_event = threading.Event()
         self.final_text = ""
         self.since_finish_ms = 0
+        self.ready_ms: int | None = None
+        self._started_at = 0.0
         self.error = ""
         self._queue: queue.Queue[bytes | None] = queue.Queue()
         self._cancelled = False
@@ -392,13 +394,6 @@ class DoubaoLiveSession:
         if sys.platform != "darwin":
             self.done_event.set()
             return False
-        try:
-            binary = ensure_stream_binary()
-        except Exception as exc:
-            self.error = str(exc)
-            self.done_event.set()
-            return False
-
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o644)
         try:
@@ -414,7 +409,8 @@ class DoubaoLiveSession:
             self.live_marker.write_text(str(os.getpid()), encoding="utf-8")
         except OSError:
             pass
-        threading.Thread(target=self._run, args=(binary,), daemon=True).start()
+        self._started_at = time.monotonic()
+        threading.Thread(target=self._run, daemon=True).start()
         return True
 
     def feed(self, pcm: bytes) -> None:
@@ -458,23 +454,22 @@ class DoubaoLiveSession:
             cb = self._on_final
         cb(utterance_id, text, since_finish_ms)
 
-    def _run(self, binary: Path) -> None:
-        switch_tool = find_switch_audio()
-        prev_out = current_audio_device(switch_tool, "output")
-        prev_in = current_audio_device(switch_tool, "input")
+    def _run(self) -> None:
         doc_path = scratch_doc_path(self.lock_path)
         focused = False
+        devices = None
+        proc = None
         try:
-            idle_info = check_mac_idle(ensure_batch_binary(), prev_out)
-            if (
-                idle_info.get("screen_locked")
-                or not idle_info.get("on_console", True)
-                or idle_info.get("output_running")
-                or (self.min_idle_s > 0 and float(idle_info.get("idle_s", 0.0)) < self.min_idle_s)
-            ):
-                self.error = "mac_not_idle"
+            binary = ensure_stream_binary()
+            if self._cancelled:
                 return
-
+            probe = json.loads(subprocess.check_output(
+                [str(binary), "--probe", "--min-idle", str(self.min_idle_s)], timeout=3
+            ))
+            if not probe.get("ready"):
+                self.error = probe.get("error", "mac_not_idle")
+                return
+            devices = (str(probe["output"]), str(probe["input"]))
             focus_textedit_doc(doc_path)
             focused = True
             if self._cancelled:
@@ -522,7 +517,10 @@ class DoubaoLiveSession:
                 except json.JSONDecodeError:
                     continue
                 etype = ev.get("event")
-                if etype == "final":
+                if etype == "ready":
+                    self.ready_ms = round((time.monotonic() - self._started_at) * 1000)
+                    print(f"[doubao-live] capture_ready_ms={self.ready_ms}", flush=True)
+                elif etype == "final":
                     self.final_text = str(ev.get("text") or "").strip()
                     self.since_finish_ms = int(ev.get("since_finish_ms") or 0)
                     if ev.get("error"):
@@ -535,8 +533,15 @@ class DoubaoLiveSession:
         except Exception as exc:
             self.error = str(exc)
         finally:
-            set_audio_device(switch_tool, "output", prev_out)
-            set_audio_device(switch_tool, "input", prev_in)
+            if proc is not None and devices is not None:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if proc.returncode < 0:
+                    try:
+                        subprocess.run([str(binary), "--restore-devices", *devices], timeout=3, check=True)
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        self.error = self.error or f"audio_restore_failed: {exc}"
             if focused:
                 release_scratch_textedit(doc_path.name)
             try:

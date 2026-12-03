@@ -16,6 +16,7 @@ struct StreamConfig {
     var postWaitSeconds: Double = 5.0
     var stableSeconds: Double = 0.85
     var idleAbort: Bool = true
+    var probe: Bool = false
 }
 
 func parseArgs() -> StreamConfig {
@@ -35,6 +36,8 @@ func parseArgs() -> StreamConfig {
             if let raw = it.next(), let val = Double(raw) { cfg.postWaitSeconds = val }
         case "--stable":
             if let raw = it.next(), let val = Double(raw) { cfg.stableSeconds = val }
+        case "--probe":
+            cfg.probe = true
         case "--no-idle-abort":
             cfg.idleAbort = false
         default:
@@ -44,47 +47,23 @@ func parseArgs() -> StreamConfig {
     return cfg
 }
 
+func defaultDevice(_ selector: AudioObjectPropertySelector) -> AudioDeviceID? {
+    var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                          mElement: kAudioObjectPropertyElementMain)
+    var device: AudioDeviceID = 0
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &device)
+    return status == noErr && device != 0 ? device : nil
+}
+
 @discardableResult
-func runCommand(_ path: String, _ args: [String], timeoutSeconds: Double = 10.0) -> (Int32, String) {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: path)
-    proc.arguments = args
-    let pipe = Pipe()
-    proc.standardOutput = pipe
-    proc.standardError = pipe
-    do {
-        try proc.run()
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while proc.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.03)
-        }
-        if proc.isRunning {
-            proc.terminate()
-            return (-2, "timeout")
-        }
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        return (proc.terminationStatus, out.trimmingCharacters(in: .whitespacesAndNewlines))
-    } catch {
-        return (-1, "\(error)")
-    }
-}
-
-func switchAudioPath() -> String {
-    for candidate in ["/opt/homebrew/bin/SwitchAudioSource", "/usr/local/bin/SwitchAudioSource"] {
-        if FileManager.default.isExecutableFile(atPath: candidate) {
-            return candidate
-        }
-    }
-    return "SwitchAudioSource"
-}
-
-func currentAudioDevice(_ tool: String, type: String) -> String {
-    runCommand(tool, ["-t", type, "-c"]).1
-}
-
-func setAudioDevice(_ tool: String, type: String, name: String) {
-    guard !name.isEmpty else { return }
-    _ = runCommand(tool, ["-t", type, "-s", name])
+func setDefaultDevice(_ selector: AudioObjectPropertySelector, _ device: AudioDeviceID) -> Bool {
+    if defaultDevice(selector) == device { return true }
+    var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                          mElement: kAudioObjectPropertyElementMain)
+    var target = device
+    return AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil,
+                                      UInt32(MemoryLayout<AudioDeviceID>.size), &target) == noErr
 }
 
 func findAudioDeviceID(named target: String) -> AudioDeviceID? {
@@ -149,14 +128,13 @@ func sessionIdleSeconds() -> Double {
     CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
 }
 
-func isMacReadyForStream(minIdle: Double, outputDevice: String) -> (Bool, String) {
+func isMacReadyForStream(minIdle: Double, outputDevice: AudioDeviceID) -> (Bool, String) {
     let session = CGSessionCopyCurrentDictionary() as? [String: Any]
     let locked = (session?["CGSSessionScreenIsLocked"] as? Bool) ?? ((session?["CGSSessionScreenIsLocked"] as? Int ?? 0) != 0)
     if locked { return (false, "mac_screen_locked") }
     let onConsole = (session?["kCGSSessionOnConsoleKey"] as? Bool) ?? ((session?["kCGSSessionOnConsoleKey"] as? Int ?? 1) != 0)
     if !onConsole { return (false, "mac_off_console") }
-    let outID = findAudioDeviceID(named: outputDevice)
-    if isAudioDeviceRunning(outID) == true {
+    if isAudioDeviceRunning(outputDevice) == true {
         return (false, "mac_audio_busy")
     }
     if minIdle > 0 && sessionIdleSeconds() < minIdle {
@@ -251,7 +229,8 @@ func readText(area: AXUIElement) -> String {
     return value as? String ?? ""
 }
 
-func clearTextArea(area: AXUIElement, editorPid: pid_t) -> Bool {
+func clearTextArea(area: AXUIElement) -> Bool {
+    if readText(area: area).isEmpty { return true }
     if AXUIElementSetAttributeValue(area, kAXValueAttribute as CFString, "" as CFTypeRef) == .success {
         Thread.sleep(forTimeInterval: 0.05)
         if readText(area: area).isEmpty { return true }
@@ -394,17 +373,31 @@ final class StdinPacketReader {
     }
 }
 
-let cfg = parseArgs()
-guard !cfg.docName.isEmpty else {
-    fputs("Usage: doubao_stream_feeder.swift --doc-name <name> [--hotkey ralt]\n", stderr)
-    exit(2)
+let outputSelector = kAudioHardwarePropertyDefaultOutputDevice
+let inputSelector = kAudioHardwarePropertyDefaultInputDevice
+if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--restore-devices",
+   let output = AudioDeviceID(CommandLine.arguments[2]), let input = AudioDeviceID(CommandLine.arguments[3]) {
+    let outputRestored = setDefaultDevice(outputSelector, output)
+    let inputRestored = setDefaultDevice(inputSelector, input)
+    exit(outputRestored && inputRestored ? 0 : 1)
 }
 
-let tool = switchAudioPath()
-let prevOut = currentAudioDevice(tool, type: "output")
-let prevIn = currentAudioDevice(tool, type: "input")
+let cfg = parseArgs()
+guard let prevOut = defaultDevice(outputSelector), let prevIn = defaultDevice(inputSelector),
+      let blackHoleID = findAudioDeviceID(named: cfg.audioDevice) else {
+    emitJSON(["event": "error", "error": "audio_device_unavailable"])
+    exit(1)
+}
+if cfg.probe {
+    let (ready, error) = isMacReadyForStream(minIdle: cfg.minIdleSeconds, outputDevice: prevOut)
+    emitJSON(["ready": ready, "error": error, "output": prevOut, "input": prevIn])
+    exit(0)
+}
+guard !cfg.docName.isEmpty else {
+    fputs("Usage: doubao_stream_feeder.swift --doc-name <name> [--hotkey ralt] | --probe\n", stderr)
+    exit(2)
+}
 let prevSource = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
-
 let (ready, readyErr) = isMacReadyForStream(minIdle: cfg.minIdleSeconds, outputDevice: prevOut)
 guard ready else {
     emitJSON(["event": "error", "error": readyErr])
@@ -422,7 +415,7 @@ func runStream() -> Int32 {
         emitJSON(["event": "error", "error": "textedit_not_focused"])
         return 1
     }
-    guard clearTextArea(area: area0, editorPid: editorPid) else {
+    guard clearTextArea(area: area0) else {
         emitJSON(["event": "error", "error": "failed_to_clear"])
         return 1
     }
@@ -436,8 +429,8 @@ func runStream() -> Int32 {
     }
     defer {
         player.dispose()
-        setAudioDevice(tool, type: "output", name: prevOut)
-        setAudioDevice(tool, type: "input", name: prevIn)
+        setDefaultDevice(outputSelector, prevOut)
+        setDefaultDevice(inputSelector, prevIn)
         if let prevSource {
             _ = TISSelectInputSource(prevSource)
         }
@@ -447,10 +440,10 @@ func runStream() -> Int32 {
         emitJSON(["event": "error", "error": "doubao_source_unavailable"])
         return 1
     }
-    setAudioDevice(tool, type: "output", name: cfg.audioDevice)
-    setAudioDevice(tool, type: "input", name: cfg.audioDevice)
-    let blackHoleID = findAudioDeviceID(named: cfg.audioDevice)
-    Thread.sleep(forTimeInterval: 0.35)
+    guard setDefaultDevice(outputSelector, blackHoleID), setDefaultDevice(inputSelector, blackHoleID) else {
+        emitJSON(["event": "error", "error": "blackhole_switch_failed"])
+        return 1
+    }
 
     if !waitForDeviceRunning(blackHoleID, expected: false, timeoutSeconds: 1.0),
        cfg.hotkey == "ralt" || cfg.hotkey == "right-option" {
@@ -461,7 +454,6 @@ func runStream() -> Int32 {
     for down in [true, false] {
         CGEvent(keyboardEventSource: nil, virtualKey: 124, keyDown: down)?.postToPid(editorPid)
     }
-    Thread.sleep(forTimeInterval: 0.1)
 
     guard focusedTextArea(editorPid: editorPid, docName: cfg.docName) != nil else {
         emitJSON(["event": "error", "error": "focus_lost_before_start"])
@@ -474,7 +466,10 @@ func runStream() -> Int32 {
         startVoiceCapture(hotkey: cfg.hotkey)
         _ = waitForDeviceRunning(blackHoleID, expected: true, timeoutSeconds: 1.0)
     }
-    Thread.sleep(forTimeInterval: 0.25)
+    guard isAudioDeviceRunning(blackHoleID) == true else {
+        emitJSON(["event": "error", "error": "doubao_capture_not_started"])
+        return 1
+    }
     emitJSON(["event": "ready"])
 
     var last = ""
