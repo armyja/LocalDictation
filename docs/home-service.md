@@ -31,14 +31,12 @@ python3 -m venv .venv
 
 默认配置、词库和语料目录位于 Mac 的 `~/.config/LocalDictation/` 或 Windows 的 `%LOCALAPPDATA%\LocalDictation\`。启用归档后，WAV 默认写入同目录下的 `utterances/`。运行日志记录时序和结果状态。旧版本留下的日志和 WAV 仍保存在原目录。
 
-## 可选的 Mac 豆包对照
+## 豆包语料对照
 
-在 Mac 上准备可用的豆包输入法、BlackHole 2ch、Swift 编译工具，以及接收器操作桌面所需的系统权限。保持 Mac 解锁，在启动命令中加 `--live-doubao` 即可启用流式伴随。LocalDictation 的原生接收窗口承接豆包文字，X-ASR 仍独立回传预览和定稿。
-
-后台补跑需要可读取的归档 WAV。要启用后台对照，启动服务时加 `--save-audio`，再在同一个密钥环境下运行：
+流式听写只运行 X-ASR，先保证预览和定稿延迟稳定。豆包结果用于定稿后的语料对照，不进入实时输入路径，也不参与默认纠错候选排序。后台补跑需要可读取的归档 WAV。要启用后台对照，启动服务时加 `--save-audio`，再在同一个密钥环境下运行：
 
 ```bash
 .venv/bin/python scripts/doubao_idle_daemon.py --base-url http://127.0.0.1:8765
 ```
 
-锁屏、桌面正在使用或通道忙时，豆包可能延后。已打开的纠错面板需要重新查询才能看到稍晚到达的结果。
+锁屏、桌面正在使用或通道忙时，豆包可能延后。对照结果只用于后续语料分析；SenseVoice 拼音模型的 B 方案仍需在个人留出语料上完成离线评估后再决定是否接入。

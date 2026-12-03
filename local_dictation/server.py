@@ -14,7 +14,6 @@ from os.path import commonprefix
 from pathlib import Path
 import re
 import struct
-import sys
 from threading import Lock
 from time import perf_counter, time_ns
 from typing import Callable
@@ -127,58 +126,12 @@ class GatewayRuntime:
     save_audio: bool = False
     utterance_dir: Path | None = None
     max_audio_mb: int = 500
-    live_doubao: bool = False
     online_correction: bool = False
 
     def __post_init__(self) -> None:
         self._lock = Lock()
-        self._live_lock = Lock()
-        self._live_sessions: dict[str, doubao_bridge.DoubaoLiveSession] = {}
         self.profile = self.profile_factory(self.settings_path)
         self._watcher = SettingsWatcher(self.settings_path, self.profile.lexicon_path)
-
-    def start_live_doubao(self) -> doubao_bridge.DoubaoLiveSession | None:
-        if not self.live_doubao or sys.platform != "darwin":
-            return None
-        session = doubao_bridge.DoubaoLiveSession(
-            lock_path=self.settings_path.parent / "doubao-replay.lock",
-        )
-        return session if session.start() else None
-
-    def finish_live_doubao(
-        self,
-        session: doubao_bridge.DoubaoLiveSession | None,
-        utt_id: str,
-    ) -> None:
-        if session is None:
-            return
-        if not utt_id:
-            session.cancel()
-            return
-        with self._live_lock:
-            self._live_sessions[utt_id] = session
-
-        def _on_final(target_id: str, teacher_text: str, since_finish_ms: int) -> None:
-            try:
-                self.label_utterance(
-                    target_id,
-                    {
-                        "teacher_text": teacher_text,
-                        "teacher_source": "doubao-mac",
-                        "auto_learn": True,
-                    },
-                )
-                print(
-                    f"[doubao-live] utt={target_id[:8]} since_finish_ms={since_finish_ms}",
-                    flush=True,
-                )
-            except Exception as exc:
-                print(f"[doubao-live] label error for {target_id[:8]}: {exc}", flush=True)
-            finally:
-                with self._live_lock:
-                    self._live_sessions.pop(target_id, None)
-
-        session.finish(utt_id, on_final=_on_final)
 
     def _reload_if_needed(self) -> None:
         if self._watcher.changed():
@@ -326,6 +279,13 @@ class GatewayRuntime:
             self._reload_if_needed()
             if not self.profile.learning_enabled:
                 raise ValueError("本地学习已暂停")
+            if utterance_id and original:
+                db_path, _ = self._utterance_paths()
+                bound, _ = self._find_matching_utterance(db_path, original, utterance_id=utterance_id)
+                if bound is None:
+                    raise ValueError(
+                        "纠错文本与关联的听写记录不匹配，已拒绝保存，避免串到另一句话。"
+                    )
 
             if wrong and right and " / " in wrong and " / " in right:
                 wrong_parts = [p.strip() for p in wrong.split(" / ") if p.strip()]
@@ -550,12 +510,35 @@ class GatewayRuntime:
             formatted = self.profile.format(word, final=False)
             if formatted and formatted != word and formatted not in suggestions:
                 suggestions.insert(0, formatted)
-            index = PhoneticIndex(learned=dict(self.profile.learned))
+            candidate_terms = tuple(dict.fromkeys((
+                *self.profile.terms_for(context), *self.profile.personal_terms,
+            )))
+            index = PhoneticIndex(extra_terms=candidate_terms, learned=dict(self.profile.learned))
             for hit in index.suggest_for_word(word, min_score=0.72, limit=5):
                 if hit.replacement not in suggestions:
                     suggestions.append(hit.replacement)
             if len(word) >= 2:
-                for hit in index.scan_sentence(word, min_score=0.78, limit=5):
+                hits = index.scan_sentence(
+                    word, candidate_terms=candidate_terms, min_score=0.78, limit=20
+                )
+                context_hits = []
+                for hit in hits:
+                    left = max(0, word.find(hit.wrong_span) - 3)
+                    start = word.find(hit.wrong_span)
+                    if start < 0:
+                        continue
+                    end = start + len(hit.wrong_span)
+                    local_context = (
+                        word[left:start] + word[end:end + 3] + context[-256:]
+                    )
+                    ranked = self.profile.suggestions(hit.wrong_span, local_context)
+                    rank = ranked.index(hit.replacement) + 1 if hit.replacement in ranked else len(ranked) + 1
+                    context_hits.append((
+                        hit.score + (0.12 / rank if rank <= len(ranked) else 0.0),
+                        -len(hit.wrong_span), hit,
+                    ))
+                context_hits.sort(key=lambda row: (-row[0], row[1], row[2].replacement))
+                for _, _, hit in context_hits:
                     revised = word.replace(hit.wrong_span, hit.replacement, 1)
                     if revised != word and revised not in suggestions:
                         suggestions.append(revised)
@@ -616,33 +599,64 @@ class GatewayRuntime:
             sliced = sliced.rstrip(_OUTER_PUNCT)
         return sliced.strip() or full_teacher
 
-    def _find_matching_utterance(self, db_path: Path, text: str, utterance_id: str = "") -> dict | None:
-        if utterance_id:
-            item = utterances.get_utterance(db_path, utterance_id)
-            if item is not None:
-                return item
+    def _find_matching_utterance(
+        self, db_path: Path, text: str, utterance_id: str = ""
+    ) -> tuple[dict | None, str]:
         clean_query = self._strip_punct(text)
         if not clean_query:
-            return None
+            return None, "empty"
         recent = utterances.list_utterances(db_path, limit=80)
         cutoff_ns = time_ns() - 2 * 3600 * 1_000_000_000
-        for item in recent:
-            if int(item.get("created_at", 0) or 0) < cutoff_ns:
-                continue
+        recent = [item for item in recent if int(item.get("created_at", 0) or 0) >= cutoff_ns]
+
+        def matches(item: dict) -> tuple[bool, bool]:
             base = item.get("final_text") or item.get("raw_text") or ""
-            if clean_query == self._strip_punct(base) or clean_query == self._strip_punct(item.get("teacher_text") or ""):
-                return item
-        for item in recent:
-            if int(item.get("created_at", 0) or 0) < cutoff_ns:
-                continue
-            base = item.get("final_text") or item.get("raw_text") or ""
+            teacher = item.get("teacher_text") or ""
             clean_base = self._strip_punct(base)
-            if clean_query in clean_base or (len(clean_base) >= 4 and clean_base in clean_query):
-                return item
-        return None
+            clean_teacher = self._strip_punct(teacher)
+            exact = clean_query in {clean_base, clean_teacher}
+            # A selected span is safe only when it occurs once in the stored transcript.
+            span = (
+                len(clean_query) >= 2
+                and any(clean_query in candidate and candidate.count(clean_query) == 1
+                        for candidate in (clean_base, clean_teacher) if candidate)
+            )
+            return exact, span
+
+        if utterance_id:
+            item = utterances.get_utterance(db_path, utterance_id)
+            if item is None:
+                return None, "id_not_found"
+            exact, span = matches(item)
+            if exact:
+                return item, "id_exact"
+            if span:
+                return item, "id_span"
+            # Never fall back to another utterance when a supplied ID disagrees with text.
+            return None, "id_text_mismatch"
+
+        exact_matches: list[dict] = []
+        span_matches: list[dict] = []
+        for item in recent:
+            exact, span = matches(item)
+            if exact:
+                exact_matches.append(item)
+            elif span:
+                span_matches.append(item)
+        # Exact unique matches are safe. Repeated identical sentences and overlapping
+        # partial matches remain unassociated instead of silently selecting the newest row.
+        if len(exact_matches) == 1:
+            return exact_matches[0], "text_exact"
+        if len(exact_matches) > 1:
+            return None, "ambiguous"
+        if len(span_matches) == 1:
+            return span_matches[0], "text_span"
+        if len(span_matches) > 1:
+            return None, "ambiguous"
+        return None, "not_found"
 
     def instant_candidates(self, payload: dict) -> dict:
-        """Return immediate candidates from cached/live Doubao teacher + phonetic/Wiki correction."""
+        """Return post-final local phonetic candidates; optional archive replay is explicit."""
         original = str(payload.get("text") or payload.get("original") or "").strip()
         context = str(payload.get("context") or payload.get("hint") or "").strip()
         utterance_id = str(payload.get("utterance_id") or "").strip()
@@ -659,26 +673,16 @@ class GatewayRuntime:
             }
 
         db_path, audio_root = self._utterance_paths()
-        matched = self._find_matching_utterance(db_path, original, utterance_id=utterance_id)
+        matched, match_status = self._find_matching_utterance(
+            db_path, original, utterance_id=utterance_id
+        )
         matched_id = matched["id"] if matched else ""
         teacher_text = (matched.get("teacher_text") or "").strip() if matched else ""
-        doubao_status = "none"
+        doubao_status = "ambiguous" if match_status == "ambiguous" else "none"
 
-        if matched and teacher_text:
+        if run_doubao and matched and teacher_text:
             doubao_status = "cached"
-        elif matched and matched.get("has_audio"):
-            with self._live_lock:
-                inflight = self._live_sessions.get(matched_id)
-            if inflight is not None:
-                inflight.done_event.wait(timeout=9.0 if run_doubao else 2.5)
-                refreshed = utterances.get_utterance(db_path, matched_id)
-                if refreshed and (refreshed.get("teacher_text") or "").strip():
-                    matched = refreshed
-                    teacher_text = refreshed["teacher_text"].strip()
-                    doubao_status = "live"
-                elif inflight.final_text:
-                    teacher_text = inflight.final_text
-                    doubao_status = "live"
+        elif run_doubao and matched and matched.get("has_audio"):
             lock_path = self.settings_path.parent / "doubao-replay.lock"
             if teacher_text:
                 pass
@@ -708,6 +712,11 @@ class GatewayRuntime:
                         doubao_status = status
             else:
                 doubao_status = "pending"
+        elif not run_doubao and match_status not in ("ambiguous", "id_text_mismatch", "id_not_found"):
+            # A candidates are based only on the final X-ASR text. External/companion
+            # transcripts remain available to corpus review, not this live correction path.
+            teacher_text = ""
+            doubao_status = "not_requested"
 
         candidates: list[dict] = []
         seen: set[str] = {original}
@@ -758,6 +767,7 @@ class GatewayRuntime:
             "ok": True,
             "original": original,
             "utterance_id": matched_id,
+            "match_status": match_status,
             "doubao_text": teacher_text,
             "doubao_status": doubao_status,
             "candidates": candidates[:8],
@@ -971,8 +981,6 @@ def create_server(
                 hotwords = profile.session_terms(context)
             session = runtime.provider.open_session(hotwords=hotwords, language=language)
             dictation = Dictation(session)
-            live_doubao_session = runtime.start_live_doubao()
-            live_finished = False
             pcm_bytes = 0
             pcm_buffer = bytearray()
             chunks = 0
@@ -999,8 +1007,6 @@ def create_server(
                         pcm_bytes += len(payload)
                         if len(pcm_buffer) + len(payload) <= MAX_AUDIO_BYTES:
                             pcm_buffer.extend(payload)
-                        if live_doubao_session is not None:
-                            live_doubao_session.feed(payload)
                         update = dictation.feed(payload)
                         if update:
                             formatted = profile.format(update.text, final=False)
@@ -1011,9 +1017,6 @@ def create_server(
                         msg = json.loads(payload.decode("utf-8")) if payload else {}
                         msg_type = msg.get("type") if isinstance(msg, dict) else ""
                         if msg_type == "cancel":
-                            if live_doubao_session is not None:
-                                live_doubao_session.cancel()
-                                live_finished = True
                             finished = True
                             break
                         if msg_type == "finish":
@@ -1046,8 +1049,6 @@ def create_server(
                                 audio_ms=audio_ms,
                                 decode_ms=decode_ms,
                             )
-                            runtime.finish_live_doubao(live_doubao_session, utt_id)
-                            live_finished = True
                             print(
                                 f"[ws] chunks={chunks} audio_ms={audio_ms} "
                                 f"first_nonzero_ms={first_signal_ms} decode_ms={round(elapsed * 1000, 1)}",
@@ -1080,8 +1081,6 @@ def create_server(
                         hotword_count=len(hotwords),
                         audio_ms=round(duration * 1000),
                     )
-                    runtime.finish_live_doubao(live_doubao_session, utt_id)
-                    live_finished = True
                     ws_send_json(
                         sock,
                         {"type": "final", "utterance_id": utt_id, "text": final_text, "raw_text": result.text},
@@ -1095,10 +1094,6 @@ def create_server(
                     ws_send_frame(sock, 0x8, b"")
                 except OSError:
                     pass
-            finally:
-                if live_doubao_session is not None and not live_finished:
-                    live_doubao_session.cancel()
-
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path

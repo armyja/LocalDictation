@@ -195,6 +195,24 @@ class GatewayServerTests(unittest.TestCase):
         self.assertEqual(pronoun["learned"], {"original": "他", "replacement": "她"})
         self.assertEqual(self.runtime.profile.format("他很开心", final=True), "他很开心。")
 
+    def test_repeated_teacher_phonetic_phrase_promotes_after_two_distinct_utterances(self):
+        samples = (
+            ("盗拔模式效果很好", "豆包模式效果很好"),
+            ("盗拔模式延迟很低", "豆包模式延迟很低"),
+        )
+        for raw_text, teacher_text in samples:
+            self.provider.transcript_text = raw_text
+            result = self.runtime.transcribe_wav(encode_wav_bytes(b"\x01\x00" * 800))
+            labeled = self.runtime.label_utterance(
+                result["utterance_id"],
+                {"teacher_text": teacher_text, "teacher_source": "doubao-mac", "auto_learn": True},
+            )
+        self.assertEqual(
+            labeled["learn_result"]["learned_corrections"],
+            [{"original": "盗拔模式", "replacement": "豆包模式"}],
+        )
+        self.assertEqual(self.runtime.profile.format("盗拔模式再次启动"), "豆包模式再次启动")
+
     def test_websocket_streaming_emits_partial_and_final(self):
         self.runtime.submit_correction({"wrong": "瑞迪斯", "right": "Redis"})
 
@@ -260,6 +278,36 @@ class GatewayServerTests(unittest.TestCase):
         self.assertTrue(any("Redis" in item for item in suggestions))
         self.assertTrue(any("Claude Code" in item for item in suggestions))
 
+    def test_utterance_matching_rejects_duplicate_and_mismatched_text(self):
+        first_id = self.runtime.record_utterance(
+            pcm=b"\x00\x00" * 160,
+            raw_text="第一句重复内容",
+            final_text="第一句重复内容。",
+        )
+        second_id = self.runtime.record_utterance(
+            pcm=b"\x00\x00" * 160,
+            raw_text="第一句重复内容",
+            final_text="第一句重复内容。",
+        )
+        db_path, _ = self.runtime._utterance_paths()
+        match, status = self.runtime._find_matching_utterance(db_path, "第一句重复内容。")
+        self.assertIsNone(match)
+        self.assertEqual(status, "ambiguous")
+
+        match, status = self.runtime._find_matching_utterance(
+            db_path, "第二段完全不同", utterance_id=first_id
+        )
+        self.assertIsNone(match)
+        self.assertEqual(status, "id_text_mismatch")
+        with self.assertRaisesRegex(ValueError, "避免串到另一句话"):
+            self.runtime.submit_correction({
+                "original": "第二段完全不同",
+                "revised": "第三段",
+                "wrong": "错词",
+                "right": "正确词",
+                "utterance_id": second_id,
+            })
+
     def test_privacy_defaults_make_recording_and_external_queries_opt_in(self):
         from unittest.mock import patch
 
@@ -267,7 +315,6 @@ class GatewayServerTests(unittest.TestCase):
         from local_dictation import utterances
 
         self.assertFalse(self.runtime.save_audio)
-        self.assertFalse(self.runtime.live_doubao)
         self.assertFalse(self.runtime.online_correction)
         result = self.runtime.transcribe_wav(encode_wav_bytes(b"\x01\x00" * 800))
         db_path, audio_root = self.runtime._utterance_paths()
@@ -340,7 +387,7 @@ class GatewayServerTests(unittest.TestCase):
         repo_root = Path(__file__).resolve().parent.parent
         archives = build_plugins(repo_root)
         names = {path.name for path in archives}
-        self.assertIn("local-dictation-tool-0.4.1.xipk", names)
+        self.assertIn("local-dictation-tool-0.5.0.xipk", names)
         self.assertIn("local-dictation-asr-0.3.2.xipk", names)
         for archive in archives:
             with zipfile.ZipFile(archive, "r") as zf:

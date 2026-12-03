@@ -5,9 +5,11 @@ from tkinter import simpledialog, ttk
 
 
 class CorrectionDialog(simpledialog.Dialog):
-    def __init__(self, parent, selection, settings):
+    def __init__(self, parent, selection, settings, apply_selection=None):
         self.selection = selection
         self.settings = settings
+        self.apply_selection = apply_selection
+        self.result = False
         super().__init__(parent, "添加纠错")
 
     def body(self, parent):
@@ -40,20 +42,48 @@ class CorrectionDialog(simpledialog.Dialog):
 
     def buttonbox(self):
         buttons = ttk.Frame(self)
-        ttk.Button(buttons, text="记住纠错", command=self.ok).pack(side="left", padx=6, pady=6)
+        if self.selection.native_guard is not None and self.selection.text:
+            ttk.Button(buttons, text="仅改这次", command=lambda: self._submit(False)).pack(side="left", padx=6, pady=6)
+            ttk.Button(buttons, text="改这次并记住", command=lambda: self._submit(True)).pack(side="left", padx=6, pady=6)
+        else:
+            ttk.Button(buttons, text="记住供以后使用", command=lambda: self._submit(True, apply=False)).pack(side="left", padx=6, pady=6)
         ttk.Button(buttons, text="取消", command=self.cancel).pack(side="left", padx=6, pady=6)
-        self.bind("<Return>", self.ok)
+        self.bind("<Return>", lambda _event: self._submit(
+            True, apply=self.selection.native_guard is not None and bool(self.selection.text)
+        ))
         self.bind("<Escape>", self.cancel)
         buttons.pack()
 
-    def validate(self):
+    def _submit(self, remember, *, apply=True):
         original, replacement = self.wrong.get().strip(), self.right.get().strip()
+        if not original or not replacement or original == replacement:
+            self.feedback.set("原词和正确词都要填写，且内容不能相同。")
+            return
+        applied = False
         try:
-            self.settings.remember(original, replacement)
+            if apply:
+                if self.apply_selection is None:
+                    raise RuntimeError("当前输入框无法安全地直接替换选区")
+                self.apply_selection(self.selection, original, replacement)
+                applied = True
+            if remember:
+                left = self.selection.left_context[-256:]
+                right = self.selection.right_context[:256]
+                self.settings.remember(
+                    original,
+                    replacement,
+                    source="windows-f9",
+                    original_text=left + original + right,
+                    revised_text=left + replacement + right,
+                )
         except (OSError, ValueError) as error:
             self.feedback.set(str(error))
-            return False
-        return True
-
-    def apply(self):
-        self.result = True
+            if applied:
+                self.result = {"applied": True, "remembered": False}
+                self.destroy()
+            return
+        except RuntimeError as error:
+            self.feedback.set(str(error))
+            return
+        self.result = {"applied": apply, "remembered": remember}
+        self.destroy()

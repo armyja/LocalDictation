@@ -42,3 +42,15 @@ class LexiconV2Tests(unittest.TestCase):
 
         deleted = lexicon.delete_app_history(target, "app.a")
         self.assertGreaterEqual(deleted, 1)
+
+    def test_teacher_observations_count_distinct_examples_and_respect_forget(self):
+        args = {"source": "doubao-mac", "original_text": "盗拔模式效果很好", "revised_text": "豆包模式效果很好"}
+        self.assertEqual(lexicon.observe_teacher_pair(self.db_path, "盗拔模式", "豆包模式", **args), 1)
+        # Replaying the same labeled utterance does not count twice.
+        self.assertEqual(lexicon.observe_teacher_pair(self.db_path, "盗拔模式", "豆包模式", **args), 1)
+        second = {**args, "original_text": "盗拔模式延迟很低", "revised_text": "豆包模式延迟很低"}
+        self.assertEqual(lexicon.observe_teacher_pair(self.db_path, "盗拔模式", "豆包模式", **second), 2)
+        lexicon.confirm(self.db_path, "盗拔模式", "豆包模式")
+        self.assertTrue(lexicon.forget(self.db_path, "盗拔模式", "豆包模式"))
+        third = {**args, "original_text": "盗拔模式再次启动", "revised_text": "豆包模式再次启动"}
+        self.assertEqual(lexicon.observe_teacher_pair(self.db_path, "盗拔模式", "豆包模式", **third), 0)

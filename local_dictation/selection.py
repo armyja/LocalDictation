@@ -16,6 +16,9 @@ class Selection:
     nearby: str = ""
     notice: str = ""
     replacement: str = ""
+    native_guard: object | None = None
+    left_context: str = ""
+    right_context: str = ""
 
 
 _uia_query = r"""
@@ -44,7 +47,11 @@ def read_selection(target, clipboard_owner=None):
     try:
         native = NativeEditGuard.open(target[1])
         if native and (text := native.selected_text()).strip():
-            return Selection(text[:512], native.nearby_text())
+            left, right = native.nearby_parts()
+            return Selection(
+                text[:512], left + right, native_guard=native,
+                left_context=left, right_context=right,
+            )
     except PasswordControl:
         return Selection()
     except RuntimeError:

@@ -351,9 +351,24 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
 
     def show_correction(selection):
         nonlocal learning
+
+        def apply_selection(captured, wrong, right):
+            guard = captured.native_guard
+            if guard is None:
+                raise RuntimeError("当前应用不支持安全的直接替换；请在可靠的原生输入框中选中文字")
+            if foreground_process_id() != os.getpid():
+                raise RuntimeError("焦点已离开纠错窗口，已取消替换")
+            guard.replace_selection(wrong, right)
+
         try:
-            if CorrectionDialog(root, selection, personalization).result:
-                status.set("已加入个人词库")
+            result = CorrectionDialog(root, selection, personalization, apply_selection).result
+            if isinstance(result, dict) and result.get("applied"):
+                if result.get("remembered"):
+                    status.set("本次已改正，并记入个人词库")
+                else:
+                    status.set("本次已改正；没有写入个人词库")
+            elif isinstance(result, dict) and result.get("remembered"):
+                status.set("已记入个人词库；未修改原文")
             else:
                 ready()
         finally:

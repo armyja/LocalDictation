@@ -326,6 +326,38 @@ def list_events(path, limit=100):
         return [dict(row) for row in rows]
 
 
+def confirmed_examples(path, original, replacement=None, limit=200):
+    """Return confirmed context examples for one original spelling, optionally filtered by target."""
+    if not path.is_file() or not original:
+        return []
+    with _connect(path) as database:
+        if not _has_table(database, "correction_events"):
+            return []
+        if replacement:
+            rows = database.execute(
+                """
+                SELECT wrong_span, right_span, original, revised, created_at FROM correction_events
+                WHERE event_type = 'confirm' AND wrong_span = ? AND right_span = ?
+                ORDER BY created_at DESC LIMIT ?
+                """,
+                (original, replacement, max(1, min(int(limit), 500))),
+            ).fetchall()
+        else:
+            rows = database.execute(
+                """
+                SELECT wrong_span, right_span, original, revised, created_at FROM correction_events
+                WHERE event_type = 'confirm' AND wrong_span = ?
+                ORDER BY created_at DESC LIMIT ?
+                """,
+                (original, max(1, min(int(limit), 500))),
+            ).fetchall()
+        return [
+            {"wrong": row[0], "right": row[1], "original_text": row[2],
+             "revised_text": row[3], "created_at": row[4]}
+            for row in rows
+        ]
+
+
 def list_entries(path):
     if not path.is_file():
         return []

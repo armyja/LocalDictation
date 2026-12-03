@@ -122,8 +122,9 @@ class Personalization:
                     pron_map[alias_str] = term
         self.pronunciations = lexicon.pronunciation_index(pron_map)
         self.alias_candidates = pron_map
-        self.personal_terms = set(self.learned.values()) | {entry["term"] for entry in entries
-                                                           if not entry["disabled"]}
+        self.term_frequency = {entry["term"]: int(entry.get("frequency", 1)) for entry in entries
+                              if not entry["disabled"]}
+        self.personal_terms = set(self.learned.values()) | set(self.term_frequency)
         self.learned_hotwords = tuple(dict.fromkeys(hotwords))
         self._set_corrections(self.learned)
 
@@ -240,19 +241,51 @@ class Personalization:
         return tuple(dict.fromkeys((*terms, *letters.hotwords(self.letter_words))))
 
     def suggestions(self, wrong, context):
-        from pypinyin import Style, pinyin
+        from .phonetic import PhoneticIndex
 
-        def readings(word):
-            return pinyin(word, style=Style.NORMAL, heteronym=True)
-
-        source = readings(wrong)
         exact = self.corrections.get(wrong, self.alias_candidates.get(wrong))
-        phonetic = self.pronunciations.get(lexicon.pronunciation(wrong), ()) if self.pronunciations else ()
-        candidates = [*self._nearby_terms(context), *self.hotwords, *self.context_terms]
-        matching = (term for term in candidates if len(term) == len(wrong) and
-                    all(set(a) & set(b) for a, b in zip(source, readings(term))))
-        return tuple(dict.fromkeys(term for term in (exact, *phonetic, *matching)
-                                   if term and term != wrong))[:5]
+        nearby = tuple(dict.fromkeys((
+            *self._nearby_terms(context), *self.hotwords, *self.context_terms,
+            *self.personal_terms,
+        )))
+        index = PhoneticIndex(extra_terms=nearby, learned=self.learned)
+        history = lexicon.confirmed_examples(self.lexicon_path, wrong, limit=200)
+        scored: dict[str, float] = {}
+        if exact and exact != wrong:
+            scored[exact] = 0.12
+        for hit in index.suggest_for_word(wrong, min_score=0.68, limit=20):
+            if hit.replacement == wrong:
+                continue
+            score = hit.score
+            if hit.replacement == exact:
+                score += 0.12
+            if hit.replacement.casefold() in context.casefold():
+                score += 0.18
+            # A confirmed personal term gets a modest tie-breaker, never enough to
+            # override a clearly better pronunciation match.
+            frequency = self.term_frequency.get(hit.replacement, 0)
+            score += min(0.12, max(0, frequency - 1) * 0.025)
+            context_folded = context.casefold()
+            context_bonus = 0.0
+            for example in history:
+                if example.get("right") != hit.replacement:
+                    continue
+                revised = str(example.get("revised_text") or "")
+                position = revised.find(hit.replacement)
+                if position < 0:
+                    continue
+                left = revised[max(0, position - 3):position].strip()
+                right = revised[position + len(hit.replacement):position + len(hit.replacement) + 3].strip()
+                sides = int(bool(left and left.casefold() in context_folded)) + int(
+                    bool(right and right.casefold() in context_folded)
+                )
+                context_bonus = max(context_bonus, 0.08 * sides)
+            score += context_bonus
+            scored[hit.replacement] = max(score, scored.get(hit.replacement, 0.0))
+        for term in self._nearby_terms(context):
+            if term != wrong and term in self.personal_terms:
+                scored[term] = max(scored.get(term, 0.0), 0.85)
+        return tuple(sorted(scored, key=lambda term: (-scored[term], term.casefold())))[:5]
 
     def snippet(self, transcript):
         return self.snippets.get(_trigger(transcript))

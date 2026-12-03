@@ -1,6 +1,6 @@
 -- LocalDictation CyIME 纠错助手（原生 Lua Tool 插件，无需修改 CyIME APK）
--- 打开面板时自动向 LocalDictation 服务端请求「豆包对照 + 联网/音近」即时候选，
--- 顶部候选栏直接给出可点选替换的正确文本；点击任意候选即替换上屏并自动学入词库。
+-- 打开面板时自动向 LocalDictation 服务端请求本地拼音候选；
+-- 候选默认只改本次，用户显式开启后才记入个人词库。
 
 local plugin = {}
 
@@ -9,7 +9,6 @@ local KEY_SERVER_PROFILES = "serverProfiles"
 local KEY_ACTIVE_SERVER = "activeServer"
 local KEY_API_KEY = "apiKey"
 local QUICK_TIMEOUT_MS = 4000
-local LIVE_DOUBAO_TIMEOUT_MS = 20000
 
 local lastCommitted = ""
 local originalText = ""
@@ -17,9 +16,11 @@ local revisedText = ""
 local lastFetchedKey = ""
 local matchedUtteranceId = ""
 local doubaoStatus = ""
+local matchStatus = ""
 local candidates = {}
 local notice = ""
 local awaitingRefresh = false
+local rememberCandidate = false
 
 local function trim(s)
   return (s or ""):match("^%s*(.-)%s*$")
@@ -173,19 +174,19 @@ function plugin.onPluginEvent(eventType, payload)
   end
 end
 
-local function fetchInstantCandidates(runDoubao)
+local function fetchInstantCandidates()
   candidates = {}
   local target = trim(revisedText ~= "" and revisedText or originalText)
   if target == "" then
     return
   end
-  local timeoutMs = runDoubao and LIVE_DOUBAO_TIMEOUT_MS or QUICK_TIMEOUT_MS
+  local timeoutMs = QUICK_TIMEOUT_MS
   local data, err = postJson("/v1/instant-candidates", {
     text = target,
     context = lastCommitted ~= target and lastCommitted or "",
     utterance_id = matchedUtteranceId,
-    run_doubao = runDoubao and true or false,
-    run_wiki = true,
+    run_doubao = false,
+    run_wiki = false,
   }, timeoutMs)
   if err then
     notice = err
@@ -194,6 +195,7 @@ local function fetchInstantCandidates(runDoubao)
 
   matchedUtteranceId = trim(data.utterance_id or "")
   doubaoStatus = trim(data.doubao_status or "")
+  matchStatus = trim(data.match_status or "")
 
   if type(data.candidates) == "table" then
     for _, item in ipairs(data.candidates) do
@@ -211,14 +213,15 @@ local function fetchInstantCandidates(runDoubao)
   if #candidates > 0 then
     local top = candidates[1]
     if top.wrong ~= "" and top.right ~= "" then
-      notice = top.reason .. "：" .. top.wrong .. " → " .. top.right .. "（点上方候选直接替换并学习）"
+      notice = top.reason .. "：" .. top.wrong .. " → " .. top.right ..
+        (rememberCandidate and "（点选后替换并记住）" or "（点选后只改本次）")
     else
       notice = "已自动匹配 " .. tostring(#candidates) .. " 个候选（首选：" .. top.reason .. "），点上方直接替换。"
     end
-  elseif doubaoStatus == "cached" or doubaoStatus == "live" then
-    notice = "豆包对照结果与当前文本一致；如仍需调整可直接在下方修改。"
-  elseif doubaoStatus == "pending" then
-    notice = "Mac 豆包尚未跑完这句，可点「立即豆包重听对照」或稍等几秒刷新。"
+  elseif doubaoStatus == "ambiguous" then
+    notice = "这段文字可能对应多条听写记录，已停止自动关联，避免把纠错记到别句。请选中完整句子后重试。"
+  elseif matchStatus == "id_text_mismatch" or matchStatus == "id_not_found" then
+    notice = "这段文字与上次关联的录音不一致，已停止自动关联；请刷新纠错候选。"
   else
     notice = "暂无自动候选，可直接修改文本后点「学习当前修改」。"
   end
@@ -260,7 +263,7 @@ local function buildUi()
     ui[#ui + 1] = { type = "section", label = "暂无待纠错文本" }
     ui[#ui + 1] = {
       type = "text",
-      value = "先语音输入或选中错词后再点「语音纠错」，面板会自动给出豆包/词库候选。",
+      value = "先语音输入或选中错词后再点「语音纠错」，面板会自动给出本地拼音候选。",
       style = "caption",
     }
     ui[#ui + 1] = { type = "button", key = "host:settings", label = "设置" }
@@ -269,15 +272,17 @@ local function buildUi()
 
   ui[#ui + 1] = { type = "section", label = "点上方候选直接替换（必要时可下方微调）" }
   ui[#ui + 1] = { type = "textarea", key = "host:edit", value = revisedText }
+  ui[#ui + 1] = {
+    type = "button",
+    key = "toggle_candidate_learning",
+    label = rememberCandidate and "候选改正后：记入个人词库（点此改为仅本次）"
+      or "候选改正后：仅改本次（点此改为同时记住）",
+  }
   if notice ~= "" then
     ui[#ui + 1] = { type = "text", value = notice, style = "caption" }
   end
   ui[#ui + 1] = { type = "divider" }
-  if doubaoStatus == "pending" or doubaoStatus == "doubao_busy" then
-    ui[#ui + 1] = { type = "button", key = "doubao_now", label = "立即豆包重听对照" }
-  else
-    ui[#ui + 1] = { type = "button", key = "refresh_cand", label = "刷新纠错候选" }
-  end
+  ui[#ui + 1] = { type = "button", key = "refresh_cand", label = "刷新本地纠错候选" }
   if trim(revisedText) ~= "" and trim(revisedText) ~= trim(originalText) then
     ui[#ui + 1] = { type = "button", key = "learn_manual", label = "学习当前修改" }
   end
@@ -294,6 +299,8 @@ function plugin.getPanelState(inputText)
       candidates = {}
       matchedUtteranceId = ""
       doubaoStatus = ""
+      matchStatus = ""
+      rememberCandidate = false
       lastFetchedKey = ""
       notice = ""
     end
@@ -306,6 +313,8 @@ function plugin.getPanelState(inputText)
       candidates = {}
       matchedUtteranceId = ""
       doubaoStatus = ""
+      matchStatus = ""
+      rememberCandidate = false
       lastFetchedKey = ""
       notice = ""
     end
@@ -315,13 +324,15 @@ function plugin.getPanelState(inputText)
     candidates = {}
     matchedUtteranceId = ""
     doubaoStatus = ""
+    matchStatus = ""
+    rememberCandidate = false
     lastFetchedKey = ""
     notice = ""
   end
 
   if originalText ~= "" and lastFetchedKey ~= originalText then
     lastFetchedKey = originalText
-    fetchInstantCandidates(false)
+    fetchInstantCandidates()
   end
 
   local items = {}
@@ -349,10 +360,12 @@ function plugin.onPanelInput(text)
 end
 
 function plugin.onPanelAction(actionId)
-  if actionId == "doubao_now" then
-    fetchInstantCandidates(true)
+  if actionId == "toggle_candidate_learning" then
+    rememberCandidate = not rememberCandidate
+    notice = rememberCandidate and "已选择：应用候选后记入个人词库。"
+      or "已选择：候选只改本次，不写入个人词库。"
   elseif actionId == "refresh_cand" then
-    fetchInstantCandidates(false)
+    fetchInstantCandidates()
   elseif actionId == "learn_manual" then
     submitCorrectionItem(trim(originalText), trim(revisedText), "", "", true, "cyime-lua-tool")
   end
@@ -365,7 +378,9 @@ function plugin.onPanelItemClick(itemId)
   if idx and candidates[idx] and orig ~= "" then
     local cand = candidates[idx]
     revisedText = cand.revised
-    pcall(submitCorrectionItem, orig, cand.revised, cand.wrong, cand.right, true, "cyime-lua-doubao")
+    if rememberCandidate then
+      pcall(submitCorrectionItem, orig, cand.revised, cand.wrong, cand.right, true, "cyime-lua-phonetic")
+    end
   elseif itemId == "revised" and orig ~= "" and trim(revisedText) ~= orig then
     pcall(submitCorrectionItem, orig, trim(revisedText), "", "", false, "cyime-lua-tool")
   end
@@ -374,6 +389,8 @@ function plugin.onPanelItemClick(itemId)
   lastFetchedKey = ""
   matchedUtteranceId = ""
   doubaoStatus = ""
+  matchStatus = ""
+  rememberCandidate = false
   candidates = {}
 end
 

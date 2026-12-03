@@ -1,6 +1,7 @@
 import unittest
 
-from local_dictation.edit_learning import correction_candidate, extract_teacher_hotwords
+from local_dictation.edit_learning import (correction_candidate, extract_teacher_hotwords,
+                                           extract_teacher_safe_corrections)
 from local_dictation.lexicon import pronunciation_index
 
 
@@ -66,3 +67,16 @@ class EditLearningTests(unittest.TestCase):
             extract_teacher_hotwords("我用 MAC 电脑处理图片。", "我用Mac电脑处理图片。"),
             [],
         )
+
+    def test_safe_teacher_rule_needs_a_multi_character_phonetic_phrase(self):
+        self.assertEqual(
+            extract_teacher_safe_corrections("盗拔模式效果很好", "豆包模式效果很好"),
+            [("盗拔模式", "豆包模式")],
+        )
+        for baseline, teacher in (
+            ("下午三点开会", "下午四点开会"),
+            ("我觉得他在说话", "我觉得它在说话"),
+            ("维护权利很重要", "维护权力很重要"),
+        ):
+            with self.subTest(baseline=baseline):
+                self.assertEqual(extract_teacher_safe_corrections(baseline, teacher), [])

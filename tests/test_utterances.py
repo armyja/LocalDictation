@@ -210,7 +210,7 @@ class UtteranceArchiveTests(unittest.TestCase):
                 html_text = resp.read().decode("utf-8")
             self.assertIn("LocalDictation 语音语料对照台", html_text)
 
-            # 5. Instant candidates endpoint returns cached Doubao candidate for full & selected slice
+            # 5. Runtime A ignores a stored teacher transcript and uses only local evidence.
             save_utterance(
                 runtime._utterance_paths()[0],
                 runtime._utterance_paths()[1],
@@ -239,9 +239,9 @@ class UtteranceArchiveTests(unittest.TestCase):
             )
             with urlopen(cand_req, timeout=5) as resp:
                 cand_data = json.loads(resp.read().decode("utf-8"))
-            self.assertEqual(cand_data["doubao_status"], "cached")
-            self.assertEqual(cand_data["candidates"][0]["revised"], "林景辰球员")
-            self.assertEqual(cand_data["candidates"][0]["reason"], "豆包对照")
+            self.assertEqual(cand_data["doubao_status"], "not_requested")
+            self.assertEqual(cand_data["doubao_text"], "")
+            self.assertFalse(any(item["reason"].startswith("豆包") for item in cand_data["candidates"]))
 
 
 if __name__ == "__main__":

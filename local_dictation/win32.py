@@ -327,5 +327,30 @@ class NativeEditGuard:
         text, start, end = self.initial
         return text[start * 2:end * 2].decode("utf-16-le", errors="replace")
 
+    def replace_selection(self, expected, replacement):
+        """Replace only the selection captured at F9 if the target control is unchanged."""
+        if not expected or not replacement:
+            raise RuntimeError("原词和改正文本都不能为空")
+        if self._snapshot() != self.initial:
+            raise RuntimeError("目标文本在纠错期间已变化，已取消本次替换")
+        current = self.selected_text()
+        if current != expected:
+            raise RuntimeError("选中的原词已变化，已取消本次替换")
+        text, start, end = self.initial
+        if end <= start:
+            raise RuntimeError("没有可安全替换的选中文字")
+        buffer = c.create_unicode_buffer(replacement)
+        _send(self.hwnd, 0x00C2, 1, c.addressof(buffer))  # EM_REPLACESEL, allow undo
+        updated = text[:start * 2] + replacement.encode("utf-16-le") + text[end * 2:]
+        caret = start + len(replacement.encode("utf-16-le")) // 2
+        if self._snapshot() != (updated, caret, caret):
+            raise RuntimeError("输入框未接受完整的纠错文本")
+
     def nearby_text(self):
-        return (self.prefix[-1536:] + self.suffix[:512]).decode("utf-16-le", errors="replace")
+        left, right = self.nearby_parts()
+        return left + right
+
+    def nearby_parts(self):
+        left = self.prefix[-1536:].decode("utf-16-le", errors="replace")
+        right = self.suffix[:512].decode("utf-16-le", errors="replace")
+        return left, right

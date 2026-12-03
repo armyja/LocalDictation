@@ -117,11 +117,8 @@ def main() -> int:
     archive = serve.add_mutually_exclusive_group()
     archive.add_argument("--save-audio", dest="save_audio", action="store_true", help="Opt in to saving utterance WAV recordings")
     archive.add_argument("--no-save-audio", dest="save_audio", action="store_false", help="Keep WAV archiving disabled (default)")
-    teacher = serve.add_mutually_exclusive_group()
-    teacher.add_argument("--live-doubao", dest="live_doubao", action="store_true", help="Opt in to the Mac Doubao companion")
-    teacher.add_argument("--no-live-doubao", dest="live_doubao", action="store_false", help="Keep the Doubao companion disabled (default)")
     serve.add_argument("--online-correction", action="store_true", help="Allow text queries to external correction services")
-    serve.set_defaults(save_audio=False, live_doubao=False)
+    serve.set_defaults(save_audio=False)
     settings_command = commands.add_parser("config", help="Show or initialize the local settings path")
     settings_command.add_argument("--init", action="store_true", help="Create an annotated settings file if missing")
     lexicon_command = commands.add_parser("lexicon", help="Inspect, export, rebuild or remove local corrections")
@@ -284,7 +281,6 @@ def main() -> int:
                 save_audio=args.save_audio,
                 utterance_dir=args.utterance_dir,
                 max_audio_mb=args.max_audio_mb,
-                live_doubao=(sys.platform == "darwin" and args.live_doubao),
                 online_correction=args.online_correction,
             )
             server = create_server(args.host, args.port, runtime)

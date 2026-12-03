@@ -1,8 +1,8 @@
 id: com.localdictation.cyime.correction_tool
 name: LocalDictation 纠错助手
 icon: "改"
-description: 连接自建 LocalDictation 服务端：打开即自动返回 Mac 豆包对照与联网/词库纠错候选，点选直接替换上屏并自动学习。
-version: 0.4.1
+description: 连接自建 LocalDictation 服务端：定稿后根据本地拼音词库提供候选；默认只改本次，可切换为改正并记住。
+version: 0.5.0
 type: tool
 activation: multi
 entry: main.lua

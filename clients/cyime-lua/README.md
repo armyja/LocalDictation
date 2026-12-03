@@ -13,7 +13,7 @@
 
 ## 纠错助手
 
-`local-dictation-tool` 可搭配任一语音入口使用，服务端地址填 `http://HOST:8765`。在工具栏打开「语音纠错」可查询词库、音近及可用的豆包候选，选中候选后可替换并上报学习。服务器显式启用 `--online-correction` 后，面板才会得到联网候选。豆包结果稍后到达时，已打开的面板需要再次查询。
+`local-dictation-tool` 可搭配任一语音入口使用，服务端地址填 `http://HOST:8765`。语音定稿后打开「语音纠错」，服务端只用 X-ASR 定稿、个人拼音词库、当前句子和已确认经验排序候选；纠错面板不启动豆包、联网搜索或大模型。候选默认只改本次；点面板中的学习模式按钮后，选中候选才会同时记入个人词库。录音文字无法唯一对应某条语音时，服务端会停止自动关联，避免把纠错学到另一句话。
 
 ## 从源码打包
 
@@ -26,6 +26,6 @@ python3 scripts/build_cyime_plugins.py
 当前清单要求 CyIME `1.15.101` 或更新版本。输出到 `dist/cyime-plugins/`，文件名随各插件的 `manifest.yaml` 版本变化，当前是：
 
 - `local-dictation-asr-0.3.2.xipk`
-- `local-dictation-tool-0.4.1.xipk`
+- `local-dictation-tool-0.5.0.xipk`
 
 在 CyIME 的插件管理中导入所需的文件。

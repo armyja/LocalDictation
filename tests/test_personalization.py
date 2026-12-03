@@ -104,6 +104,19 @@ class PersonalizationTests(unittest.TestCase):
         self.assertEqual(settings.suggestions("秦海洋", "覃海洋已到场"), ("覃海洋",))
         self.assertEqual(settings.terms_for("覃海洋已到场"), ())
 
+    def test_confirmed_context_reorders_same_pinyin_candidates(self):
+        settings = self.settings({"letter_hotwords": False})
+        settings.remember(
+            "世物", "事务", source="test",
+            original_text="办理世物后回滚", revised_text="办理事务后回滚",
+        )
+        settings.remember(
+            "世物", "事物", source="test",
+            original_text="自然世物保护", revised_text="自然事物保护",
+        )
+        self.assertEqual(settings.suggestions("世物", "请办理事务后回滚")[0], "事务")
+        self.assertEqual(settings.suggestions("世物", "关注自然事物保护")[0], "事物")
+
 
 class StabilityTests(unittest.TestCase):
     def test_first_text_is_immediate_and_fast_revisions_coalesce(self):
