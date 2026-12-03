@@ -84,7 +84,7 @@ def main() -> int:
     wav.add_argument("--raw-previews", action="store_true", help="Disable revision smoothing for comparison")
     wav.add_argument("--snippets", action="store_true", help="Only output a matching configured voice snippet")
     live = commands.add_parser("live", help="Windows microphone, live preview and final insertion")
-    live.add_argument("--hotkey", help="Override the configured dictation key (MOUSE5, F8, right ctrl)")
+    live.add_argument("--hotkey", help="Override the configured dictation key (MOUSE4/5, F1-F12, right ctrl)")
     live.add_argument("--correct-hotkey", help="Open the correction dialog with the selected word")
     live.add_argument("--snippet-hotkey", help="Hold to say a configured voice snippet trigger")
     serve = commands.add_parser("serve", help="Run OpenAI-compatible personal speech & lexicon HTTP server")

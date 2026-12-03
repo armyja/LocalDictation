@@ -5,6 +5,7 @@ from unicodedata import category
 
 from . import letters, lexicon
 from .personalization import Personalization
+from .settings import clear_manual_corrections
 
 
 def _group(rules, entries, term):
@@ -33,6 +34,9 @@ class LexiconEditor:
 
     def groups(self):
         rules = lexicon.load_corrections(self.path)
+        manual = {wrong: right for wrong, right in Personalization(self.settings_path).manual_corrections.items()
+                  if wrong not in rules}
+        rules = {**manual, **rules}
         entries = {entry["term"]: (entry["aliases"], entry["disabled"])
                    for entry in lexicon.list_entries(self.path)}
         terms = sorted(set(entries) | set(rules.values()), key=lambda term: (term.casefold(), term))
@@ -40,6 +44,7 @@ class LexiconEditor:
         for term in terms:
             group = _group(rules, entries, term)
             if group is not None:
+                group["configured"] = sorted(alias for alias, target in manual.items() if target == term)
                 group["abbreviations"] = [alias for alias in group["automatic"]
                                           if letters.abbreviation_pair(alias, term)]
                 groups.append(group)
@@ -50,6 +55,18 @@ class LexiconEditor:
         action = request["action"]
         if action == "reload":
             return {"groups": self.groups()}
+        if action == "migrate_config":
+            manual = profile.manual_corrections
+            learned = profile.learned
+            migrated = 0
+            for wrong, right in manual.items():
+                if wrong not in learned:
+                    lexicon.confirm(self.path, wrong, right, source="settings-migration",
+                                    original_text=wrong, revised_text=right)
+                    migrated += 1
+            removed = clear_manual_corrections(self.settings_path)
+            return {"groups": self.groups(),
+                    "message": f"已统一 {migrated} 条配置规则到个人词库（清除配置项 {removed} 条）"}
         if action == "preview" and not request.get("term", "").strip():
             return self._preview(profile, request["text"])
         if action not in ("save", "preview"):

@@ -119,6 +119,8 @@ func (v *settingsWindow) receive(update settingsUpdate) {
 	if update.Action == "key_detected" {
 		v.selected = update.Selected
 		v.detectingHotkey = false
+		v.busy = false
+		v.message = "识别到 " + update.Selected + "，点击保存后生效。"
 		return
 	}
 	v.busy = false
@@ -199,17 +201,10 @@ func (v *settingsWindow) renderKeys(c *ui.Context) {
 	ui.Text(c, "听写键").FontSize(24)
 	ui.Text(c, "按住侧键说话，松开后完成这一段听写。")
 	ui.Text(c, "当前听写键  "+v.selected).FontSize(16)
-	ui.Row(c).Gap(10).Children(func() {
-		for _, key := range []string{"MOUSE5", "MOUSE4", "F8", "right ctrl"} {
-			if ui.Button(c.Key("key-"+key), key).Disabled(v.busy).Clicked() {
-				v.selected = key
-			}
-		}
-	})
-	if ui.Button(c.Key("detect-hotkey"), map[bool]string{true: "取消识别侧键", false: "识别侧键"}[v.detectingHotkey]).Disabled(v.busy).Clicked() {
+	if ui.Button(c.Key("detect-hotkey"), map[bool]string{true: "取消按键识别", false: "点击后按下要绑定的按键"}[v.detectingHotkey]).Disabled(v.busy).Clicked() {
 		v.send(settingsRequest{Action: "detect_hotkey", Enabled: !v.detectingHotkey})
 	}
-	ui.Text(c, "点击后按一下 MOUSE4 或 MOUSE5；其他时候侧键照常触发语音输入。")
+	ui.Text(c, "支持 MOUSE4、MOUSE5、F1–F12 和右 Ctrl。字母、数字、Enter、Esc 等会保留正常输入，不作为全局听写键。")
 	ui.Text(c, "识别和词库处理都在本机完成。")
 	if ui.Checkbox(c, &v.joinSpacedUppercase, "合并空格分开的连续大写字母（X Y Z → XYZ）").Disabled(v.busy).Changed() {
 		v.send(settingsRequest{Action: "save_option", Key: "join_spaced_uppercase", Enabled: v.joinSpacedUppercase})

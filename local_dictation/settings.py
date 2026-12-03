@@ -11,7 +11,7 @@ DEFAULT_HOTKEY = "MOUSE5"
 DEFAULTS = f'''# LocalDictation 本地设置。用 UTF-8 保存，修改在空闲时自动加载。
 # 字符串放在双引号内；行首的 # 是注释。示例行去掉 # 后才会生效。
 
-# 普通听写键。可以使用 F8、MOUSE5、MOUSE4 或 right ctrl。
+# 普通听写键。GUI 支持 MOUSE4、MOUSE5、F1–F12 和 right ctrl。
 hotkey = "{DEFAULT_HOTKEY}"
 # 选中错词后按此键。留空可关闭全局纠错键，托盘仍可手动添加。
 correct_hotkey = "F9"
@@ -135,6 +135,28 @@ def save_boolean_setting(path, key, value):
         document[key] = value
         text = tomlkit.dumps(document)
     _replace_settings(path, text)
+
+
+def clear_manual_corrections(path):
+    """Remove legacy TOML/JSON correction rules after importing them into SQLite."""
+    if uses_json(path):
+        document = read_settings(path)
+        removed = len(document.get("corrections", {}))
+        document["corrections"] = {}
+        text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    else:
+        import tomlkit
+
+        initialize_settings(path)
+        document = tomlkit.parse(path.read_text(encoding="utf-8-sig"))
+        corrections = document.get("corrections")
+        removed = len(corrections) if corrections is not None else 0
+        if corrections is not None:
+            for key in list(corrections):
+                del corrections[key]
+        text = tomlkit.dumps(document)
+    _replace_settings(path, text)
+    return removed
 
 
 def _replace_settings(path, text):

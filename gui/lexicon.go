@@ -16,6 +16,7 @@ type wordGroup struct {
 	Automatic     []string `json:"automatic"`
 	Candidates    []string `json:"candidates"`
 	Abbreviations []string `json:"abbreviations"`
+	Configured    []string `json:"configured"`
 }
 
 type lexiconRequest struct {
@@ -196,6 +197,13 @@ func (v *lexiconWindow) renderList(c *ui.Context) {
 		if ui.Button(c.Key("refresh"), "重新载入").Disabled(v.busy).Clicked() {
 			v.send(lexiconRequest{Action: "reload"})
 		}
+		configured := 0
+		for _, group := range v.groups {
+			configured += len(group.Configured)
+		}
+		if configured > 0 && ui.Button(c.Key("migrate-config"), "导入配置规则").Disabled(v.busy).Clicked() {
+			v.send(lexiconRequest{Action: "migrate_config"})
+		}
 	})
 	search := strings.ToLower(strings.TrimSpace(v.search))
 	var visible []*wordGroup
@@ -221,12 +229,19 @@ func (v *lexiconWindow) renderList(c *ui.Context) {
 	for _, group := range visible[v.page*pageSize : min(len(visible), (v.page+1)*pageSize)] {
 		label := fmt.Sprintf("%s   ·   %d 自动 / %d 候选", shortText(group.Term, 34),
 			len(group.Automatic)-len(group.Abbreviations), len(group.Candidates))
+		if len(group.Configured) > 0 {
+			label += fmt.Sprintf(" / %d 配置规则", len(group.Configured))
+		}
 		if v.abbreviations {
 			label = shortText(group.Abbreviations[0]+" → "+group.Term, 55)
 		}
 		ui.Row(c.Key("term-" + group.Term)).Gap(12).AlignItems(ui.Center).Children(func() {
-			if ui.Button(c.Key("edit-"+group.Term), "编辑").Disabled(v.busy).Clicked() {
-				v.edit(group)
+			if len(group.Configured) == 0 {
+				if ui.Button(c.Key("edit-"+group.Term), "编辑").Disabled(v.busy).Clicked() {
+					v.edit(group)
+				}
+			} else {
+				ui.Text(c, "在「数据与配置」修改")
 			}
 			ui.Text(c, label)
 		})

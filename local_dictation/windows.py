@@ -250,11 +250,21 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             return True
         return False
 
+    def capture_key(key):
+        nonlocal detecting_hotkey
+        if (detecting_hotkey and settings_process is not None
+                and foreground_process_id() == settings_process.pid):
+            detecting_hotkey = False
+            events.put(("settings-key", key))
+            return True
+        return False
+
     def bind_hotkeys(keys):
         primary, correct, snippet = keys
         extra = {name: key for name, key in (("learn", correct), ("snippet", snippet)) if key}
         if has_trigger_settings:
-            return install_hotkey(primary, publish, extra, capture_side=capture_side)
+            return install_hotkey(primary, publish, extra, capture_side=capture_side,
+                                  capture_key=capture_key)
         return install_hotkey(primary, publish, extra)
 
     def apply_settings(settings, recognizer):
@@ -433,8 +443,8 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 return {"error": str(error)}
         if action == "save_hotkey":
             key = request.get("key")
-            if key not in {"MOUSE4", "MOUSE5", "F8", "right ctrl"}:
-                return {"error": "请选择 MOUSE4、MOUSE5、F8 或 right ctrl。"}
+            if key not in {"MOUSE4", "MOUSE5", "right ctrl", *(f"F{i}" for i in range(1, 13))}:
+                return {"error": "支持鼠标侧键 MOUSE4/MOUSE5、F1–F12 和 right ctrl。"}
             if key != binding[0]:
                 replacement = None
                 try:
@@ -468,7 +478,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 return {"error": str(error), "join_spaced_uppercase": personalization.join_spaced_uppercase}
         if action == "detect_hotkey":
             detecting_hotkey = bool(request.get("enabled"))
-            message = "请按一下鼠标侧键" if detecting_hotkey else "已取消侧键识别"
+            message = "请按支持的按键或鼠标侧键" if detecting_hotkey else "已取消按键识别"
             return {"detecting_hotkey": detecting_hotkey, "message": message}
         if action == "open_folder":
             try:
@@ -617,6 +627,16 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 tray_command()
                 continue
             if isinstance(event, tuple) and event[0] == "settings-side":
+                if settings_process is not None:
+                    try:
+                        settings_process.stdin.write(json.dumps({
+                            "action": "key_detected", "selected": event[1]
+                        }, ensure_ascii=False) + "\n")
+                        settings_process.stdin.flush()
+                    except OSError:
+                        pass
+                continue
+            if isinstance(event, tuple) and event[0] == "settings-key":
                 if settings_process is not None:
                     try:
                         settings_process.stdin.write(json.dumps({

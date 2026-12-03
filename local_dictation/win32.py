@@ -99,12 +99,13 @@ def _install_hook(kind, callback):
     return unhook
 
 
-def install_hotkey(name, publish, extra_hotkeys=None, *, capture_side=None):
+def install_hotkey(name, publish, extra_hotkeys=None, *, capture_side=None, capture_key=None):
     import keyboard
 
     mouse, ctrl, scans = {}, {}, {}
     held = {}
     captured = set()
+    captured_keys = set()
     for action, key in {"": name, **(extra_hotkeys or {})}.items():
         key = key.strip().lower()
         button = {"mouse4": 1, "xbutton1": 1, "mouse5": 2, "xbutton2": 2}.get(key)
@@ -138,6 +139,16 @@ def install_hotkey(name, publish, extra_hotkeys=None, *, capture_side=None):
         if code == 0 and message in (0x100, 0x101, 0x104, 0x105):
             event = c.cast(address, c.POINTER(_KeyboardEvent)).contents
             down = message in (0x100, 0x104)
+            if not down and event.vk in captured_keys:
+                captured_keys.discard(event.vk)
+                return 1
+            if down and event.vk in captured_keys:
+                return 1
+            key_name = (f"F{event.vk - 0x6F}" if 0x70 <= event.vk <= 0x7B
+                        else "right ctrl" if event.vk == 0xA3 else "")
+            if down and key_name and capture_key and capture_key(key_name):
+                captured_keys.add(event.vk)
+                return 1
             if not (event.flags & 0x10 and event.extra == _input_tag):
                 action = ctrl.get(event.vk, scans.get(event.scan or -event.vk))
                 if action is not None:
