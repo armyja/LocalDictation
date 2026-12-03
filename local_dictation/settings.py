@@ -36,6 +36,8 @@ final_punctuation = true
 number_style = "math"
 # 中文里被拆开的英文单字母：off 不动；known 只拼缩写表里的词（H T M L → HTML）；always 一律拼接。
 join_letters = "known"
+# true：把剩余空格分开的连续大写单字母也拼起来（X Y Z → XYZ）；false：只按上面的缩写表处理。
+join_spaced_uppercase = false
 # 追加进缩写表的词，例如 ["KVM", "GitHub"]。
 letter_words = []
 # true：把缩写表交给解码器，让它直接输出 HTML，而不是先拆成单字母再拼。
@@ -114,6 +116,23 @@ def save_hotkey(path, key):
         initialize_settings(path)
         document = tomlkit.parse(path.read_text(encoding="utf-8-sig"))
         document["hotkey"] = key
+        text = tomlkit.dumps(document)
+    _replace_settings(path, text)
+
+
+def save_boolean_setting(path, key, value):
+    if key != "join_spaced_uppercase" or not isinstance(value, bool):
+        raise ValueError("不支持的布尔设置")
+    if uses_json(path):
+        document = read_settings(path)
+        document[key] = value
+        text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    else:
+        import tomlkit
+
+        initialize_settings(path)
+        document = tomlkit.parse(path.read_text(encoding="utf-8-sig"))
+        document[key] = value
         text = tomlkit.dumps(document)
     _replace_settings(path, text)
 

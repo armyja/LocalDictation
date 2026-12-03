@@ -34,6 +34,7 @@ class Personalization:
         self.punctuation = self.data.get("final_punctuation", True)
         self.number_style = self._style()
         self.join_letters = self._joined_letters()
+        self.join_spaced_uppercase = self.data.get("join_spaced_uppercase", False)
         self.letter_words = self._terms("letter_words")
         self.letter_hotwords = self.data.get("letter_hotwords", True)
         self.selection_clipboard = self.data.get("selection_clipboard", True)
@@ -42,8 +43,8 @@ class Personalization:
         self.hotword_score = self.data.get("hotword_score", 1.5)
         if not all(isinstance(value, bool) for value in
                    (self.context_enabled, self.punctuation, self.selection_clipboard,
-                    self.letter_hotwords, self.learning_enabled)):
-            raise ValueError("context_hotwords、final_punctuation、selection_clipboard、letter_hotwords 和 learning_enabled 必须是布尔值")
+                    self.letter_hotwords, self.learning_enabled, self.join_spaced_uppercase)):
+            raise ValueError("相关开关设置必须是布尔值")
         if type(self.hotword_score) not in (int, float) or not 0.1 <= self.hotword_score <= 5:
             raise ValueError("'hotword_score' must be between 0.1 and 5")
         self.hotwords = self._terms("hotwords")
@@ -204,6 +205,8 @@ class Personalization:
             text = self.pattern.sub(replace, text)
         text = letters.join(text, self.join_letters, self.letter_words,
                             registered=self.abbreviations, final=final, on_join=on_match)
+        if self.join_spaced_uppercase:
+            text = letters.join_spaced_uppercase(text)
         if self.number_style != "off":
             text = numbers.to_arabic(text, self.number_style == "math")
         if self.punctuation:

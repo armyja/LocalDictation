@@ -21,7 +21,7 @@ from .edit_learning import correction_candidate
 from .lexicon_editor import LexiconEditor
 from .personalization import Personalization
 from .selection import Selection, read_selection
-from .settings import SettingsWatcher, initialize_settings, save_hotkey
+from .settings import SettingsWatcher, initialize_settings, save_boolean_setting, save_hotkey
 from .stability import StablePreview
 from .tail import BYTES_PER_MS, TailGate
 from .tray import TrayIcon
@@ -363,6 +363,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             initial = {
                 "selected": binding[0],
                 "page": page,
+                "join_spaced_uppercase": personalization.join_spaced_uppercase,
                 "groups": editor.groups(),
                 "candidate": ({"wrong": pending_correction[0], "right": pending_correction[1]}
                               if pending_correction else None),
@@ -448,6 +449,20 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                     replacement()
                     return {"error": str(error), "selected": binding[0]}
             return {"selected": key, "message": "听写键已保存"}
+        if action == "save_option":
+            key = request.get("key")
+            enabled = request.get("enabled")
+            if key != "join_spaced_uppercase" or not isinstance(enabled, bool):
+                return {"error": "无效的后处理选项", "join_spaced_uppercase": personalization.join_spaced_uppercase}
+            try:
+                save_boolean_setting(personalization.path, key, enabled)
+                updated = Personalization(personalization.path)
+                apply_settings(updated, engine)
+                watcher.previous = watcher.signature()
+                return {"join_spaced_uppercase": updated.join_spaced_uppercase,
+                        "message": "字母合并选项已保存并生效"}
+            except (OSError, ValueError) as error:
+                return {"error": str(error), "join_spaced_uppercase": personalization.join_spaced_uppercase}
         if action == "open_folder":
             try:
                 personalization.path.parent.mkdir(parents=True, exist_ok=True)

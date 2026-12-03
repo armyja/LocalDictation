@@ -29,6 +29,12 @@ CANONICAL = {word.casefold(): word for word in GLOSSARY} | MIXED
 SPELLED = re.compile(
     r"(?<![A-Za-z0-9_])[A-Za-z](?:[ \t]+[A-Za-z])+(?![A-Za-z0-9_]|[ \t]+[A-Za-z][0-9_])"
 )
+SPACED_UPPERCASE = re.compile(r"(?<![A-Za-z0-9_])[A-Z](?:[ \t]+[A-Z])+(?![A-Za-z0-9_]|[ \t]+[A-Za-z])")
+
+
+def join_spaced_uppercase(text):
+    """Join only runs of standalone uppercase letters separated by spaces."""
+    return SPACED_UPPERCASE.sub(lambda match: "".join(match[0].split()), text)
 
 
 def abbreviation_pair(original, replacement):

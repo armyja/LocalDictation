@@ -14,6 +14,7 @@ type settingsRequest struct {
 	Action    string         `json:"action"`
 	Page      string         `json:"page,omitempty"`
 	Key       string         `json:"key,omitempty"`
+	Enabled   bool           `json:"enabled,omitempty"`
 	Operation string         `json:"operation,omitempty"`
 	Request   lexiconRequest `json:"request,omitempty"`
 }
@@ -24,24 +25,26 @@ type correctionSuggestion struct {
 }
 
 type settingsUpdate struct {
-	Action     string                `json:"action"`
-	Selected   string                `json:"selected"`
-	Page       string                `json:"page"`
-	Groups     *[]wordGroup          `json:"groups"`
-	Candidate  *correctionSuggestion `json:"candidate"`
-	Message    string                `json:"message"`
-	Error      string                `json:"error"`
-	Dictionary *lexiconReply         `json:"dictionary"`
+	Action              string                `json:"action"`
+	Selected            string                `json:"selected"`
+	Page                string                `json:"page"`
+	Groups              *[]wordGroup          `json:"groups"`
+	Candidate           *correctionSuggestion `json:"candidate"`
+	Message             string                `json:"message"`
+	Error               string                `json:"error"`
+	Dictionary          *lexiconReply         `json:"dictionary"`
+	JoinSpacedUppercase *bool                 `json:"join_spaced_uppercase"`
 }
 
 type settingsWindow struct {
-	page        string
-	selected    string
-	message     string
-	busy        bool
-	confirmUndo bool
-	candidate   *correctionSuggestion
-	dictionary  lexiconWindow
+	page                string
+	selected            string
+	joinSpacedUppercase bool
+	message             string
+	busy                bool
+	confirmUndo         bool
+	candidate           *correctionSuggestion
+	dictionary          lexiconWindow
 }
 
 func runSettings() error {
@@ -56,7 +59,8 @@ func runSettings() error {
 	}
 	view := &settingsWindow{
 		page: initial.Page, selected: initial.Selected, candidate: initial.Candidate,
-		dictionary: lexiconWindow{groups: valueOrEmpty(initial.Groups), message: initial.Error},
+		joinSpacedUppercase: initial.JoinSpacedUppercase != nil && *initial.JoinSpacedUppercase,
+		dictionary:          lexiconWindow{groups: valueOrEmpty(initial.Groups), message: initial.Error},
 	}
 	if view.page == "" {
 		view.page = "keys"
@@ -121,6 +125,9 @@ func (v *settingsWindow) receive(update settingsUpdate) {
 	}
 	if update.Selected != "" {
 		v.selected = update.Selected
+	}
+	if update.JoinSpacedUppercase != nil {
+		v.joinSpacedUppercase = *update.JoinSpacedUppercase
 	}
 	if update.Page != "" {
 		v.page = update.Page
@@ -195,6 +202,10 @@ func (v *settingsWindow) renderKeys(c *ui.Context) {
 	})
 	ui.Text(c, "也可以按一下 MOUSE4 或 MOUSE5 让程序识别侧键。")
 	ui.Text(c, "识别和词库处理都在本机完成。")
+	if ui.Checkbox(c, &v.joinSpacedUppercase, "合并空格分开的连续大写字母（X Y Z → XYZ）").Disabled(v.busy).Changed() {
+		v.send(settingsRequest{Action: "save_option", Key: "join_spaced_uppercase", Enabled: v.joinSpacedUppercase})
+	}
+	ui.Text(c, "只合并单独分隔的大写字母；普通单词和小写字母不会改动。")
 	if ui.Button(c.Key("save-hotkey"), "保存听写键").Disabled(v.busy).Clicked() {
 		v.send(settingsRequest{Action: "save_hotkey", Key: v.selected})
 	}

@@ -26,6 +26,7 @@ notepad.exe $settings
 | `hotword_score` | 加权强度，默认 `1.5`，可设 `0.1` 到 `5`。提高时应复测常用同音词是否被误识别。 |
 | `final_punctuation` | 默认开启。预览和定稿统一处理中文标点旁的多余空格，定稿时给中文结尾补句号。可关闭。 |
 | `join_letters` / `letter_words` / `letter_hotwords` | 中文里被拆开的英文单字母（`H T M L`）按缩写表拼回去，缩写表同时作为解码热词。规则与例子见 [英文缩写](english-letters.md)。 |
+| `join_spaced_uppercase` | 默认关闭。开启后将其余空格分开的连续大写字母拼接，例如 `X Y Z` → `XYZ`；小写或混合大小写不改。Windows 设置窗口的「听写键」页可直接切换。 |
 | `number_style` | 数字转写档位：`off` 保留汉字，`arabic` 转数字、百分比、地址和日期，`math`（默认）再把算式里的运算词换成符号。规则与例子见 [数字与算式转写](numbers.md)。 |
 | `short_hold_ms` / `tail_grace_ms` | 低于 `short_hold_ms`（默认 `1500` 毫秒）的按住算短句，松手后会继续采音最多 `tail_grace_ms`（默认 `800`）毫秒，检测到安静会提前结束。长句只等 `160` 毫秒取回设备已录下的帧。见 [Windows 听写交互](windows-dictation.md)。 |
 | `snippets` | 口令到模板的映射。只有专用热键录音允许触发，使用去标点和空格后的完整口令匹配。未命中不写入。多行模板适用于接受换行文本的控件。 |
