@@ -55,14 +55,18 @@ local function endpointProfiles()
 end
 
 local function profileOption(profile)
-  return profile.name .. " — " .. profile.url
+  -- Keep the selected setting itself as a URL: CyIME extracts and grants the
+  -- configured host only when a config value starts with http:// or https://.
+  return profile.url
 end
 
 local function baseUrl()
   local selected = trim(host.config.get(KEY_ACTIVE_SERVER) or "")
   local profiles = endpointProfiles()
   for _, profile in ipairs(profiles) do
-    if selected == profileOption(profile) then return profile.url end
+    if selected == profileOption(profile) or selected == (profile.name .. " — " .. profile.url) then
+      return profile.url
+    end
   end
   if #profiles > 0 then return profiles[1].url end
   return trim(host.config.get(KEY_SERVER_URL) or ""):gsub("/+$", "")
@@ -90,12 +94,17 @@ end
 function plugin.getSettingsSchema()
   local profiles = endpointProfiles()
   local initialSelection = profiles[1] and profileOption(profiles[1]) or ""
+  local optionLabels = {}
+  for _, profile in ipairs(profiles) do
+    optionLabels[profile.url] = profile.name .. " — " .. profile.url
+  end
   return {
     {
       type = "select",
       key = KEY_ACTIVE_SERVER,
       label = "当前使用的服务端",
       defaultValue = initialSelection,
+      optionLabels = optionLabels,
       helpText = "在家用局域网地址，外出时切换到 VPN 地址；下方可添加或管理地址。",
       required = true,
     },
