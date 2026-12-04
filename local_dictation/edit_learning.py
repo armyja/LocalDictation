@@ -13,7 +13,13 @@ _PARTICLE_EDGE = frozenset("的得地着了过吗呢吧啊呀哦嗯嘛")
 _FUNCTION_CHARS = _PARTICLE_EDGE | frozenset(
     "我你他它她这那在再也都是有和与及或把被将从向为就才又却之其此每各该谁啥怎哪么还并即若虽但而因故且既"
 )
-_BOUNDARY_HAN = _FUNCTION_CHARS | frozenset("说打去来有没不很也都要会能想看听做给用未无")
+_BOUNDARY_HAN = _FUNCTION_CHARS | frozenset(
+    "说打去来有没不很也都要会能想看听做给用未无写请跟个份条种件次位真"
+)
+_TITLE_SUFFIXES = frozenset({"老师", "先生", "女士", "教授", "医生"})
+_COMMON_WORD_FREQ = 100
+_JIEBA_MODULE = None
+_JIEBA_CHECKED = False
 _LATIN_TERM = re.compile(r"[A-Za-z][A-Za-z0-9.+-]{1,23}")
 _PUNCT_SPACE = re.compile(r"[\s\.,!?;:\"'`~\-—_()（）【】\[\]{}<>《》、。，！？；：“”‘’]+")
 _TRANSCRIPT_ALIASES = {"瑞迪斯": "redis", "瑞迪思": "redis"}
@@ -214,8 +220,68 @@ def extract_teacher_safe_corrections(
     return results
 
 
+def _get_jieba():
+    """Lazy-load optional jieba tokenizer once without slowing CLI startup."""
+    global _JIEBA_MODULE, _JIEBA_CHECKED
+    if not _JIEBA_CHECKED:
+        _JIEBA_CHECKED = True
+        try:
+            import jieba
+
+            jieba.initialize()
+            _JIEBA_MODULE = jieba
+        except ImportError:
+            _JIEBA_MODULE = None
+    return _JIEBA_MODULE
+
+
+def _can_merge_neighbor(jb, tok: str, cur_len: int, *, side: str) -> bool:
+    """Exclude common independent words while merging OOV/name fragments."""
+    if not tok or not _HAN.fullmatch(tok):
+        return False
+    if len(tok) == 1:
+        return tok not in _BOUNDARY_HAN
+    if side == "right" and tok in _TITLE_SUFFIXES and cur_len <= 4:
+        return True
+    freq = jb.dt.FREQ.get(tok)
+    if freq is not None and freq >= _COMMON_WORD_FREQ:
+        return False
+    if len(tok) >= 3 and cur_len >= 3:
+        return False
+    if tok[0] in _BOUNDARY_HAN or tok[-1] in _BOUNDARY_HAN:
+        return False
+    return True
+
+
 def _expand_span_in_sentence(clean_v: str, start: int, end: int, replacement: str, *, max_len: int = 8) -> tuple[str, str]:
-    """Expand a matched span with adjacent content Han characters up to max_len."""
+    """Narrow edit scope by excluding clear segmented words while keeping OOV/name fragments."""
+    jb = _get_jieba()
+    if jb is not None:
+        tokens = list(jb.tokenize(clean_v, HMM=True))
+        hit_indices = [idx for idx, (_, s, e) in enumerate(tokens) if s < end and e > start]
+        if hit_indices:
+            tok_l = hit_indices[0]
+            tok_r = hit_indices[-1]
+            left, right = tokens[tok_l][1], tokens[tok_r][2]
+            while left < start and clean_v[left] in _BOUNDARY_HAN:
+                left += 1
+            while right > end and clean_v[right - 1] in _BOUNDARY_HAN:
+                right -= 1
+            if all(_HAN.fullmatch(tokens[i][0]) for i in range(tok_l, tok_r + 1)):
+                while tok_l > 0:
+                    prev_tok, prev_s, _ = tokens[tok_l - 1]
+                    if (right - prev_s) > max_len or not _can_merge_neighbor(jb, prev_tok, right - left, side="left"):
+                        break
+                    tok_l -= 1
+                    left = prev_s
+                while tok_r + 1 < len(tokens):
+                    next_tok, _, next_e = tokens[tok_r + 1]
+                    if (next_e - left) > max_len or not _can_merge_neighbor(jb, next_tok, right - left, side="right"):
+                        break
+                    tok_r += 1
+                    right = next_e
+                return clean_v[left:right], clean_v[left:start] + replacement + clean_v[end:right]
+
     left = start
     while left > 0 and (end - left + 1) <= max_len:
         ch = clean_v[left - 1]
@@ -294,7 +360,7 @@ def infer_commit_correction(
                 continue
             if _min_syllable_similarity(span, clean_c) >= min_sim:
                 wrong_p, right_p = _expand_span_in_sentence(clean_v, i, i + n, clean_c)
-                if len(right_p) <= 10 and wrong_p != right_p and (n > 1 or len(right_p) >= 3):
+                if len(right_p) <= 10 and wrong_p != right_p and len(right_p) >= 2:
                     return wrong_p, right_p
                 if n > 1:
                     return span, clean_c

@@ -101,6 +101,22 @@ class EditLearningTests(unittest.TestCase):
             ("干饭三剑客", "干饭三健客"),
         )
         self.assertEqual(
+            infer_commit_correction("说过干饭三剑客的视频。", "健"),
+            ("干饭三剑客", "干饭三健客"),
+        )
+        self.assertEqual(
+            infer_commit_correction("你需要写一份转侧文档。", "测"),
+            ("转侧", "转测"),
+        )
+        self.assertEqual(
+            infer_commit_correction("这个需求转侧了没有？", "测"),
+            ("转侧", "转测"),
+        )
+        self.assertEqual(
+            infer_commit_correction("韦玉帅马海荣帮忙看一下。", "蓉"),
+            ("马海荣", "马海蓉"),
+        )
+        self.assertEqual(
             infer_commit_correction("使用瑞迪斯。", "Redis"),
             ("瑞迪斯", "Redis"),
         )
