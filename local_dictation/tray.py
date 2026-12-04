@@ -3,6 +3,7 @@
 import ctypes as c
 from ctypes import wintypes as w
 
+from .tray_visual import icon_resource, tray_is_listening
 from .win32 import kernel32, user32
 
 
@@ -33,6 +34,10 @@ user32.CallWindowProcW.restype = w.LPARAM
 user32.RegisterWindowMessageW.argtypes = (w.LPCWSTR,)
 user32.LoadIconW.argtypes = (w.HINSTANCE, c.c_void_p)
 user32.LoadIconW.restype = w.HICON
+user32.CreateIconFromResourceEx.argtypes = (c.c_void_p, w.DWORD, w.BOOL, w.DWORD,
+                                            c.c_int, c.c_int, w.UINT)
+user32.CreateIconFromResourceEx.restype = w.HICON
+user32.DestroyIcon.argtypes = (w.HICON,)
 user32.CreatePopupMenu.restype = w.HMENU
 user32.DestroyMenu.argtypes = (w.HMENU,)
 user32.AppendMenuW.argtypes = (w.HMENU, w.UINT, c.c_size_t, w.LPCWSTR)
@@ -45,9 +50,20 @@ user32.PostMessageW.argtypes = (w.HWND, w.UINT, w.WPARAM, w.LPARAM)
 class TrayIcon:
     def __init__(self, publish):
         self.publish = publish
+        self.idle_icon = self._create_icon(False)
+        self.listening_icon = self._create_icon(True)
+        if not self.idle_icon or not self.listening_icon:
+            if self.idle_icon:
+                user32.DestroyIcon(self.idle_icon)
+            if self.listening_icon:
+                user32.DestroyIcon(self.listening_icon)
+            raise c.WinError(c.get_last_error())
+        self.listening = False
         self.window = user32.CreateWindowExW(0, "STATIC", "LocalDictation Tray", 0x80000000,
                                               0, 0, 0, 0, None, None, kernel32.GetModuleHandleW(None), None)
         if not self.window:
+            user32.DestroyIcon(self.idle_icon)
+            user32.DestroyIcon(self.listening_icon)
             raise c.WinError(c.get_last_error())
         self.taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
         self.modern_callbacks = False
@@ -55,10 +71,17 @@ class TrayIcon:
         self.previous_proc = user32.SetWindowLongPtrW(self.window, -4, c.cast(self.callback, c.c_void_p))
         self.data = _NotifyIcon(size=c.sizeof(_NotifyIcon), window=self.window, identifier=1,
                                 flags=0x87, callback=_notify_message,
-                                icon=user32.LoadIconW(None, 32512), tip="LocalDictation")
+                                icon=self.idle_icon, tip="LocalDictation")
         if not self.previous_proc or not self._add():
             self.close()
             raise RuntimeError("无法创建 LocalDictation 托盘图标")
+
+    @staticmethod
+    def _create_icon(listening):
+        resource = icon_resource(listening)
+        buffer = c.create_string_buffer(resource)
+        return user32.CreateIconFromResourceEx(c.cast(buffer, c.c_void_p), len(resource), True,
+                                                0x00030000, 32, 32, 0)
 
     def _add(self):
         if not _notify(0, c.byref(self.data)):  # NIM_ADD
@@ -80,6 +103,10 @@ class TrayIcon:
 
     def status(self, text):
         self.data.tip = ("LocalDictation · " + text)[:63]
+        listening = tray_is_listening(text)
+        if listening != self.listening:
+            self.listening = listening
+            self.data.icon = self.listening_icon if listening else self.idle_icon
         _notify(1, c.byref(self.data))  # NIM_MODIFY
 
     def menu(self, status):
@@ -107,3 +134,9 @@ class TrayIcon:
                 user32.SetWindowLongPtrW(self.window, -4, self.previous_proc)
             user32.DestroyWindow(self.window)
             self.window = None
+            if self.idle_icon:
+                user32.DestroyIcon(self.idle_icon)
+                self.idle_icon = None
+            if self.listening_icon:
+                user32.DestroyIcon(self.listening_icon)
+                self.listening_icon = None
