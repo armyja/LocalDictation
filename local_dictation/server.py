@@ -671,12 +671,52 @@ class GatewayRuntime:
                 "doubao_text": "",
                 "doubao_status": "empty",
                 "candidates": [],
+                "learned_from_field_edit": None,
             }
+
+        recent_voice = str(payload.get("recent_voice") or "").strip()
+        app_id = str(payload.get("app_id") or "cyime-android").strip()
 
         db_path, audio_root = self._utterance_paths()
         matched, match_status = self._find_matching_utterance(
             db_path, original, utterance_id=utterance_id
         )
+        learned_from_field_edit = None
+        if matched is None:
+            probe_texts = [recent_voice] if recent_voice else []
+            cutoff_ns = time_ns() - 45 * 1_000_000_000
+            for item in utterances.list_utterances(db_path, limit=3):
+                if int(item.get("created_at", 0) or 0) < cutoff_ns:
+                    continue
+                if app_id and item.get("app_id") not in ("", app_id):
+                    continue
+                txt = (item.get("final_text") or item.get("raw_text") or "").strip()
+                if txt and txt not in probe_texts:
+                    probe_texts.append(txt)
+            with self._lock:
+                self._reload_if_needed()
+                if self.profile.learning_enabled and not lexicon.is_app_history_disabled(
+                    self.profile.lexicon_path, app_id
+                ):
+                    for voice_text in probe_texts:
+                        inferred = edit_learning.infer_commit_correction(
+                            voice_text, original, self.profile.pronunciations
+                        )
+                        if inferred is not None:
+                            wrong, right = inferred
+                            try:
+                                self.profile.remember_hotword(
+                                    right,
+                                    alias=wrong,
+                                    app_id=app_id,
+                                    source="cyime-field-edit",
+                                    original_text=voice_text,
+                                    revised_text=original,
+                                )
+                                learned_from_field_edit = {"alias": wrong, "term": right}
+                            except ValueError:
+                                pass
+                            break
         matched_id = matched["id"] if matched else ""
         teacher_text = (matched.get("teacher_text") or "").strip() if matched else ""
         doubao_status = "ambiguous" if match_status == "ambiguous" else "none"
@@ -796,7 +836,61 @@ class GatewayRuntime:
             "doubao_text": teacher_text,
             "doubao_status": doubao_status,
             "candidates": candidates[:8],
+            "learned_from_field_edit": learned_from_field_edit,
         }
+
+    def observe_commit(self, payload: dict) -> dict:
+        """Observe a recent keyboard commit and silently learn candidate hotwords if it amends voice input."""
+        if not isinstance(payload, dict):
+            raise ValueError("Observe payload must be a JSON object.")
+        committed = str(payload.get("committed_text") or "").strip()
+        previous = str(payload.get("previous_text") or "").strip()
+        app_id = str(payload.get("app_id") or "").strip()
+        if not committed:
+            return {"ok": True, "learned_hotword": None}
+
+        db_path, _ = self._utterance_paths()
+        candidates_voice = [previous] if previous and previous != committed else []
+        cutoff_ns = time_ns() - 45 * 1_000_000_000
+        for item in utterances.list_utterances(db_path, limit=3):
+            if int(item.get("created_at", 0) or 0) < cutoff_ns:
+                continue
+            if app_id and item.get("app_id") not in ("", app_id):
+                continue
+            text = (item.get("final_text") or item.get("raw_text") or "").strip()
+            if text and text != committed and text not in candidates_voice:
+                candidates_voice.append(text)
+
+        with self._lock:
+            self._reload_if_needed()
+            if not self.profile.learning_enabled or lexicon.is_app_history_disabled(
+                self.profile.lexicon_path, app_id
+            ):
+                return {"ok": True, "learned_hotword": None}
+            for voice_text in candidates_voice:
+                inferred = edit_learning.infer_commit_correction(
+                    voice_text, committed, self.profile.pronunciations
+                )
+                if inferred is None:
+                    continue
+                wrong, right = inferred
+                try:
+                    self.profile.remember_hotword(
+                        right,
+                        alias=wrong,
+                        app_id=app_id,
+                        source="cyime-commit-watch",
+                        original_text=voice_text,
+                        revised_text=committed,
+                    )
+                    return {
+                        "ok": True,
+                        "learned_hotword": {"alias": wrong, "term": right},
+                        "voice_text": voice_text,
+                    }
+                except ValueError:
+                    continue
+        return {"ok": True, "learned_hotword": None}
 
     def get_lexicon(self) -> dict:
         with self._lock:
@@ -1297,6 +1391,8 @@ document.getElementById('download').addEventListener('submit', async (event) => 
                     self._send_json(200, runtime.ai_correct(payload))
                 elif path == "/v1/instant-candidates":
                     self._send_json(200, runtime.instant_candidates(payload))
+                elif path == "/v1/observe-commit":
+                    self._send_json(200, runtime.observe_commit(payload))
                 elif path == "/v1/lexicon/forget":
                     self._send_json(200, runtime.forget_term(payload))
                 elif path == "/v1/lexicon/rebuild":

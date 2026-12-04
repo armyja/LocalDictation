@@ -1,7 +1,8 @@
 import unittest
 
 from local_dictation.edit_learning import (correction_candidate, extract_teacher_hotwords,
-                                           extract_teacher_safe_corrections)
+                                           extract_teacher_safe_corrections,
+                                           infer_commit_correction)
 from local_dictation.lexicon import pronunciation_index
 
 
@@ -80,3 +81,25 @@ class EditLearningTests(unittest.TestCase):
         ):
             with self.subTest(baseline=baseline):
                 self.assertEqual(extract_teacher_safe_corrections(baseline, teacher), [])
+
+    def test_infer_commit_correction_matches_retyped_and_edited_phrases(self):
+        self.assertEqual(
+            infer_commit_correction("干饭三剑客。", "干饭三健客。"),
+            ("干饭三剑客", "干饭三健客"),
+        )
+        self.assertEqual(
+            infer_commit_correction("我说干饭三剑客。", "健客"),
+            ("干饭三剑客", "干饭三健客"),
+        )
+        self.assertEqual(
+            infer_commit_correction("使用瑞迪斯。", "Redis"),
+            ("瑞迪斯", "Redis"),
+        )
+        for voice, commit in (
+            ("下午三点开会", "四点"),
+            ("今天天气很好", "去吃饭"),
+            ("干饭三剑客", "健"),
+            ("干饭三剑客", "三剑客"),
+        ):
+            with self.subTest(voice=voice, commit=commit):
+                self.assertIsNone(infer_commit_correction(voice, commit))

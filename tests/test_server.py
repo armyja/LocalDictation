@@ -430,11 +430,45 @@ class GatewayServerTests(unittest.TestCase):
         sock.recv(4096)
         self.assertIn("FastAPI", self.provider.seen_hotwords)
 
+    def test_observe_commit_and_field_edit_learn_candidate_without_auto_replacement(self):
+        self.provider.transcript_text = "干饭三剑客"
+        self.runtime.transcribe_wav(
+            encode_wav_bytes(b"\x01\x00" * 800),
+            app_id="cyime-android",
+        )
+        status, obs = self._request(
+            "POST",
+            "/v1/observe-commit",
+            body=json.dumps({
+                "committed_text": "健客",
+                "app_id": "cyime-android",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(obs["learned_hotword"], {"alias": "干饭三剑客", "term": "干饭三健客"})
+        self.assertIn("干饭三健客", self.runtime.profile.learned_hotwords)
+        self.assertNotIn("干饭三剑客", self.runtime.profile.learned)
+
+        # Subsequent instant-candidates query surfaces the learned candidate for the wrong utterance.
+        _, cand = self._request(
+            "POST",
+            "/v1/instant-candidates",
+            body=json.dumps({
+                "text": "干饭三剑客。",
+                "app_id": "cyime-android",
+                "run_doubao": False,
+                "run_wiki": False,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertTrue(any(item["right"] == "干饭三健客" for item in cand["candidates"]))
+
     def test_cyime_plugin_packager_produces_valid_xipk_archives(self):
         repo_root = Path(__file__).resolve().parent.parent
         archives = build_plugins(repo_root)
         names = {path.name for path in archives}
-        self.assertIn("local-dictation-tool-0.5.1.xipk", names)
+        self.assertIn("local-dictation-tool-0.5.2.xipk", names)
         self.assertIn("local-dictation-asr-0.3.3.xipk", names)
         for archive in archives:
             with zipfile.ZipFile(archive, "r") as zf:

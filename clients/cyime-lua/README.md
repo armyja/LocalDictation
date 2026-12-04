@@ -26,6 +26,6 @@ python3 scripts/build_cyime_plugins.py
 当前清单要求 CyIME `1.15.101` 或更新版本。输出到 `dist/cyime-plugins/`，文件名随各插件的 `manifest.yaml` 版本变化，当前是：
 
 - `local-dictation-asr-0.3.3.xipk`
-- `local-dictation-tool-0.5.1.xipk`
+- `local-dictation-tool-0.5.2.xipk`
 
 在 CyIME 的插件管理中导入所需的文件。

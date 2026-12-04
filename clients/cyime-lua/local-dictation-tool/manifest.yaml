@@ -2,7 +2,7 @@ id: com.localdictation.cyime.correction_tool
 name: LocalDictation 纠错助手
 icon: "改"
 description: 连接自建 LocalDictation 服务端：定稿后根据本地拼音词库提供候选；默认只改本次，可切换为改正并记住。
-version: 0.5.1
+version: 0.5.2
 type: tool
 activation: multi
 entry: main.lua

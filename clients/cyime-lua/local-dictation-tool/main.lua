@@ -12,6 +12,8 @@ local QUICK_TIMEOUT_MS = 4000
 
 local lastCommitted = ""
 local recentCommitted = {}
+local shortBuffer = ""
+local shortBufferAt = 0
 local originalText = ""
 local revisedText = ""
 local lastFetchedKey = ""
@@ -187,6 +189,14 @@ local function shortLabel(text, maxRunes)
   return text
 end
 
+local function runeCount(text)
+  local count = 0
+  for _ in text:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+    count = count + 1
+  end
+  return count
+end
+
 function plugin.onPluginEvent(eventType, payload)
   if eventType == "text_committed" and type(payload) == "table" then
     if payload.is_paste then
@@ -194,8 +204,35 @@ function plugin.onPluginEvent(eventType, payload)
     end
     local committed = trim(payload.committed_text or "")
     if committed ~= "" then
+      local previous = lastCommitted
       lastCommitted = committed
       pushRecentCommitted(committed)
+
+      local now = os.time()
+      local observeTarget = committed
+      if runeCount(committed) == 1 then
+        if now - shortBufferAt <= 4 and shortBuffer ~= "" then
+          shortBuffer = shortBuffer .. committed
+        else
+          shortBuffer = committed
+        end
+        shortBufferAt = now
+        if runeCount(shortBuffer) < 2 or runeCount(shortBuffer) > 12 then
+          return
+        end
+        observeTarget = shortBuffer
+      else
+        shortBuffer = ""
+        shortBufferAt = 0
+      end
+
+      if baseUrl() ~= "" and runeCount(observeTarget) >= 2 and runeCount(observeTarget) <= 24 then
+        pcall(postJson, "/v1/observe-commit", {
+          committed_text = observeTarget,
+          previous_text = previous,
+          app_id = "cyime-android",
+        }, 1200)
+      end
     end
   end
 end
@@ -210,6 +247,8 @@ local function fetchInstantCandidates()
   local data, err = postJson("/v1/instant-candidates", {
     text = target,
     context = lastCommitted ~= target and lastCommitted or "",
+    recent_voice = lastCommitted ~= target and lastCommitted or "",
+    app_id = "cyime-android",
     utterance_id = matchedUtteranceId,
     run_doubao = false,
     run_wiki = false,
@@ -236,7 +275,10 @@ local function fetchInstantCandidates()
     end
   end
 
-  if #candidates > 0 then
+  if type(data.learned_from_field_edit) == "table" and trim(data.learned_from_field_edit.term or "") ~= "" then
+    notice = "已从你的修改学入候选：" .. trim(data.learned_from_field_edit.alias or "") ..
+      " → " .. trim(data.learned_from_field_edit.term or "")
+  elseif #candidates > 0 then
     local top = candidates[1]
     if top.wrong ~= "" and top.right ~= "" then
       notice = top.reason .. "：" .. top.wrong .. " → " .. top.right ..

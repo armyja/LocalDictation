@@ -13,6 +13,7 @@ _PARTICLE_EDGE = frozenset("的得地着了过吗呢吧啊呀哦嗯嘛")
 _FUNCTION_CHARS = _PARTICLE_EDGE | frozenset(
     "我你他它她这那在再也都是有和与及或把被将从向为就才又却之其此每各该谁啥怎哪么还并即若虽但而因故且既"
 )
+_BOUNDARY_HAN = _FUNCTION_CHARS | frozenset("说打去来有没不很也都要会能想看听做给用未无")
 _LATIN_TERM = re.compile(r"[A-Za-z][A-Za-z0-9.+-]{1,23}")
 _PUNCT_SPACE = re.compile(r"[\s\.,!?;:\"'`~\-—_()（）【】\[\]{}<>《》、。，！？；：“”‘’]+")
 _TRANSCRIPT_ALIASES = {"瑞迪斯": "redis", "瑞迪思": "redis"}
@@ -211,3 +212,82 @@ def extract_teacher_safe_corrections(
             seen.add(cand_wrong)
             results.append((cand_wrong, cand_right))
     return results
+
+
+def _expand_span_in_sentence(clean_v: str, start: int, end: int, replacement: str, *, max_len: int = 8) -> tuple[str, str]:
+    """Expand a matched span with adjacent content Han characters up to max_len."""
+    left = start
+    while left > 0 and (end - left + 1) <= max_len:
+        ch = clean_v[left - 1]
+        if not _HAN.fullmatch(ch) or ch in _BOUNDARY_HAN:
+            break
+        left -= 1
+    right = end
+    while right < len(clean_v) and (right - left + 1) <= max_len:
+        ch = clean_v[right]
+        if not _HAN.fullmatch(ch) or ch in _BOUNDARY_HAN:
+            break
+        right += 1
+    return clean_v[left:right], clean_v[left:start] + replacement + clean_v[end:right]
+
+
+def infer_commit_correction(
+    voice_text: str,
+    committed_text: str,
+    known_pronunciations: dict | None = None,
+) -> tuple[str, str] | None:
+    """Infer a safe phonetic correction when a short keyboard commit amends a recent voice utterance."""
+    clean_v = _PUNCT_SPACE.sub("", voice_text or "")
+    clean_c = _PUNCT_SPACE.sub("", committed_text or "")
+    if not clean_v or not clean_c or len(clean_c) < 2 or len(clean_c) > 24:
+        return None
+    if clean_c in clean_v:
+        return None
+
+    # 1. Whole/edited field comparison (e.g. "干饭三剑客" -> "干饭三健客")
+    cand = correction_candidate(clean_v, clean_c, known_pronunciations or {})
+    if cand is not None:
+        wrong, right = cand
+        if _HAN.fullmatch(wrong) and _HAN.fullmatch(right) and len(right) <= 4:
+            prefix = len(commonprefix((clean_v, clean_c)))
+            tail = len(commonprefix((clean_v[prefix:][::-1], clean_c[prefix:][::-1])))
+            wrong_end = len(clean_v) - tail
+            if wrong_end > prefix:
+                wrong, right = _expand_span_in_sentence(clean_v, prefix, wrong_end, right)
+        if len(right) >= 2 and wrong != right:
+            return wrong, right
+
+    # 2. Sub-phrase re-typing (e.g. voice "干饭三剑客", committed "健客" / "三健客")
+    if _HAN.fullmatch(clean_c) and 2 <= len(clean_c) <= 8:
+        if clean_c[0] in _FUNCTION_CHARS or clean_c[-1] in _FUNCTION_CHARS:
+            return None
+        n = len(clean_c)
+        for i in range(len(clean_v) - n, -1, -1):
+            span = clean_v[i : i + n]
+            if span == clean_c or not _HAN.fullmatch(span):
+                continue
+            if span[0] in _FUNCTION_CHARS or span[-1] in _FUNCTION_CHARS:
+                continue
+            if any(_MEANING_WORDS.search(a + b) for a, b in zip(span, clean_c) if a != b):
+                continue
+            if _min_syllable_similarity(span, clean_c) >= 0.75:
+                wrong_p, right_p = _expand_span_in_sentence(clean_v, i, i + n, clean_c)
+                if len(right_p) <= 10 and wrong_p != right_p:
+                    return wrong_p, right_p
+                return span, clean_c
+
+    # 3. English term re-typing over a Han phonetic span (e.g. "用瑞迪斯" + "Redis")
+    if _LATIN_TERM.fullmatch(clean_c):
+        from .phonetic import PhoneticIndex
+
+        probe = PhoneticIndex(extra_terms=(clean_c,))
+        for n in range(min(6, len(clean_v)), 1, -1):
+            for i in range(len(clean_v) - n, -1, -1):
+                span = clean_v[i : i + n]
+                if not _HAN.fullmatch(span):
+                    continue
+                if span[0] in _FUNCTION_CHARS or span[-1] in _FUNCTION_CHARS:
+                    continue
+                if probe.suggest_for_word(span, min_score=0.72, limit=1):
+                    return span, clean_c
+    return None
