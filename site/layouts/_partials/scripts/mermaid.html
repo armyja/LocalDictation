@@ -1,0 +1,5 @@
+{{- /* Preload Mermaid once the page actually has diagrams so mobile readers don't stare at raw source. */ -}}
+{{- $mermaid := resources.Get "third_party/mermaid/mermaid.min.js" -}}
+{{- if hugo.IsProduction }}{{ $mermaid = $mermaid | fingerprint }}{{ end -}}
+<link rel="preload" as="script" href="{{ $mermaid.RelPermalink }}"{{ with $mermaid.Data.Integrity }} integrity="{{ . }}" crossorigin="anonymous"{{ end }}>
+<script type="application/json" data-td-mermaid-config>{{ dict "src" $mermaid.RelPermalink "integrity" ($mermaid.Data.Integrity | default "") | jsonify | safeJS }}</script>
