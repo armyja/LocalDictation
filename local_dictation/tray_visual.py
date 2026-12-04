@@ -11,7 +11,13 @@ _SCALE = 4
 
 def tray_is_listening(text: str) -> bool:
     """Whether the current user-facing state means the microphone is capturing audio."""
-    return text.startswith(("正在听写", "正在重说", "正在听取模板口令", "上一句正在定稿 · 已开始收音"))
+    return text.startswith((
+        "正在听写",
+        "正在重说",
+        "正在听取模板口令",
+        "上一句正在定稿 · 已开始收音",
+        "松手太快，正在补录尾音",
+    ))
 
 
 def _icon_pixels(listening: bool) -> bytes:

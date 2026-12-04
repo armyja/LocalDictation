@@ -11,6 +11,7 @@ class TrayVisualTests(unittest.TestCase):
             "正在重说 · 松手确认",
             "正在听取模板口令",
             "上一句正在定稿 · 已开始收音下一句",
+            "松手太快，正在补录尾音",
         ):
             with self.subTest(text=text):
                 self.assertTrue(tray_is_listening(text))
