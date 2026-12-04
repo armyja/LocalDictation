@@ -2,7 +2,7 @@ name: Deploy OINK Docs to GitHub Pages
 
 on:
   push:
-    branches: [main, mouse-first]
+    branches: [main]
     paths:
       - "docs/**"
       - "clients/cyime-lua/README.md"
