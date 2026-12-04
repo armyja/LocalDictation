@@ -28,6 +28,13 @@ func main() {
 		}
 		return
 	}
+	if os.Args[1] == "--correction" {
+		if err := runCorrection(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	selected := os.Args[1]
 	saved := ""
 	mygo.App.WhenReady(func() {

@@ -16,6 +16,7 @@ from time import monotonic
 
 from . import lexicon_transfer
 from .core import Dictation, SAMPLE_RATE, Transcript
+from .correction_bar import CorrectionSession, build_correction_init
 from .correction_dialog import CorrectionDialog
 from .edit_learning import correction_candidate
 from .lexicon_editor import LexiconEditor
@@ -208,6 +209,8 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
     unhook = None
     binding = None
     settings_process = None
+    correction_process = None
+    correction_session = None
     detecting_hotkey = False
     detecting_hotkey_target = "dictation"
     gui_dir = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
@@ -274,13 +277,31 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             return True
         return False
 
+    def capture_correction(vk):
+        if correction_process is None or correction_session is None or correction_session.activated:
+            return False
+        if focused_target() != correction_session.selection.target:
+            return False
+        if 0x31 <= vk <= 0x35:
+            events.put(("correction-digit", vk - 0x30))
+            return True
+        if 0x61 <= vk <= 0x65:
+            events.put(("correction-digit", vk - 0x60))
+            return True
+        if vk == 0x1B:  # VK_ESCAPE
+            events.put(("correction-escape",))
+            return True
+        if vk not in (0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5):
+            events.put(("correction-escape",))
+        return False
+
     def bind_hotkeys(keys):
         primary, correct, snippet = keys
         extra = {name: key for name, key in (("learn", correct), ("snippet", snippet)) if key}
         if has_trigger_settings:
             return install_hotkey(primary, publish, extra, capture_side=capture_side,
-                                  capture_key=capture_key)
-        return install_hotkey(primary, publish, extra)
+                                  capture_key=capture_key, capture_correction=capture_correction)
+        return install_hotkey(primary, publish, extra, capture_correction=capture_correction)
 
     def apply_settings(settings, recognizer):
         nonlocal unhook, binding, personalization, engine, active_engine_key
@@ -350,15 +371,70 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         status.set(message)
 
     def show_correction(selection):
-        nonlocal learning
+        nonlocal learning, correction_process, correction_session
 
-        def apply_selection(captured, wrong, right):
+        def apply_native_selection(captured, wrong, right):
             guard = captured.native_guard
             if guard is None:
                 raise RuntimeError("当前应用不支持安全的直接替换；请在可靠的原生输入框中选中文字")
+            guard.replace_selection(wrong, right)
+
+        if has_gui:
+            session = CorrectionSession(
+                selection=selection,
+                personalization=personalization,
+                apply_native=apply_native_selection,
+                apply_sendinput=lambda text, still: send_typing_delta(0, text, still),
+                is_target_focused=lambda: (
+                    selection.target is not None and focused_target() == selection.target
+                ),
+                is_dialog_focused=lambda: (
+                    correction_process is not None and foreground_process_id() == correction_process.pid
+                ),
+            )
+            try:
+                process = subprocess.Popen(
+                    [str(settings_exe), "--correction"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            except OSError as error:
+                learning = False
+                status.set(str(error))
+                return
+            correction_process = process
+            correction_session = session
+            try:
+                initial = build_correction_init(selection, personalization)
+                process.stdin.write(json.dumps(initial, ensure_ascii=False) + "\n")
+                process.stdin.flush()
+            except (OSError, ValueError) as error:
+                process.terminate()
+                correction_process = None
+                correction_session = None
+                learning = False
+                status.set(f"无法打开纠错窗口：{error}")
+                return
+
+            def read_correction():
+                with process.stdout:
+                    for line in process.stdout:
+                        try:
+                            events.put(("correction-request", json.loads(line)))
+                        except ValueError:
+                            continue
+                events.put(("correction-closed", process.wait()))
+
+            threading.Thread(target=read_correction, daemon=True).start()
+            return
+
+        def apply_selection(captured, wrong, right):
             if foreground_process_id() != os.getpid():
                 raise RuntimeError("焦点已离开纠错窗口，已取消替换")
-            guard.replace_selection(wrong, right)
+            apply_native_selection(captured, wrong, right)
 
         try:
             result = CorrectionDialog(root, selection, personalization, apply_selection).result
@@ -392,7 +468,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             except OSError:
                 pass
             return
-        if worker is not None or learning or loading:
+        if worker is not None or learning or loading or correction_process is not None:
             return
         try:
             editor = LexiconEditor(personalization.path)
@@ -710,13 +786,27 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             )
             worker.start()
 
+    def send_correction(payload):
+        if correction_process is not None:
+            try:
+                correction_process.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                correction_process.stdin.flush()
+            except OSError:
+                pass
+
     def poll():
         nonlocal active_turn, worker, typed, learning, settings_process, detecting_hotkey
+        nonlocal correction_process, correction_session
         nonlocal last_dictation, retry_original, edit_watch, pending_correction, poll_timer
         focus = focused_target() if worker is not None or last_dictation is not None or edit_watch else None
         now = monotonic()
         if worker is not None and not interrupted and not still_focused():
             cancel("输入焦点已变化，已停止上屏")
+        if (correction_process is not None and correction_session is not None
+                and not correction_session.activated
+                and correction_session.selection.target is not None
+                and focused_target() != correction_session.selection.target):
+            send_correction({"action": "close", "close": True})
         if last_dictation is not None and last_dictation[0] != focus:
             last_dictation = None
         observe_edit(now, focus)
@@ -728,6 +818,31 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 edit_watch = None
                 discard_pending()
                 tray_command()
+                continue
+            if isinstance(event, tuple) and event[0] == "correction-digit":
+                send_correction({"action": "select_digit", "digit": event[1]})
+                continue
+            if isinstance(event, tuple) and event[0] == "correction-escape":
+                send_correction({"action": "close", "close": True})
+                continue
+            if isinstance(event, tuple) and event[0] == "correction-request":
+                if correction_process is not None and correction_session is not None:
+                    reply, next_status = correction_session.handle_request(event[1])
+                    if reply is not None:
+                        send_correction(reply)
+                    if next_status == "ready":
+                        ready()
+                    elif next_status:
+                        status.set(next_status)
+                continue
+            if isinstance(event, tuple) and event[0] == "correction-closed":
+                with suppress(OSError):
+                    correction_process.stdin.close()
+                correction_process = None
+                correction_session = None
+                learning = False
+                if status.get() == "正在读取选区":
+                    ready()
                 continue
             if isinstance(event, tuple) and event[0] == "settings-side":
                 if settings_process is not None:
@@ -774,7 +889,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 root.after_idle(show_correction, event)
                 continue
             if isinstance(event, tuple) and event[0] == "learn":
-                if worker is None and not learning and settings_process is None:
+                if worker is None and not learning and settings_process is None and correction_process is None:
                     last_dictation = None
                     edit_watch = None
                     learning = True
@@ -883,6 +998,9 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         if settings_process is not None:
             with suppress(OSError):
                 settings_process.stdin.close()
+        if correction_process is not None:
+            with suppress(OSError):
+                correction_process.stdin.close()
         if tray is not None:
             tray.close()
         discard_pending()

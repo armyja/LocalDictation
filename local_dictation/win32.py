@@ -66,6 +66,9 @@ user32.CallNextHookEx.restype = w.LPARAM
 user32.UnhookWindowsHookEx.argtypes = (w.HHOOK,)
 user32.GetForegroundWindow.restype = w.HWND
 user32.GetWindowThreadProcessId.argtypes = (w.HWND, c.POINTER(w.DWORD))
+user32.GetCursorPos.argtypes = (c.POINTER(w.POINT),)
+user32.ClientToScreen.argtypes = (w.HWND, c.POINTER(w.POINT))
+user32.GetWindowRect.argtypes = (w.HWND, c.POINTER(w.RECT))
 kernel32.GetModuleHandleW.argtypes = (w.LPCWSTR,)
 kernel32.GetModuleHandleW.restype = w.HMODULE
 
@@ -88,6 +91,13 @@ def foreground_process_id():
     return process.value
 
 
+def cursor_pos():
+    point = w.POINT()
+    if user32.GetCursorPos(c.byref(point)):
+        return point.x, point.y
+    return None
+
+
 def _install_hook(kind, callback):
     handle = user32.SetWindowsHookExW(kind, callback, kernel32.GetModuleHandleW(None), 0)
     if not handle:
@@ -99,7 +109,8 @@ def _install_hook(kind, callback):
     return unhook
 
 
-def install_hotkey(name, publish, extra_hotkeys=None, *, capture_side=None, capture_key=None):
+def install_hotkey(name, publish, extra_hotkeys=None, *, capture_side=None, capture_key=None,
+                   capture_correction=None):
     import keyboard
 
     mouse, ctrl, scans = {}, {}, {}
@@ -147,6 +158,9 @@ def install_hotkey(name, publish, extra_hotkeys=None, *, capture_side=None, capt
             key_name = (f"F{event.vk - 0x6F}" if 0x70 <= event.vk <= 0x7B
                         else "right ctrl" if event.vk == 0xA3 else "")
             if down and key_name and capture_key and capture_key(key_name):
+                captured_keys.add(event.vk)
+                return 1
+            if down and capture_correction and capture_correction(event.vk):
                 captured_keys.add(event.vk)
                 return 1
             if not (event.flags & 0x10 and event.extra == _input_tag):
@@ -354,3 +368,26 @@ class NativeEditGuard:
         left = self.prefix[-1536:].decode("utf-16-le", errors="replace")
         right = self.suffix[:512].decode("utf-16-le", errors="replace")
         return left, right
+
+    def selection_rect(self):
+        """Return an approximate screen rectangle (x, y, w, h) for the captured selection."""
+        try:
+            _, start, end = self.initial
+            pos = _send(self.hwnd, 0x00D6, max(0, start))  # EM_POSFROMCHAR
+            x = c.c_short(pos & 0xFFFF).value
+            y = c.c_short((pos >> 16) & 0xFFFF).value
+            if x == -1 and y == -1:
+                return None
+            point = w.POINT(x, y)
+            if not user32.ClientToScreen(self.hwnd, c.byref(point)):
+                return None
+            width = 40
+            if end > start:
+                end_pos = _send(self.hwnd, 0x00D6, end)
+                ex = c.c_short(end_pos & 0xFFFF).value
+                ey = c.c_short((end_pos >> 16) & 0xFFFF).value
+                if (ex, ey) != (-1, -1) and ey == y and ex > x:
+                    width = max(20, ex - x)
+            return (int(point.x), int(point.y), int(width), 22)
+        except RuntimeError:
+            return None
