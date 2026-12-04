@@ -23,3 +23,8 @@ localdictation-lexicon*.json
 *.aiff
 *.m4a
 *.xipk
+site/public/
+site/resources/
+site/.hugo_build.lock
+site/content/docs/*.md
+!site/content/docs/_index.md

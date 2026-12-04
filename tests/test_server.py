@@ -13,6 +13,8 @@ import zipfile
 
 from local_dictation.provider import AsrCapabilities, AsrTranscript, encode_wav_bytes
 from local_dictation.server import GatewayRuntime, create_server, ws_recv_frame
+from local_dictation.smart_correct import ContextualDisambiguatorConfig
+from unittest.mock import patch
 from scripts.build_cyime_plugins import build_plugins
 
 
@@ -561,3 +563,38 @@ class GatewayServerTests(unittest.TestCase):
                 entries = set(zf.namelist())
                 self.assertIn("manifest.yaml", entries)
                 self.assertIn("main.lua", entries)
+
+    def test_contextual_disambiguator_replaces_only_when_selected_and_avoids_reverse_rule(self):
+        # Store 心底 -> Cindy only as an ambiguous hotword candidate, never an unconditional rule.
+        self.runtime.profile.remember_hotword("Cindy", alias="心底", source="cyime-commit-watch")
+        self.assertNotIn("心底", self.runtime.profile.learned)
+        self.assertIn("心底", self.runtime.profile.contextual_aliases)
+        self.runtime.disambiguator = ContextualDisambiguatorConfig(
+            base_url="http://127.0.0.1:11434", model="qwen2.5:3b"
+        )
+
+        # Case 1: sentence warrants Cindy
+        self.provider.transcript_text = "刚才授权了心底使用麦克风"
+        with patch("local_dictation.smart_correct._call_ollama_choice", return_value=1):
+            res1 = self.runtime.transcribe_wav(encode_wav_bytes(b"\x01\x00" * 800), app_id="cyime-android")
+        self.assertEqual(res1["text"], "刚才授权了Cindy使用麦克风。")
+
+        # Reverting Cindy back to 心底 must NOT invent an unwanted Cindy -> 心底 reverse rule.
+        _, obs = self._request(
+            "POST",
+            "/v1/observe-commit",
+            body=json.dumps({
+                "committed_text": "心底",
+                "app_id": "cyime-android",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertIsNone(obs["learned_hotword"])
+        self.assertNotIn("Cindy", self.runtime.profile.learned)
+        self.assertIn("心底", self.runtime.profile.contextual_aliases)
+
+        # Case 2: normal idiom keeps 心底
+        self.provider.transcript_text = "我在心底里非常感谢你"
+        with patch("local_dictation.smart_correct._call_ollama_choice", return_value=0):
+            res2 = self.runtime.transcribe_wav(encode_wav_bytes(b"\x01\x00" * 800), app_id="cyime-android")
+        self.assertEqual(res2["text"], "我在心底里非常感谢你。")

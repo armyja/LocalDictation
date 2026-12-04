@@ -26,7 +26,7 @@ from .personalization import Personalization
 from .phonetic import PhoneticIndex
 from .provider import AsrProvider, decode_wav_bytes
 from .settings import SettingsWatcher
-from .smart_correct import LlmConfig, smart_correct
+from .smart_correct import ContextualDisambiguatorConfig, LlmConfig, disambiguate_context, smart_correct
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _OUTER_PUNCT = " \t\r\n。，！？；：、,.!?;:\"“”'‘’（）()"
@@ -128,6 +128,7 @@ class GatewayRuntime:
     utterance_dir: Path | None = None
     max_audio_mb: int = 500
     online_correction: bool = False
+    disambiguator: ContextualDisambiguatorConfig | None = None
 
     def __post_init__(self) -> None:
         self._lock = Lock()
@@ -176,7 +177,22 @@ class GatewayRuntime:
                 "learning_enabled": self.profile.learning_enabled,
                 "learned_count": len(self.profile.learned),
                 "corrections_count": len(self.profile.corrections),
+                "contextual_llm": {
+                    "enabled": bool(self.disambiguator and self.disambiguator.enabled),
+                    "model": self.disambiguator.model if self.disambiguator and self.disambiguator.enabled else "",
+                },
             }
+
+    def _finalize_text(self, raw_text: str, profile: Personalization) -> tuple[str, list[dict]]:
+        formatted = profile.format(raw_text, final=True)
+        revised, swaps = disambiguate_context(
+            formatted,
+            getattr(profile, "contextual_aliases", {}),
+            self.disambiguator,
+        )
+        for swap in swaps:
+            print(f"[contextual-llm] {swap['wrong']} -> {swap['right']}", flush=True)
+        return revised, swaps
 
     def _utterance_paths(self) -> tuple[Path, Path]:
         return (
@@ -242,7 +258,7 @@ class GatewayRuntime:
             hotwords = profile.session_terms(context)
         transcript = self.provider.transcribe_pcm(pcm, hotwords=hotwords, language=language)
         raw_text = transcript.text
-        final_text = profile.format(raw_text, final=True)
+        final_text, _swaps = self._finalize_text(raw_text, profile)
         audio_ms = round(duration * 1000)
         decode_ms = round(transcript.decode_seconds * 1000)
         if profile.learning_enabled and raw_text:
@@ -1304,7 +1320,7 @@ def create_server(
                         if msg_type == "finish":
                             result = dictation.finish()
                             elapsed = perf_counter() - started
-                            final_text = profile.format(result.text, final=True)
+                            final_text, _swaps = runtime._finalize_text(result.text, profile)
                             duration = pcm_bytes / (SAMPLE_RATE * 2)
                             audio_ms = round(duration * 1000)
                             decode_ms = round(elapsed * 1000)
@@ -1351,7 +1367,7 @@ def create_server(
                             break
                 if not finished and pcm_bytes > 0:
                     result = dictation.finish()
-                    final_text = profile.format(result.text, final=True)
+                    final_text, _swaps = runtime._finalize_text(result.text, profile)
                     duration = pcm_bytes / (SAMPLE_RATE * 2)
                     utt_id = runtime.record_utterance(
                         pcm=bytes(pcm_buffer),

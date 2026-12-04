@@ -469,6 +469,9 @@ def learn_from_post_voice_edit(
             reload_fn()
             return {"undone": {"original": wrong, "replacement": right}, "learned": None, "promoted": None}
 
+    if detect_reverted_rule(raw_text, final_text, edited_text, getattr(profile, "alias_candidates", {})) is not None:
+        return {"undone": None, "learned": None, "promoted": None}
+
     inferred = infer_commit_correction(final_text, edited_text, profile.pronunciations)
     if inferred is None:
         return {"undone": None, "learned": None, "promoted": None}

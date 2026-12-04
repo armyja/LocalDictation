@@ -1,0 +1,93 @@
+name: Deploy OINK Docs to GitHub Pages
+
+on:
+  push:
+    branches: [main, mouse-first]
+    paths:
+      - "docs/**"
+      - "clients/cyime-lua/README.md"
+      - "scripts/build_oink_docs.py"
+      - "site/**"
+      - ".github/workflows/docs-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: "1.27.4"
+  GOWORK: "off"
+  HUGO_MODULE_WORKSPACE: "off"
+
+jobs:
+  build:
+    name: Build OINK Hugo Docs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache-dependency-path: site/go.sum
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Hugo Extended
+        uses: peaceiris/actions-hugo@v3
+        with:
+          hugo-version: "latest"
+          extended: true
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Download OINK Theme Module
+        working-directory: site
+        run: go mod download github.com/pgsty/oink
+
+      - name: Sync Canonical Docs into OINK Site
+        run: python3 scripts/build_oink_docs.py
+
+      - name: Build Static Site
+        working-directory: site
+        run: |
+          hugo \
+            --cleanDestinationDir \
+            --gc \
+            --minify \
+            --environment production \
+            --printPathWarnings \
+            --baseURL "${{ steps.pages.outputs.base_url }}/"
+
+      - name: Upload GitHub Pages Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/public
+
+  deploy:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4

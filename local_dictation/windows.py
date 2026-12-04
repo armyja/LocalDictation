@@ -25,6 +25,7 @@ from .personalization import Personalization
 from .selection import Selection, read_selection
 from .settings import (SettingsWatcher, initialize_settings, save_boolean_setting,
                        save_dictation_mode, save_hotkey, save_snippets)
+from .smart_correct import disambiguate_context
 from .stability import StablePreview
 from .tail import BYTES_PER_MS, TailGate
 from .tray import TrayIcon
@@ -178,7 +179,14 @@ def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=m
         publish(error)
 
 
-def run(engine, personalization, build_engine, overrides, *, first_run=False):
+def run(engine, personalization, build_engine, overrides, *, first_run=False, disambiguator=None):
+    def finalize_formatted(raw_text, *, final=False):
+        formatted = personalization.format(raw_text, final=final)
+        if final and disambiguator is not None and disambiguator.enabled:
+            formatted, _ = disambiguate_context(
+                formatted, getattr(personalization, "contextual_aliases", {}), disambiguator
+            )
+        return formatted
     root = tk.Tk()
     root.withdraw()
     status = tk.StringVar()
@@ -1014,14 +1022,14 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                         status.set("已插入模板" if template else "没匹配到模板口令")
                 elif mode == "retry":
                     if latest is not None and latest.final:
-                        replacement = typing_delta("", personalization.format(latest.text, final=True))[2]
+                        replacement = typing_delta("", finalize_formatted(latest.text, final=True))[2]
                         if replacement.strip():
                             last_dictation = None
                             guard.replace_last(retry_original, replacement, still_focused)
                             typed = replacement
                 else:
                     now = monotonic()
-                    text = (preview.offer(personalization.format(latest.text, latest.final), now, latest.final)
+                    text = (preview.offer(finalize_formatted(latest.text, final=latest.final), now, latest.final)
                             if latest is not None else preview.flush(now))
                     if text is not None:
                         type_text(text)

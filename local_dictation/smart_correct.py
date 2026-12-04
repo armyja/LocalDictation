@@ -268,6 +268,221 @@ def _call_configured_llm(
     return _call_openai_llm(cfg, prompt)
 
 
+_DEFAULT_OLLAMA_MODELS = ("qwen2.5:3b", "qwen3:1.7b", "qwen2.5:1.5b", "qwen3:0.6b")
+_PUNCT_WS_RE = re.compile(r"[\s，。！？；：、,.!?;:\"'“”‘’()（）\[\]【】]+")
+_DISAMBIGUATE_SYSTEM = (
+    "你是中英双语语音识别的候选排序裁判。不许改写句子，只从给定编号里选一个最符合上下文语境的选项。\n"
+    "规则：\n"
+    "1. 如果「0（保留原文）」本身语义通顺自然、符合日常汉语搭配，选 0。\n"
+    "2. 只有当原文里的该词放在句中不通顺，且候选专有名词/英文词放进去后才明显通顺合理时，才选对应编号。\n"
+    "只输出一个阿拉伯数字编号（如 0 或 1），不要任何解释。"
+)
+_DISAMBIGUATE_SHOTS = (
+    {"role": "system", "content": _DISAMBIGUATE_SYSTEM},
+    {"role": "user", "content": "疑点：心底 -> Cindy\n0: 我在心底里很感谢他。\n1: 我在Cindy里很感谢他。"},
+    {"role": "assistant", "content": "0"},
+    {"role": "user", "content": "疑点：心底 -> Cindy\n0: 刚才授权了心底访问相册。\n1: 刚才授权了Cindy访问相册。"},
+    {"role": "assistant", "content": "1"},
+    {"role": "user", "content": "疑点：因为 -> 英伟达\n0: 你因为这件事生气了吗？\n1: 你英伟达这件事生气了吗？"},
+    {"role": "assistant", "content": "0"},
+    {"role": "user", "content": "疑点：布置 -> root\n0: 这台手机已经临时布置权限了。\n1: 这台手机已经临时root权限了。"},
+    {"role": "assistant", "content": "1"},
+    {"role": "user", "content": "疑点：布置 -> root\n0: 先把会议室布置好。\n1: 先把会议室root好。"},
+    {"role": "assistant", "content": "0"},
+)
+
+
+@dataclass(frozen=True)
+class ContextualDisambiguatorConfig:
+    base_url: str = "http://127.0.0.1:11434"
+    model: str = ""
+    timeout_seconds: float = 2.0
+    min_context_chars: int = 5
+    keep_alive: str = "30m"
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.base_url.strip() and self.model.strip())
+
+
+def probe_ollama_model(
+    base_url: str = "http://127.0.0.1:11434",
+    preferred: tuple[str, ...] = _DEFAULT_OLLAMA_MODELS,
+    timeout_seconds: float = 0.4,
+) -> str:
+    """Return the highest-priority local Ollama model available on localhost, or ''."""
+    clean = base_url.strip().rstrip("/")
+    if not clean:
+        return ""
+    req = Request(f"{clean}/api/tags", headers={"User-Agent": "LocalDictation/0.2"})
+    try:
+        with urlopen(req, timeout=timeout_seconds) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError):
+        return ""
+    names = [str(m.get("name", "")).strip() for m in payload.get("models", []) if isinstance(m, dict)]
+    for wanted in preferred:
+        if wanted in names:
+            return wanted
+    for name in names:
+        if name and "embed" not in name.casefold():
+            return name
+    return ""
+
+
+def resolve_local_disambiguator(
+    model: str = "auto",
+    base_url: str = "http://127.0.0.1:11434",
+    *,
+    timeout_seconds: float = 2.0,
+) -> ContextualDisambiguatorConfig | None:
+    """Build ContextualDisambiguatorConfig from explicit model name or localhost Ollama auto-probe."""
+    choice = (model or "").strip()
+    if not choice or choice.lower() in {"off", "none", "false", "0"}:
+        return None
+    clean_url = (base_url or "http://127.0.0.1:11434").strip()
+    if choice.lower() == "auto":
+        detected = probe_ollama_model(clean_url)
+        if not detected:
+            return None
+        choice = detected
+    return ContextualDisambiguatorConfig(
+        base_url=clean_url,
+        model=choice,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def _find_valid_span(text: str, span: str) -> tuple[int, int]:
+    """Return the first (start, end) occurrence of span obeying ASCII/jieba word boundaries."""
+    try:
+        import jieba
+        tokens = jieba.lcut(text, HMM=False)
+    except ImportError:
+        tokens = None
+    spans: list[tuple[int, int]] = []
+    if tokens is not None:
+        idx = 0
+        for tok in tokens:
+            spans.append((idx, idx + len(tok)))
+            idx += len(tok)
+
+    cursor = 0
+    while True:
+        start = text.find(span, cursor)
+        if start < 0:
+            return -1, -1
+        end = start + len(span)
+        cursor = end
+        if span[0].isascii() and span[0].isalnum() and start > 0 and (
+            text[start - 1].isascii() and (text[start - 1].isalnum() or text[start - 1] == "_")
+        ):
+            continue
+        if span[-1].isascii() and span[-1].isalnum() and end < len(text) and (
+            text[end].isascii() and (text[end].isalnum() or text[end] == "_")
+        ):
+            continue
+        if tokens is not None:
+            enclosed = False
+            for t_start, t_end in spans:
+                if t_start <= start and end <= t_end and (t_end - t_start) > len(span):
+                    enclosed = True
+                    break
+            if enclosed:
+                continue
+        return start, end
+
+
+def collect_contextual_candidates(
+    text: str,
+    contextual_aliases: dict[str, tuple[str, ...]],
+    *,
+    min_context_chars: int = 5,
+) -> list[tuple[int, int, str, tuple[str, ...]]]:
+    """Return (start, end, alias, candidate_terms) hits with enough surrounding sentence context."""
+    if not text or not contextual_aliases:
+        return []
+    clean_len = len(_PUNCT_WS_RE.sub("", text))
+    if clean_len < min_context_chars:
+        return []
+    hits: list[tuple[int, int, str, tuple[str, ...]]] = []
+    occupied: list[tuple[int, int]] = []
+    for alias in sorted(contextual_aliases, key=len, reverse=True):
+        terms = tuple(t for t in contextual_aliases[alias] if t and t != alias)
+        if not terms:
+            continue
+        start, end = _find_valid_span(text, alias)
+        if start < 0:
+            continue
+        if any(not (end <= a or start >= b) for a, b in occupied):
+            continue
+        occupied.append((start, end))
+        hits.append((start, end, alias, terms))
+    return hits
+
+
+def _call_ollama_choice(cfg: ContextualDisambiguatorConfig, wrong: str, options: list[str]) -> int:
+    option_lines = "\n".join(f"{i}: {opt}" for i, opt in enumerate(options))
+    user_msg = f"疑点：{wrong} -> {' / '.join(options[1:])}\n{option_lines}"
+    body = json.dumps(
+        {
+            "model": cfg.model.strip(),
+            "messages": [*_DISAMBIGUATE_SHOTS, {"role": "user", "content": user_msg}],
+            "stream": False,
+            "keep_alive": cfg.keep_alive,
+            "options": {"temperature": 0, "num_predict": 2},
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    endpoint = f"{cfg.base_url.strip().rstrip('/')}/api/chat"
+    req = Request(endpoint, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    with urlopen(req, timeout=cfg.timeout_seconds) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    raw = str(data.get("message", {}).get("content", "")).strip()
+    match = re.match(r"\A(\d+)\b", raw)
+    if not match:
+        return 0
+    idx = int(match.group(1))
+    return idx if 0 <= idx < len(options) else 0
+
+
+def disambiguate_context(
+    text: str,
+    contextual_aliases: dict[str, tuple[str, ...]],
+    config: ContextualDisambiguatorConfig | None,
+    *,
+    chooser: Callable[[ContextualDisambiguatorConfig, str, list[str]], int] | None = None,
+) -> tuple[str, list[dict]]:
+    """Select among candidate alias replacements via a bounded local small-LLM gate; keep original on doubt."""
+    if not text or not config or not config.enabled:
+        return text, []
+    candidates = collect_contextual_candidates(
+        text,
+        contextual_aliases,
+        min_context_chars=config.min_context_chars,
+    )
+    if not candidates:
+        return text, []
+    select_fn = chooser or _call_ollama_choice
+    current = text
+    applied: list[dict] = []
+    # Process right-to-left or re-locate boundary-valid span so earlier replacements don't shift offsets.
+    for _, _, wrong, right_options in candidates:
+        start, end = _find_valid_span(current, wrong)
+        if start < 0:
+            continue
+        options = [current, *[current[:start] + term + current[end:] for term in right_options]]
+        try:
+            choice = select_fn(config, wrong, options)
+        except Exception:
+            choice = 0
+        if 1 <= choice < len(options):
+            chosen_term = right_options[choice - 1]
+            current = options[choice]
+            applied.append({"wrong": wrong, "right": chosen_term, "source": "local-llm"})
+    return current, applied
+
+
 def smart_correct(
     original: str,
     *,

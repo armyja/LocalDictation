@@ -133,6 +133,21 @@ class Personalization:
         self.personal_terms = set(self.learned.values()) | set(self.term_frequency)
         self.learned_hotwords = tuple(dict.fromkeys(hotwords))
         self._set_corrections(self.learned)
+        contextual: dict[str, list[str]] = {}
+        for entry in entries:
+            if entry.get("disabled"):
+                continue
+            term = str(entry.get("term", "")).strip()
+            if not term:
+                continue
+            for alias in entry.get("aliases", ()):
+                alias_str = str(alias).strip()
+                if not alias_str or alias_str == term or alias_str in self.corrections:
+                    continue
+                bucket = contextual.setdefault(alias_str, [])
+                if term not in bucket and len(bucket) < 3:
+                    bucket.append(term)
+        self.contextual_aliases = {alias: tuple(terms) for alias, terms in contextual.items()}
 
     def _set_corrections(self, learned):
         self.corrections = {word: term for word, term in self.manual_corrections.items()

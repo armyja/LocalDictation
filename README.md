@@ -83,6 +83,7 @@ Pop-Location
 | [`local_dictation/settings.py`](local_dictation/settings.py) | 带注释的配置读写、旧 JSON 迁移和变更检测 |
 | [`local_dictation/win32.py`](local_dictation/win32.py) | Windows 热键、焦点检查和模拟键盘输入 |
 | [`scripts/download-model.ps1`](scripts/download-model.ps1) | 下载、校验、解压固定版本模型 |
+| [`docs/design-decisions.md`](docs/design-decisions.md) | 顶层四层管线设计、踩坑复盘、业界对照与小模型消歧权衡 |
 | [`docs/architecture.md`](docs/architecture.md) | Mermaid 架构、技术参考和验证记录 |
 
 运行单元测试可执行 `& $python -m unittest discover -s tests`。`--model`、`--settings`、`--threads` 是全局参数，要写在 `wav` 或 `live` 之前。自己的 WAV 需为 16 kHz、单声道 PCM16。模型、音频、运行时和构建产物保存在本地，仓库只跟踪源码与文档。可选的打包流程见 [Windows 便携包](docs/windows-portable.md)。

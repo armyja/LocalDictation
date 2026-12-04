@@ -21,7 +21,7 @@ from .provider import UpstreamOpenAiAsrProvider, XasrProvider
 from .server import DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, GatewayRuntime, create_server
 from .settings import initialize_settings, settings_path
 from .sherpa_cpu import XasrEngine
-from .smart_correct import LlmConfig
+from .smart_correct import LlmConfig, resolve_local_disambiguator
 from .stability import REVISION_DELAY, StablePreview
 from .utterances import (
     classify_error,
@@ -76,6 +76,16 @@ def main() -> int:
     parser.add_argument("--model", type=Path)
     parser.add_argument("--settings", type=Path, default=settings_path())
     parser.add_argument("--threads", default=2, type=int, choices=range(1, 9), metavar="1..8")
+    parser.add_argument(
+        "--local-llm-model",
+        default=os.environ.get("LOCAL_DICTATION_LOCAL_MODEL", "auto"),
+        help="Offline local Ollama model for contextual disambiguation ('auto', model tag, or 'off')",
+    )
+    parser.add_argument(
+        "--local-llm-url",
+        default=os.environ.get("LOCAL_DICTATION_LOCAL_URL", "http://127.0.0.1:11434"),
+        help="Local Ollama base URL for contextual disambiguation",
+    )
     commands = parser.add_subparsers(dest="mode", required=True)
     wav = commands.add_parser("wav", help="Validate offline streaming with a WAV")
     wav.add_argument("file", type=Path)
@@ -273,6 +283,7 @@ def main() -> int:
                 provider=args.llm_provider,
                 enable_google_search=not args.no_google_search,
             )
+            disambiguator = resolve_local_disambiguator(args.local_llm_model, args.local_llm_url)
             runtime = GatewayRuntime(
                 provider=provider,
                 settings_path=args.settings,
@@ -282,14 +293,17 @@ def main() -> int:
                 utterance_dir=args.utterance_dir,
                 max_audio_mb=args.max_audio_mb,
                 online_correction=args.online_correction,
+                disambiguator=disambiguator,
             )
             server = create_server(args.host, args.port, runtime)
             llm_info = "local phonetic"
             if args.online_correction:
                 llm_info = (f"{llm_config.resolved_provider}:{llm_config.resolved_model}"
                             if llm_config.enabled else "wiki+phonetic")
+            ctx_info = disambiguator.model if disambiguator and disambiguator.enabled else "off"
             print(f"LocalDictation server listening on http://{args.host}:{args.port} "
-                  f"(provider={provider.name}, model={provider.model_id}, smart_correct={llm_info})", flush=True)
+                  f"(provider={provider.name}, model={provider.model_id}, "
+                  f"contextual_llm={ctx_info}, smart_correct={llm_info})", flush=True)
             try:
                 server.serve_forever()
             except KeyboardInterrupt:
@@ -325,8 +339,9 @@ def main() -> int:
             raise RuntimeError("Live input is currently supported only on Windows.")
         from .windows import run
 
+        disambiguator = resolve_local_disambiguator(args.local_llm_model, args.local_llm_url)
         run(engine, settings, build_engine, (args.hotkey, args.correct_hotkey, args.snippet_hotkey),
-            first_run=first_run and args.hotkey is None)
+            first_run=first_run and args.hotkey is None, disambiguator=disambiguator)
         return 0
     except (ValueError, OSError, RuntimeError, wave.Error, json.JSONDecodeError) as error:
         parser.exit(1, f"Error: {error}\n")

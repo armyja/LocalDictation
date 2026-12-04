@@ -3,7 +3,16 @@ import unittest
 from unittest.mock import patch
 
 from local_dictation.phonetic import PhoneticIndex
-from local_dictation.smart_correct import LlmConfig, extract_context_queries, smart_correct
+from local_dictation.smart_correct import (
+    ContextualDisambiguatorConfig,
+    LlmConfig,
+    collect_contextual_candidates,
+    disambiguate_context,
+    extract_context_queries,
+    probe_ollama_model,
+    resolve_local_disambiguator,
+    smart_correct,
+)
 
 
 class _FakeHttpResponse:
@@ -166,6 +175,52 @@ class PhoneticAndSmartCorrectTests(unittest.TestCase):
         self.assertEqual(captured["headers"].get("X-opencode-client"), "cli")
         self.assertEqual(captured["body"]["model"], "glm-5.3-flash")
         self.assertTrue(any(c["revised"] == "董路老师是中国足球小将" for c in res["candidates"]))
+
+    def test_contextual_disambiguator_gates_on_length_and_word_boundaries(self):
+        aliases = {"心底": ("Cindy",), "麦克": ("Mac",)}
+        self.assertEqual(collect_contextual_candidates("心底。", aliases), [])
+        self.assertEqual(collect_contextual_candidates("她对着麦克风唱了一首歌。", aliases), [])
+
+        # Does not match "麦克风", only the standalone second "麦克".
+        hits = collect_contextual_candidates("我拿麦克风测了一下麦克的音量。", aliases)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][2], "麦克")
+        cfg = ContextualDisambiguatorConfig(model="qwen2.5:3b")
+        out, swaps = disambiguate_context(
+            "我拿麦克风测了一下麦克的音量。",
+            aliases,
+            cfg,
+            chooser=lambda _c, _w, opts: 1 if "Mac的音量" in opts[1] else 0,
+        )
+        self.assertEqual(out, "我拿麦克风测了一下Mac的音量。")
+        self.assertEqual(len(swaps), 1)
+
+    def test_disambiguate_context_calls_local_ollama_and_falls_back_safely(self):
+        cfg = ContextualDisambiguatorConfig(base_url="http://127.0.0.1:11434", model="qwen2.5:3b")
+        aliases = {"心底": ("Cindy",)}
+
+        with patch(
+            "local_dictation.smart_correct.urlopen",
+            return_value=_FakeHttpResponse({"message": {"content": "1"}}),
+        ):
+            revised, swaps = disambiguate_context("刚才我后面才授权了心底使用麦克风。", aliases, cfg)
+        self.assertEqual(revised, "刚才我后面才授权了Cindy使用麦克风。")
+        self.assertEqual(swaps[0]["right"], "Cindy")
+
+        with patch("local_dictation.smart_correct.urlopen", side_effect=TimeoutError("slow")):
+            fallback, no_swaps = disambiguate_context("我在心底里非常感谢你。", aliases, cfg)
+        self.assertEqual(fallback, "我在心底里非常感谢你。")
+        self.assertEqual(no_swaps, [])
+
+        with patch(
+            "local_dictation.smart_correct.urlopen",
+            return_value=_FakeHttpResponse({"models": [{"name": "mxbai-embed-large:latest"}, {"name": "qwen2.5:3b"}]}),
+        ):
+            self.assertEqual(probe_ollama_model(), "qwen2.5:3b")
+            resolved = resolve_local_disambiguator("auto")
+            self.assertIsNotNone(resolved)
+            self.assertEqual(resolved.model, "qwen2.5:3b")
+        self.assertIsNone(resolve_local_disambiguator("off"))
 
 
 if __name__ == "__main__":
