@@ -2,7 +2,8 @@ import unittest
 
 from local_dictation.edit_learning import (correction_candidate, extract_teacher_hotwords,
                                            extract_teacher_safe_corrections,
-                                           infer_commit_correction)
+                                           infer_commit_correction,
+                                           is_safe_auto_promote_pair)
 from local_dictation.lexicon import pronunciation_index
 
 
@@ -92,13 +93,28 @@ class EditLearningTests(unittest.TestCase):
             ("干饭三剑客", "干饭三健客"),
         )
         self.assertEqual(
+            infer_commit_correction("干饭三剑客", "健"),
+            ("干饭三剑客", "干饭三健客"),
+        )
+        self.assertEqual(
+            infer_commit_correction("我说干饭三剑客。", "健"),
+            ("干饭三剑客", "干饭三健客"),
+        )
+        self.assertEqual(
             infer_commit_correction("使用瑞迪斯。", "Redis"),
             ("瑞迪斯", "Redis"),
         )
+        self.assertTrue(is_safe_auto_promote_pair("干饭三剑客", "干饭三健客"))
+        self.assertFalse(is_safe_auto_promote_pair("下午三点", "下午四点"))
+        self.assertFalse(is_safe_auto_promote_pair("剑客", "健客"))
         for voice, commit in (
             ("下午三点开会", "四点"),
+            ("下午三点开会", "四"),
+            ("我觉得他在说话", "她"),
+            ("说见", "健"),
             ("今天天气很好", "去吃饭"),
-            ("干饭三剑客", "健"),
+            ("干饭三剑客", "的"),
+            ("干饭三剑客", "剑"),
             ("干饭三剑客", "三剑客"),
         ):
             with self.subTest(voice=voice, commit=commit):

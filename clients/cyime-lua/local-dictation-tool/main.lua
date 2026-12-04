@@ -11,6 +11,7 @@ local KEY_API_KEY = "apiKey"
 local QUICK_TIMEOUT_MS = 4000
 
 local lastCommitted = ""
+local lastPhraseCommitted = ""
 local recentCommitted = {}
 local shortBuffer = ""
 local shortBufferAt = 0
@@ -197,6 +198,18 @@ local function runeCount(text)
   return count
 end
 
+local CJK_PUNCT = {
+  ["。"] = true, ["，"] = true, ["！"] = true, ["？"] = true,
+  ["；"] = true, ["："] = true, ["、"] = true, ["“"] = true,
+  ["”"] = true, ["‘"] = true, ["’"] = true, ["（"] = true,
+  ["）"] = true, ["【"] = true, ["】"] = true, ["《"] = true,
+  ["》"] = true, ["…"] = true, ["—"] = true, ["·"] = true,
+}
+
+local function isSingleCjkChar(text)
+  return runeCount(text) == 1 and #text >= 3 and not CJK_PUNCT[text]
+end
+
 function plugin.onPluginEvent(eventType, payload)
   if eventType == "text_committed" and type(payload) == "table" then
     if payload.is_paste then
@@ -204,34 +217,53 @@ function plugin.onPluginEvent(eventType, payload)
     end
     local committed = trim(payload.committed_text or "")
     if committed ~= "" then
-      local previous = lastCommitted
+      local previous = lastPhraseCommitted ~= "" and lastPhraseCommitted or lastCommitted
       lastCommitted = committed
       pushRecentCommitted(committed)
 
       local now = os.time()
-      local observeTarget = committed
-      if runeCount(committed) == 1 then
+      local single = runeCount(committed) == 1
+      local targets = {}
+      if single then
         if now - shortBufferAt <= 4 and shortBuffer ~= "" then
           shortBuffer = shortBuffer .. committed
         else
           shortBuffer = committed
         end
         shortBufferAt = now
-        if runeCount(shortBuffer) < 2 or runeCount(shortBuffer) > 12 then
+        if runeCount(shortBuffer) >= 2 and runeCount(shortBuffer) <= 12 then
+          targets[#targets + 1] = shortBuffer
+        end
+        if isSingleCjkChar(committed) then
+          targets[#targets + 1] = committed
+        end
+        if #targets == 0 then
           return
         end
-        observeTarget = shortBuffer
       else
+        if runeCount(committed) >= 3 then
+          lastPhraseCommitted = committed
+        end
         shortBuffer = ""
         shortBufferAt = 0
+        if runeCount(committed) >= 2 and runeCount(committed) <= 24 then
+          targets[#targets + 1] = committed
+        end
       end
 
-      if baseUrl() ~= "" and runeCount(observeTarget) >= 2 and runeCount(observeTarget) <= 24 then
-        pcall(postJson, "/v1/observe-commit", {
-          committed_text = observeTarget,
-          previous_text = previous,
-          app_id = "cyime-android",
-        }, 1200)
+      if baseUrl() ~= "" then
+        for _, observeTarget in ipairs(targets) do
+          local ok, data = pcall(postJson, "/v1/observe-commit", {
+            committed_text = observeTarget,
+            previous_text = previous ~= observeTarget and previous or "",
+            app_id = "cyime-android",
+          }, 1200)
+          if ok and type(data) == "table" and type(data.learned_hotword) == "table" then
+            shortBuffer = ""
+            shortBufferAt = 0
+            break
+          end
+        end
       end
     end
   end
@@ -244,10 +276,12 @@ local function fetchInstantCandidates()
     return
   end
   local timeoutMs = QUICK_TIMEOUT_MS
+  local recentVoice = lastPhraseCommitted ~= target and lastPhraseCommitted
+    or (lastCommitted ~= target and lastCommitted or "")
   local data, err = postJson("/v1/instant-candidates", {
     text = target,
-    context = lastCommitted ~= target and lastCommitted or "",
-    recent_voice = lastCommitted ~= target and lastCommitted or "",
+    context = recentVoice,
+    recent_voice = recentVoice,
     app_id = "cyime-android",
     utterance_id = matchedUtteranceId,
     run_doubao = false,
@@ -275,7 +309,10 @@ local function fetchInstantCandidates()
     end
   end
 
-  if type(data.learned_from_field_edit) == "table" and trim(data.learned_from_field_edit.term or "") ~= "" then
+  if type(data.promoted_from_field_edit) == "table" and trim(data.promoted_from_field_edit.replacement or "") ~= "" then
+    notice = "已自动学会：" .. trim(data.promoted_from_field_edit.original or "") ..
+      " → " .. trim(data.promoted_from_field_edit.replacement or "")
+  elseif type(data.learned_from_field_edit) == "table" and trim(data.learned_from_field_edit.term or "") ~= "" then
     notice = "已从你的修改学入候选：" .. trim(data.learned_from_field_edit.alias or "") ..
       " → " .. trim(data.learned_from_field_edit.term or "")
   elseif #candidates > 0 then

@@ -682,41 +682,36 @@ class GatewayRuntime:
             db_path, original, utterance_id=utterance_id
         )
         learned_from_field_edit = None
+        promoted_from_field_edit = None
         if matched is None:
-            probe_texts = [recent_voice] if recent_voice else []
-            cutoff_ns = time_ns() - 45 * 1_000_000_000
-            for item in utterances.list_utterances(db_path, limit=3):
-                if int(item.get("created_at", 0) or 0) < cutoff_ns:
-                    continue
-                if app_id and item.get("app_id") not in ("", app_id):
-                    continue
-                txt = (item.get("final_text") or item.get("raw_text") or "").strip()
-                if txt and txt not in probe_texts:
-                    probe_texts.append(txt)
+            probe_pairs = self._recent_voice_candidates(
+                db_path, app_id=app_id, exclude_text=original, extra_text=recent_voice
+            )
             with self._lock:
                 self._reload_if_needed()
                 if self.profile.learning_enabled and not lexicon.is_app_history_disabled(
                     self.profile.lexicon_path, app_id
                 ):
-                    for voice_text in probe_texts:
+                    for utt_id, voice_text in probe_pairs:
                         inferred = edit_learning.infer_commit_correction(
                             voice_text, original, self.profile.pronunciations
                         )
-                        if inferred is not None:
-                            wrong, right = inferred
-                            try:
-                                self.profile.remember_hotword(
-                                    right,
-                                    alias=wrong,
-                                    app_id=app_id,
-                                    source="cyime-field-edit",
-                                    original_text=voice_text,
-                                    revised_text=original,
-                                )
-                                learned_from_field_edit = {"alias": wrong, "term": right}
-                            except ValueError:
-                                pass
-                            break
+                        if inferred is None:
+                            continue
+                        wrong, right = inferred
+                        try:
+                            learned_from_field_edit, promoted_from_field_edit = self._record_inferred_edit(
+                                wrong=wrong,
+                                right=right,
+                                voice_text=voice_text,
+                                edited_text=original,
+                                utterance_id=utt_id,
+                                app_id=app_id,
+                                source="cyime-field-edit",
+                            )
+                        except ValueError:
+                            pass
+                        break
         matched_id = matched["id"] if matched else ""
         teacher_text = (matched.get("teacher_text") or "").strip() if matched else ""
         doubao_status = "ambiguous" if match_status == "ambiguous" else "none"
@@ -837,37 +832,102 @@ class GatewayRuntime:
             "doubao_status": doubao_status,
             "candidates": candidates[:8],
             "learned_from_field_edit": learned_from_field_edit,
+            "promoted_from_field_edit": promoted_from_field_edit,
         }
 
+    def _recent_voice_candidates(
+        self,
+        db_path: Path,
+        *,
+        app_id: str,
+        exclude_text: str,
+        extra_text: str = "",
+    ) -> list[tuple[str, str]]:
+        """Collect recent 45s voice utterances with IDs first, falling back to extra_text."""
+        cutoff_ns = time_ns() - 45 * 1_000_000_000
+        pairs: list[tuple[str, str]] = []
+        seen_texts: set[str] = set()
+        for item in utterances.list_utterances(db_path, limit=5):
+            if int(item.get("created_at", 0) or 0) < cutoff_ns:
+                continue
+            if app_id and item.get("app_id") not in ("", app_id):
+                continue
+            text = (item.get("final_text") or item.get("raw_text") or "").strip()
+            if text and text != exclude_text:
+                pairs.append((str(item.get("id") or ""), text))
+                seen_texts.add(text)
+        if extra_text and extra_text != exclude_text and extra_text not in seen_texts:
+            pairs.append(("", extra_text))
+        return pairs
+
+    def _record_inferred_edit(
+        self,
+        *,
+        wrong: str,
+        right: str,
+        voice_text: str,
+        edited_text: str,
+        utterance_id: str,
+        app_id: str,
+        source: str,
+    ) -> tuple[dict, dict | None]:
+        """Record a hotword candidate and auto-promote only after repeated distinct utterances."""
+        self.profile.remember_hotword(
+            right,
+            alias=wrong,
+            app_id=app_id,
+            source=source,
+            original_text=voice_text,
+            revised_text=edited_text,
+        )
+        promoted = None
+        if edit_learning.is_safe_auto_promote_pair(wrong, right):
+            count = lexicon.observe_edit_pair(
+                self.profile.lexicon_path,
+                wrong,
+                right,
+                utterance_key=utterance_id,
+                app_id=app_id,
+                source=source,
+                original_text=voice_text,
+                revised_text=edited_text,
+            )
+            if count >= 2:
+                self.profile.remember(
+                    wrong,
+                    right,
+                    app_id=app_id,
+                    source=source,
+                    original_text=voice_text,
+                    revised_text=edited_text,
+                )
+                promoted = {"original": wrong, "replacement": right}
+        note = " (promoted)" if promoted else ""
+        print(f"[{source}] {wrong} -> {right}{note}", flush=True)
+        return {"alias": wrong, "term": right}, promoted
+
     def observe_commit(self, payload: dict) -> dict:
-        """Observe a recent keyboard commit and silently learn candidate hotwords if it amends voice input."""
+        """Observe a recent keyboard commit and learn candidates (auto-promoting repeated edits)."""
         if not isinstance(payload, dict):
             raise ValueError("Observe payload must be a JSON object.")
         committed = str(payload.get("committed_text") or "").strip()
         previous = str(payload.get("previous_text") or "").strip()
         app_id = str(payload.get("app_id") or "").strip()
         if not committed:
-            return {"ok": True, "learned_hotword": None}
+            return {"ok": True, "learned_hotword": None, "promoted": None}
 
         db_path, _ = self._utterance_paths()
-        candidates_voice = [previous] if previous and previous != committed else []
-        cutoff_ns = time_ns() - 45 * 1_000_000_000
-        for item in utterances.list_utterances(db_path, limit=3):
-            if int(item.get("created_at", 0) or 0) < cutoff_ns:
-                continue
-            if app_id and item.get("app_id") not in ("", app_id):
-                continue
-            text = (item.get("final_text") or item.get("raw_text") or "").strip()
-            if text and text != committed and text not in candidates_voice:
-                candidates_voice.append(text)
+        probe_pairs = self._recent_voice_candidates(
+            db_path, app_id=app_id, exclude_text=committed, extra_text=previous
+        )
 
         with self._lock:
             self._reload_if_needed()
             if not self.profile.learning_enabled or lexicon.is_app_history_disabled(
                 self.profile.lexicon_path, app_id
             ):
-                return {"ok": True, "learned_hotword": None}
-            for voice_text in candidates_voice:
+                return {"ok": True, "learned_hotword": None, "promoted": None}
+            for utt_id, voice_text in probe_pairs:
                 inferred = edit_learning.infer_commit_correction(
                     voice_text, committed, self.profile.pronunciations
                 )
@@ -875,22 +935,24 @@ class GatewayRuntime:
                     continue
                 wrong, right = inferred
                 try:
-                    self.profile.remember_hotword(
-                        right,
-                        alias=wrong,
+                    learned_hotword, promoted = self._record_inferred_edit(
+                        wrong=wrong,
+                        right=right,
+                        voice_text=voice_text,
+                        edited_text=committed,
+                        utterance_id=utt_id,
                         app_id=app_id,
                         source="cyime-commit-watch",
-                        original_text=voice_text,
-                        revised_text=committed,
                     )
                     return {
                         "ok": True,
-                        "learned_hotword": {"alias": wrong, "term": right},
+                        "learned_hotword": learned_hotword,
+                        "promoted": promoted,
                         "voice_text": voice_text,
                     }
                 except ValueError:
                     continue
-        return {"ok": True, "learned_hotword": None}
+        return {"ok": True, "learned_hotword": None, "promoted": None}
 
     def get_lexicon(self) -> dict:
         with self._lock:

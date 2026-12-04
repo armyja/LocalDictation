@@ -447,6 +447,7 @@ class GatewayServerTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(obs["learned_hotword"], {"alias": "干饭三剑客", "term": "干饭三健客"})
+        self.assertIsNone(obs["promoted"])
         self.assertIn("干饭三健客", self.runtime.profile.learned_hotwords)
         self.assertNotIn("干饭三剑客", self.runtime.profile.learned)
 
@@ -464,11 +465,35 @@ class GatewayServerTests(unittest.TestCase):
         )
         self.assertTrue(any(item["right"] == "干饭三健客" for item in cand["candidates"]))
 
+        # Second distinct utterance with even a 1-char edit promotes to automatic correction.
+        self.runtime.transcribe_wav(
+            encode_wav_bytes(b"\x01\x00" * 800),
+            app_id="cyime-android",
+        )
+        status2, obs2 = self._request(
+            "POST",
+            "/v1/observe-commit",
+            body=json.dumps({
+                "committed_text": "健",
+                "app_id": "cyime-android",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status2, 200)
+        self.assertEqual(obs2["promoted"], {"original": "干饭三剑客", "replacement": "干饭三健客"})
+        self.assertEqual(self.runtime.profile.learned.get("干饭三剑客"), "干饭三健客")
+
+        third = self.runtime.transcribe_wav(
+            encode_wav_bytes(b"\x01\x00" * 800),
+            app_id="cyime-android",
+        )
+        self.assertEqual(third["text"], "干饭三健客。")
+
     def test_cyime_plugin_packager_produces_valid_xipk_archives(self):
         repo_root = Path(__file__).resolve().parent.parent
         archives = build_plugins(repo_root)
         names = {path.name for path in archives}
-        self.assertIn("local-dictation-tool-0.5.2.xipk", names)
+        self.assertIn("local-dictation-tool-0.5.3.xipk", names)
         self.assertIn("local-dictation-asr-0.3.3.xipk", names)
         for archive in archives:
             with zipfile.ZipFile(archive, "r") as zf:

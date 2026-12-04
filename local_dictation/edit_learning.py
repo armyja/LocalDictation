@@ -231,6 +231,21 @@ def _expand_span_in_sentence(clean_v: str, start: int, end: int, replacement: st
     return clean_v[left:right], clean_v[left:start] + replacement + clean_v[end:right]
 
 
+def is_safe_auto_promote_pair(wrong: str, right: str) -> bool:
+    """Return True when a multi-utterance observed Han pair is safe to promote to auto-correction."""
+    if not wrong or not right or wrong == right or len(wrong) != len(right):
+        return False
+    if not (3 <= len(wrong) <= 10) or not _HAN.fullmatch(wrong) or not _HAN.fullmatch(right):
+        return False
+    if wrong[0] in _FUNCTION_CHARS or wrong[-1] in _FUNCTION_CHARS:
+        return False
+    if right[0] in _FUNCTION_CHARS or right[-1] in _FUNCTION_CHARS:
+        return False
+    if any(_MEANING_WORDS.search(a + b) for a, b in zip(wrong, right) if a != b):
+        return False
+    return _min_syllable_similarity(wrong, right) >= 0.75
+
+
 def infer_commit_correction(
     voice_text: str,
     committed_text: str,
@@ -239,42 +254,50 @@ def infer_commit_correction(
     """Infer a safe phonetic correction when a short keyboard commit amends a recent voice utterance."""
     clean_v = _PUNCT_SPACE.sub("", voice_text or "")
     clean_c = _PUNCT_SPACE.sub("", committed_text or "")
-    if not clean_v or not clean_c or len(clean_c) < 2 or len(clean_c) > 24:
+    if not clean_v or not clean_c or len(clean_c) > 24:
         return None
     if clean_c in clean_v:
         return None
 
     # 1. Whole/edited field comparison (e.g. "干饭三剑客" -> "干饭三健客")
-    cand = correction_candidate(clean_v, clean_c, known_pronunciations or {})
-    if cand is not None:
-        wrong, right = cand
-        if _HAN.fullmatch(wrong) and _HAN.fullmatch(right) and len(right) <= 4:
-            prefix = len(commonprefix((clean_v, clean_c)))
-            tail = len(commonprefix((clean_v[prefix:][::-1], clean_c[prefix:][::-1])))
-            wrong_end = len(clean_v) - tail
-            if wrong_end > prefix:
-                wrong, right = _expand_span_in_sentence(clean_v, prefix, wrong_end, right)
-        if len(right) >= 2 and wrong != right:
-            return wrong, right
+    if len(clean_c) >= 2:
+        cand = correction_candidate(clean_v, clean_c, known_pronunciations or {})
+        if cand is not None:
+            wrong, right = cand
+            if _HAN.fullmatch(wrong) and _HAN.fullmatch(right) and len(right) <= 4:
+                prefix = len(commonprefix((clean_v, clean_c)))
+                tail = len(commonprefix((clean_v[prefix:][::-1], clean_c[prefix:][::-1])))
+                wrong_end = len(clean_v) - tail
+                if wrong_end > prefix:
+                    wrong, right = _expand_span_in_sentence(clean_v, prefix, wrong_end, right)
+            if len(right) >= 2 and wrong != right:
+                return wrong, right
 
-    # 2. Sub-phrase re-typing (e.g. voice "干饭三剑客", committed "健客" / "三健客")
-    if _HAN.fullmatch(clean_c) and 2 <= len(clean_c) <= 8:
-        if clean_c[0] in _FUNCTION_CHARS or clean_c[-1] in _FUNCTION_CHARS:
-            return None
+    # 2. Sub-phrase or single-char re-typing (e.g. voice "干饭三剑客", committed "健" / "健客" / "三健客")
+    if _HAN.fullmatch(clean_c) and 1 <= len(clean_c) <= 8:
         n = len(clean_c)
+        if n == 1:
+            if clean_c in _BOUNDARY_HAN or _MEANING_WORDS.search(clean_c):
+                return None
+        elif clean_c[0] in _FUNCTION_CHARS or clean_c[-1] in _FUNCTION_CHARS:
+            return None
+        min_sim = 0.80 if n == 1 else 0.75
         for i in range(len(clean_v) - n, -1, -1):
             span = clean_v[i : i + n]
             if span == clean_c or not _HAN.fullmatch(span):
                 continue
-            if span[0] in _FUNCTION_CHARS or span[-1] in _FUNCTION_CHARS:
+            if n == 1 and span in _BOUNDARY_HAN:
+                continue
+            if n > 1 and (span[0] in _FUNCTION_CHARS or span[-1] in _FUNCTION_CHARS):
                 continue
             if any(_MEANING_WORDS.search(a + b) for a, b in zip(span, clean_c) if a != b):
                 continue
-            if _min_syllable_similarity(span, clean_c) >= 0.75:
+            if _min_syllable_similarity(span, clean_c) >= min_sim:
                 wrong_p, right_p = _expand_span_in_sentence(clean_v, i, i + n, clean_c)
-                if len(right_p) <= 10 and wrong_p != right_p:
+                if len(right_p) <= 10 and wrong_p != right_p and (n > 1 or len(right_p) >= 3):
                     return wrong_p, right_p
-                return span, clean_c
+                if n > 1:
+                    return span, clean_c
 
     # 3. English term re-typing over a Han phonetic span (e.g. "用瑞迪斯" + "Redis")
     if _LATIN_TERM.fullmatch(clean_c):

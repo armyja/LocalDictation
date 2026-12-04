@@ -204,10 +204,11 @@ def forget(path, original, expected=None, *, app_id="", source="manual"):
         return deleted
 
 
-def observe_teacher_pair(path, wrong_span, right_span, *, app_id="", source="doubao-mac",
-                         asr_provider="", original_text="", revised_text=""):
-    """Record a teacher observation and return distinct-utterance count for (wrong_span, right_span)."""
+def _observe_pair(path, event_type, wrong_span, right_span, *, observation_key="", app_id="",
+                  source="doubao-mac", asr_provider="", original_text="", revised_text=""):
+    """Record one observation of (wrong_span, right_span) and return distinct observation count."""
     now = time_ns()
+    obs_key = (observation_key or original_text or wrong_span).strip()
     with _connect(path, write=True) as database:
         if _is_app_ignored(database, app_id):
             return 0
@@ -224,10 +225,10 @@ def observe_teacher_pair(path, wrong_span, right_span, *, app_id="", source="dou
         dup = database.execute(
             """
             SELECT 1 FROM correction_events
-            WHERE event_type = 'teacher_observe' AND wrong_span = ? AND right_span = ? AND original = ?
+            WHERE event_type = ? AND wrong_span = ? AND right_span = ? AND asr_provider = ?
             LIMIT 1
             """,
-            (wrong_span, right_span, original_text or wrong_span),
+            (event_type, wrong_span, right_span, obs_key),
         ).fetchone()
         if dup is None:
             database.execute(
@@ -237,18 +238,52 @@ def observe_teacher_pair(path, wrong_span, right_span, *, app_id="", source="dou
                     app_id, source, asr_provider, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                ("teacher_observe", original_text or wrong_span, revised_text or right_span,
-                 wrong_span, right_span, app_id, source, asr_provider, now),
+                (event_type, original_text or wrong_span, revised_text or right_span,
+                 wrong_span, right_span, app_id, source, obs_key, now),
             )
         count, choices = database.execute(
             """
-            SELECT COUNT(DISTINCT original), COUNT(DISTINCT right_span)
+            SELECT COUNT(DISTINCT asr_provider), COUNT(DISTINCT right_span)
             FROM correction_events
-            WHERE event_type = 'teacher_observe' AND wrong_span = ?
+            WHERE event_type = ? AND wrong_span = ?
             """,
-            (wrong_span,),
+            (event_type, wrong_span),
         ).fetchone()
         return count if choices == 1 else 0
+
+
+def observe_teacher_pair(path, wrong_span, right_span, *, app_id="", source="doubao-mac",
+                         asr_provider="", original_text="", revised_text=""):
+    """Record a teacher observation and return distinct-utterance count for (wrong_span, right_span)."""
+    return _observe_pair(
+        path,
+        "teacher_observe",
+        wrong_span,
+        right_span,
+        observation_key=original_text or wrong_span,
+        app_id=app_id,
+        source=source,
+        asr_provider=asr_provider,
+        original_text=original_text,
+        revised_text=revised_text,
+    )
+
+
+def observe_edit_pair(path, wrong_span, right_span, *, utterance_key="", app_id="",
+                      source="cyime-commit-watch", original_text="", revised_text=""):
+    """Record a keyboard post-voice edit observation across distinct utterances."""
+    obs_key = f"utt:{utterance_key}" if utterance_key else f"text:{original_text or wrong_span}"
+    return _observe_pair(
+        path,
+        "edit_observe",
+        wrong_span,
+        right_span,
+        observation_key=obs_key,
+        app_id=app_id,
+        source=source,
+        original_text=original_text,
+        revised_text=revised_text,
+    )
 
 
 def _is_app_ignored(database, app_id):
