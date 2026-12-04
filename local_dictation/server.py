@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import doubao_bridge, edit_learning, lexicon, lexicon_transfer, utterances
 from .core import Dictation, SAMPLE_RATE
+from .correction_bar import find_post_final_suggestion
 from .personalization import Personalization
 from .phonetic import PhoneticIndex
 from .provider import AsrProvider, decode_wav_bytes
@@ -744,9 +745,33 @@ class GatewayRuntime:
             if teacher_text != original and teacher_text != aligned:
                 _add_candidate(teacher_text, reason="豆包整句")
 
+        with self._lock:
+            self._reload_if_needed()
+            profile = self.profile
+            post_hit = find_post_final_suggestion(
+                original,
+                context,
+                profile,
+                max_tail_units=max(64, len(original.encode("utf-16-le")) // 2 + 8),
+            )
+        if post_hit:
+            stripped = post_hit["typed"]
+            idx = post_hit["idx"]
+            tail_suffix = post_hit["tail_suffix"]
+            wrong_span = post_hit["wrong"]
+            for cand in post_hit["candidates"]:
+                _add_candidate(
+                    stripped[:idx] + cand + tail_suffix,
+                    wrong=wrong_span,
+                    right=cand,
+                    reason="拼音候选",
+                )
+
         sug = self.suggest({"word": original, "context": context})
         for item in sug.get("suggestions", ()):
-            _add_candidate(str(item), reason="个人词库")
+            revised = str(item)
+            span_w, span_r = _span_diff(original, revised)
+            _add_candidate(revised, wrong=span_w, right=span_r, reason="个人词库")
 
         if run_wiki and self.online_correction:
             with self._lock:
@@ -975,10 +1000,13 @@ def create_server(
             language = (query_params.get("language") or ["zh"])[0]
             context = (query_params.get("context") or [""])[0]
             app_id = (query_params.get("app_id") or [""])[0]
+            mode = (query_params.get("mode") or [""])[0].strip().lower()
             with runtime._lock:
                 runtime._reload_if_needed()
                 profile = runtime.profile
-                hotwords = profile.session_terms(context)
+                hotwords = profile.session_terms_for_app(
+                    context, "code.exe" if mode == "code" else ""
+                )
             session = runtime.provider.open_session(hotwords=hotwords, language=language)
             dictation = Dictation(session)
             pcm_bytes = 0

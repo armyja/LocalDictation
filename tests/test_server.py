@@ -383,12 +383,59 @@ class GatewayServerTests(unittest.TestCase):
             ],
         )
 
+    def test_instant_candidates_returns_word_span_and_ws_code_mode_prioritizes_tech_terms(self):
+        self.runtime.profile.remember_hotword("事务")
+        self.runtime.profile.remember_hotword("FastAPI")
+        for idx in range(10):
+            self.runtime.profile.remember_hotword(f"张开元{idx}")
+
+        status, body = self._request(
+            "POST",
+            "/v1/instant-candidates",
+            body=json.dumps({
+                "text": "请先提交这个事物。",
+                "run_doubao": False,
+                "run_wiki": False,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(body["candidates"])
+        top = body["candidates"][0]
+        self.assertEqual(top["revised"], "请先提交这个事务。")
+        self.assertEqual(top["wrong"], "事物")
+        self.assertEqual(top["right"], "事务")
+
+        # Verify WebSocket mode=code uses app-aware tech hotwords.
+        import socket
+        import base64 as _b64
+        key = _b64.b64encode(os.urandom(16)).decode("ascii")
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        self.addCleanup(sock.close)
+        req = (
+            f"GET /v1/audio/stream?app_id=cyime-android&language=zh&mode=code HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Authorization: Bearer secret-token\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(req.encode("ascii"))
+        sock.recv(4096)
+        payload = b'{"type":"finish"}'
+        mask = os.urandom(4)
+        header = bytearray([0x81, 0x80 | len(payload)]) + mask
+        sock.sendall(bytes(header) + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+        sock.recv(4096)
+        self.assertIn("FastAPI", self.provider.seen_hotwords)
+
     def test_cyime_plugin_packager_produces_valid_xipk_archives(self):
         repo_root = Path(__file__).resolve().parent.parent
         archives = build_plugins(repo_root)
         names = {path.name for path in archives}
-        self.assertIn("local-dictation-tool-0.5.0.xipk", names)
-        self.assertIn("local-dictation-asr-0.3.2.xipk", names)
+        self.assertIn("local-dictation-tool-0.5.1.xipk", names)
+        self.assertIn("local-dictation-asr-0.3.3.xipk", names)
         for archive in archives:
             with zipfile.ZipFile(archive, "r") as zf:
                 entries = set(zf.namelist())

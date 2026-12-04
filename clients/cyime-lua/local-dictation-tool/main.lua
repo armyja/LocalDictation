@@ -11,6 +11,7 @@ local KEY_API_KEY = "apiKey"
 local QUICK_TIMEOUT_MS = 4000
 
 local lastCommitted = ""
+local recentCommitted = {}
 local originalText = ""
 local revisedText = ""
 local lastFetchedKey = ""
@@ -162,6 +163,30 @@ function plugin.initialize()
   return baseUrl() ~= ""
 end
 
+local function pushRecentCommitted(text)
+  if text == "" then return end
+  local updated = { text }
+  for _, item in ipairs(recentCommitted) do
+    if item ~= text and #updated < 3 then
+      updated[#updated + 1] = item
+    end
+  end
+  recentCommitted = updated
+end
+
+local function shortLabel(text, maxRunes)
+  local out = {}
+  local count = 0
+  for ch in text:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+    count = count + 1
+    if count > maxRunes then
+      return table.concat(out) .. "…"
+    end
+    out[count] = ch
+  end
+  return text
+end
+
 function plugin.onPluginEvent(eventType, payload)
   if eventType == "text_committed" and type(payload) == "table" then
     if payload.is_paste then
@@ -170,6 +195,7 @@ function plugin.onPluginEvent(eventType, payload)
     local committed = trim(payload.committed_text or "")
     if committed ~= "" then
       lastCommitted = committed
+      pushRecentCommitted(committed)
     end
   end
 end
@@ -271,15 +297,24 @@ local function buildUi()
   end
 
   ui[#ui + 1] = { type = "section", label = "点上方候选直接替换（必要时可下方微调）" }
-  ui[#ui + 1] = { type = "textarea", key = "host:edit", value = revisedText }
+  if notice ~= "" then
+    ui[#ui + 1] = { type = "text", value = notice, style = "caption" }
+  end
   ui[#ui + 1] = {
     type = "button",
     key = "toggle_candidate_learning",
     label = rememberCandidate and "候选改正后：记入个人词库（点此改为仅本次）"
       or "候选改正后：仅改本次（点此改为同时记住）",
   }
-  if notice ~= "" then
-    ui[#ui + 1] = { type = "text", value = notice, style = "caption" }
+  ui[#ui + 1] = { type = "textarea", key = "host:edit", value = revisedText }
+  for i, item in ipairs(recentCommitted) do
+    if item ~= originalText then
+      ui[#ui + 1] = {
+        type = "button",
+        key = "pick_recent:" .. tostring(i),
+        label = "切换最近句：" .. shortLabel(item, 24),
+      }
+    end
   end
   ui[#ui + 1] = { type = "divider" }
   ui[#ui + 1] = { type = "button", key = "refresh_cand", label = "刷新本地纠错候选" }
@@ -360,7 +395,19 @@ function plugin.onPanelInput(text)
 end
 
 function plugin.onPanelAction(actionId)
-  if actionId == "toggle_candidate_learning" then
+  local recentIdx = tonumber((actionId or ""):match("^pick_recent:(%d+)$") or "")
+  if recentIdx and recentCommitted[recentIdx] then
+    originalText = recentCommitted[recentIdx]
+    revisedText = originalText
+    candidates = {}
+    matchedUtteranceId = ""
+    doubaoStatus = ""
+    matchStatus = ""
+    rememberCandidate = false
+    lastFetchedKey = ""
+    notice = ""
+    fetchInstantCandidates()
+  elseif actionId == "toggle_candidate_learning" then
     rememberCandidate = not rememberCandidate
     notice = rememberCandidate and "已选择：应用候选后记入个人词库。"
       or "已选择：候选只改本次，不写入个人词库。"

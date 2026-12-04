@@ -9,6 +9,7 @@ local KEY_SERVER_PROFILES = "serverProfiles"
 local KEY_ACTIVE_SERVER = "activeServer"
 local KEY_API_KEY = "apiKey"
 local KEY_JOIN_SPACED_UPPERCASE = "joinSpacedUppercase"
+local KEY_HOTWORD_MODE = "hotwordMode"
 
 local STATE_IDLE = 0
 local STATE_LISTENING = 1
@@ -138,7 +139,12 @@ local function wsUrl(languageId)
   local wsBase = httpBase:gsub("^https://", "wss://"):gsub("^http://", "ws://")
   local lang = trim(languageId or "zh")
   if lang == "" then lang = "zh" end
-  return wsBase .. "/v1/audio/stream?app_id=cyime-android&language=" .. lang
+  local mode = trim(host.config.get(KEY_HOTWORD_MODE) or "default")
+  local url = wsBase .. "/v1/audio/stream?app_id=cyime-android&language=" .. lang
+  if mode == "code" then
+    url = url .. "&mode=code"
+  end
+  return url
 end
 
 local function authHeaders()
@@ -190,6 +196,17 @@ function plugin.getSettingsSchema()
       helpText = "例如 A B C D E F G → ABCDEFG；只合并独立大写字母串。",
     },
     {
+      type = "select",
+      key = KEY_HOTWORD_MODE,
+      label = "词库热词偏好",
+      defaultValue = "default",
+      optionLabels = {
+        default = "日常混合（默认）",
+        code = "开发/英文术语优先",
+      },
+      helpText = "开启“开发/英文术语优先”会在流式识别时优先加权个人词库里的英文技术词。",
+    },
+    {
       type = "button",
       key = "testConnection",
       label = "测试连接",
@@ -198,6 +215,9 @@ function plugin.getSettingsSchema()
 end
 
 function plugin.getOptions(key)
+  if key == KEY_HOTWORD_MODE then
+    return { "default", "code" }
+  end
   if key ~= KEY_ACTIVE_SERVER then return nil end
   local options = {}
   for _, profile in ipairs(endpointProfiles()) do
