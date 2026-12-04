@@ -208,10 +208,6 @@ class GatewayRuntime:
             save_audio = self.save_audio
             max_audio_mb = self.max_audio_mb
             check_text = final_text or raw_text
-            used_terms = [
-                term for term in profile.learned_hotwords
-                if len(term) >= 2 and (term in check_text or (term.isascii() and term.casefold() in check_text.casefold()))
-            ]
         utt_id = utterances.save_utterance(
             db_path,
             audio_root,
@@ -227,8 +223,8 @@ class GatewayRuntime:
             save_audio=save_audio,
             max_audio_mb=max_audio_mb,
         )
-        if used_terms:
-            lexicon.touch_used_hotwords(profile.lexicon_path, used_terms)
+        with self._lock:
+            edit_learning.touch_matched_hotwords(self.profile, check_text)
         return utt_id
 
     def transcribe_wav(
@@ -865,37 +861,6 @@ class GatewayRuntime:
             pairs.append(("", extra_text, extra_text))
         return pairs
 
-    def _maybe_undo_reverted_rule(
-        self,
-        *,
-        raw_text: str,
-        final_text: str,
-        edited_text: str,
-        app_id: str,
-        source: str,
-    ) -> dict | None:
-        reverted = edit_learning.detect_reverted_rule(
-            raw_text, final_text, edited_text, self.profile.learned
-        )
-        if reverted is None:
-            return None
-        wrong, right = reverted
-        if lexicon.forget(
-            self.profile.lexicon_path,
-            wrong,
-            expected=right,
-            app_id=app_id,
-            source=source,
-            event_type="undo",
-            remove_alias=True,
-            original_text=final_text,
-            revised_text=edited_text,
-        ):
-            self.profile = self.profile_factory(self.settings_path)
-            print(f"[auto-undo] {wrong} -> {right}", flush=True)
-            return {"original": wrong, "replacement": right}
-        return None
-
     def _process_post_voice_edit(
         self,
         *,
@@ -905,89 +870,40 @@ class GatewayRuntime:
         source: str,
     ) -> tuple[dict | None, dict | None, dict | None, str]:
         """Handle auto-undo first, otherwise infer and record hotword/promoted rule."""
+        def _reload():
+            self.profile = self.profile_factory(self.settings_path)
+
         with self._lock:
             self._reload_if_needed()
             if not self.profile.learning_enabled or lexicon.is_app_history_disabled(
                 self.profile.lexicon_path, app_id
             ):
                 return None, None, None, ""
-            for _, raw_text, final_text in probe_pairs:
-                undone = self._maybe_undo_reverted_rule(
-                    raw_text=raw_text,
-                    final_text=final_text,
-                    edited_text=edited_text,
-                    app_id=app_id,
-                    source=source,
-                )
-                if undone is not None:
-                    return None, None, undone, final_text
-            for utt_id, _, voice_text in probe_pairs:
-                inferred = edit_learning.infer_commit_correction(
-                    voice_text, edited_text, self.profile.pronunciations
-                )
-                if inferred is None:
-                    continue
-                wrong, right = inferred
+            for utt_id, raw_text, final_text in probe_pairs:
                 try:
-                    learned, promoted = self._record_inferred_edit(
-                        wrong=wrong,
-                        right=right,
-                        voice_text=voice_text,
+                    outcome = edit_learning.learn_from_post_voice_edit(
+                        self.profile,
+                        raw_text=raw_text,
+                        final_text=final_text,
                         edited_text=edited_text,
                         utterance_id=utt_id,
                         app_id=app_id,
                         source=source,
+                        reload_profile=_reload,
                     )
-                    return learned, promoted, None, voice_text
                 except ValueError:
                     continue
+                if outcome["undone"] is not None:
+                    u = outcome["undone"]
+                    print(f"[auto-undo] {u['original']} -> {u['replacement']}", flush=True)
+                    return None, None, u, final_text
+                if outcome["learned"] is not None:
+                    l = outcome["learned"]
+                    p = outcome["promoted"]
+                    note = " (promoted)" if p else ""
+                    print(f"[{source}] {l['alias']} -> {l['term']}{note}", flush=True)
+                    return l, p, None, final_text
         return None, None, None, ""
-
-    def _record_inferred_edit(
-        self,
-        *,
-        wrong: str,
-        right: str,
-        voice_text: str,
-        edited_text: str,
-        utterance_id: str,
-        app_id: str,
-        source: str,
-    ) -> tuple[dict, dict | None]:
-        """Record a hotword candidate and auto-promote only after repeated distinct utterances."""
-        self.profile.remember_hotword(
-            right,
-            alias=wrong,
-            app_id=app_id,
-            source=source,
-            original_text=voice_text,
-            revised_text=edited_text,
-        )
-        promoted = None
-        if edit_learning.is_safe_auto_promote_pair(wrong, right):
-            count = lexicon.observe_edit_pair(
-                self.profile.lexicon_path,
-                wrong,
-                right,
-                utterance_key=utterance_id,
-                app_id=app_id,
-                source=source,
-                original_text=voice_text,
-                revised_text=edited_text,
-            )
-            if count >= 2:
-                self.profile.remember(
-                    wrong,
-                    right,
-                    app_id=app_id,
-                    source=source,
-                    original_text=voice_text,
-                    revised_text=edited_text,
-                )
-                promoted = {"original": wrong, "replacement": right}
-        note = " (promoted)" if promoted else ""
-        print(f"[{source}] {wrong} -> {right}{note}", flush=True)
-        return {"alias": wrong, "term": right}, promoted
 
     def observe_commit(self, payload: dict) -> dict:
         """Observe a recent keyboard commit, undoing reverted rules or learning edits."""

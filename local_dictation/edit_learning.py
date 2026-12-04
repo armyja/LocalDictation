@@ -358,7 +358,7 @@ def infer_commit_correction(
     """Infer a safe phonetic correction when a short keyboard commit amends a recent voice utterance."""
     clean_v = _PUNCT_SPACE.sub("", voice_text or "")
     clean_c = _PUNCT_SPACE.sub("", committed_text or "")
-    if not clean_v or not clean_c or len(clean_c) > 24:
+    if not clean_v or not clean_c or len(clean_c) > 512:
         return None
     if clean_c in clean_v:
         return None
@@ -418,3 +418,94 @@ def infer_commit_correction(
                 if probe.suggest_for_word(span, min_score=0.72, limit=1):
                     return span, clean_c
     return None
+
+
+def touch_matched_hotwords(profile, text: str) -> int:
+    """Refresh frequency and timestamp for learned hotwords present in text."""
+    from . import lexicon
+
+    if not text or not profile.learning_enabled or not profile.learned_hotwords:
+        return 0
+    folded = text.casefold()
+    used_terms = [
+        term
+        for term in profile.learned_hotwords
+        if len(term) >= 2 and (term in text or (term.isascii() and term.casefold() in folded))
+    ]
+    if not used_terms:
+        return 0
+    return lexicon.touch_used_hotwords(profile.lexicon_path, used_terms)
+
+
+def learn_from_post_voice_edit(
+    profile,
+    *,
+    raw_text: str,
+    final_text: str,
+    edited_text: str,
+    utterance_id: str = "",
+    app_id: str = "",
+    source: str = "edit-watch",
+    reload_profile=None,
+) -> dict:
+    """Undo a reverted auto-rule or record/promote a post-voice edit correction."""
+    from . import lexicon
+
+    reload_fn = reload_profile or profile._load_lexicon
+    reverted = detect_reverted_rule(raw_text, final_text, edited_text, profile.learned)
+    if reverted is not None:
+        wrong, right = reverted
+        if lexicon.forget(
+            profile.lexicon_path,
+            wrong,
+            expected=right,
+            app_id=app_id,
+            source=source,
+            event_type="undo",
+            remove_alias=True,
+            original_text=final_text,
+            revised_text=edited_text,
+        ):
+            reload_fn()
+            return {"undone": {"original": wrong, "replacement": right}, "learned": None, "promoted": None}
+
+    inferred = infer_commit_correction(final_text, edited_text, profile.pronunciations)
+    if inferred is None:
+        return {"undone": None, "learned": None, "promoted": None}
+
+    wrong, right = inferred
+    profile.remember_hotword(
+        right,
+        alias=wrong,
+        app_id=app_id,
+        source=source,
+        original_text=final_text,
+        revised_text=edited_text,
+    )
+    promoted = None
+    if is_safe_auto_promote_pair(wrong, right):
+        count = lexicon.observe_edit_pair(
+            profile.lexicon_path,
+            wrong,
+            right,
+            utterance_key=utterance_id,
+            app_id=app_id,
+            source=source,
+            original_text=final_text,
+            revised_text=edited_text,
+        )
+        if count >= 2:
+            profile.remember(
+                wrong,
+                right,
+                app_id=app_id,
+                source=source,
+                original_text=final_text,
+                revised_text=edited_text,
+            )
+            promoted = {"original": wrong, "replacement": right}
+    return {
+        "undone": None,
+        "learned": {"alias": wrong, "term": right},
+        "promoted": promoted,
+    }

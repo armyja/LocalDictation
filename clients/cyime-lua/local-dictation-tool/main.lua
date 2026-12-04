@@ -28,6 +28,7 @@ local rememberCandidate = false
 local reviewState = nil
 local panelTab = "review"
 local reviewLoaded = false
+local cursors = { review = 1, rules = 1, archive = 1 }
 
 local function trim(s)
   return (s or ""):match("^%s*(.-)%s*$")
@@ -420,104 +421,100 @@ local function submitCorrectionItem(orig, rev, wrong, right, force, source)
   end
 end
 
+local function currentListAndCursor()
+  if type(reviewState) ~= "table" then
+    return {}, 1
+  end
+  local list
+  if panelTab == "rules" then
+    list = type(reviewState.rules) == "table" and reviewState.rules or {}
+  elseif panelTab == "archive" then
+    list = type(reviewState.archive) == "table" and reviewState.archive or {}
+  else
+    list = type(reviewState.pending) == "table" and reviewState.pending or {}
+  end
+  if #list == 0 then
+    cursors[panelTab] = 1
+    return list, 1
+  end
+  local cur = cursors[panelTab] or 1
+  if cur < 1 then cur = #list end
+  if cur > #list then cur = 1 end
+  cursors[panelTab] = cur
+  return list, cur
+end
+
 local function buildUi()
   local ui = {}
-  if notice ~= "" then
-    ui[#ui + 1] = { type = "text", value = notice, style = "caption" }
-  end
-
   local stats = (type(reviewState) == "table" and type(reviewState.stats) == "table") and reviewState.stats or {}
-  ui[#ui + 1] = { type = "metric", label = "待审热词", value = tostring(stats.pending_count or 0), unit = "条" }
-  ui[#ui + 1] = { type = "metric", label = "自动规则", value = tostring(stats.rules_count or 0), unit = "条" }
-  ui[#ui + 1] = { type = "metric", label = "全部沉淀", value = tostring(stats.hotwords_count or 0), unit = "条" }
-
+  local summary = "待审 " .. tostring(stats.pending_count or 0) ..
+    " · 规则 " .. tostring(stats.rules_count or 0) ..
+    " · 热词 " .. tostring(stats.hotwords_count or 0)
   ui[#ui + 1] = {
-    type = "button",
-    key = "tab_review",
-    label = (panelTab == "review" and "• " or "") .. "静默学习审核",
+    type = "text",
+    value = notice ~= "" and (notice .. "  (" .. summary .. ")") or summary,
+    style = "caption",
   }
-  ui[#ui + 1] = {
-    type = "button",
-    key = "tab_archive",
-    label = (panelTab == "archive" and "• " or "") .. "历史沉淀",
-  }
-  ui[#ui + 1] = { type = "button", key = "refresh_all", label = "刷新" }
-  ui[#ui + 1] = { type = "button", key = "host:settings", label = "设置" }
 
   if type(reviewState) ~= "table" then
-    ui[#ui + 1] = { type = "text", value = "正在连接服务端获取学习记录… 点「设置」可检查地址与密钥。", style = "caption" }
-    return ui
-  end
-
-  if panelTab == "archive" then
-    local archive = type(reviewState.archive) == "table" and reviewState.archive or {}
-    ui[#ui + 1] = { type = "section", label = "历史沉淀词库（按最近使用）" }
-    if #archive == 0 then
-      ui[#ui + 1] = { type = "text", value = "暂无已沉淀词条。", style = "caption" }
-      return ui
-    end
-    local limit = math.min(#archive, 14)
-    for i = 1, limit do
-      local item = archive[i]
-      local term = trim(item.term or "")
-      local alias = trim(item.alias or "")
-      local head = (alias ~= "" and alias ~= term) and (alias .. " → " .. term) or term
-      local kind = item.is_rule and "自动规则" or "热词"
-      ui[#ui + 1] = {
-        type = "text",
-        value = head .. "（" .. kind .. " · " .. tostring(item.frequency or 1) .. "次 · " .. sourceLabel(item.source or "") .. "）",
-      }
-      if not item.is_rule and alias ~= "" and alias ~= term then
-        ui[#ui + 1] = { type = "button", key = "arch_approve:" .. tostring(i), label = "✓ 升规则" }
-      end
-      ui[#ui + 1] = { type = "button", key = "arch_reject:" .. tostring(i), label = "✕ 删掉" }
-    end
-    return ui
-  end
-
-  local pending = type(reviewState.pending) == "table" and reviewState.pending or {}
-  local rules = type(reviewState.rules) == "table" and reviewState.rules or {}
-  ui[#ui + 1] = { type = "section", label = "待二次审核（✓ 升为自动 / ✕ 删误判）" }
-  if #pending == 0 then
-    ui[#ui + 1] = {
-      type = "text",
-      value = "暂无待审热词；平时语音后改字会自动收集到这里。",
-      style = "caption",
-    }
+    ui[#ui + 1] = { type = "text", value = "正在连接服务端获取学习记录…", style = "caption" }
   else
-    local limit = math.min(#pending, 7)
-    for i = 1, limit do
-      local item = pending[i]
-      local term = trim(item.term or "")
-      local alias = trim(item.alias or "")
-      local head = (alias ~= "" and alias ~= term) and (alias .. " → " .. term) or term
+    local list, idx = currentListAndCursor()
+    if #list == 0 then
+      local emptyMsg = panelTab == "rules" and "暂无自动纠错规则。"
+        or (panelTab == "archive" and "暂无已沉淀词条。" or "暂无待审热词；平时语音后改字会自动出现在这里。")
+      ui[#ui + 1] = { type = "text", value = emptyMsg }
+    else
+      local item = list[idx]
+      local tabLabel = panelTab == "rules" and "自动规则" or (panelTab == "archive" and (item.is_rule and "自动规则" or "热词") or "待审")
+      local freq = tostring(item.frequency or 1)
+      local src = sourceLabel(item.source or "")
       ui[#ui + 1] = {
         type = "text",
-        value = head .. "（" .. tostring(item.frequency or 1) .. "次 · " .. sourceLabel(item.source or "") .. "）",
+        value = tabLabel .. " " .. tostring(idx) .. "/" .. tostring(#list) .. " · " .. src .. " · " .. freq .. "次",
+        style = "caption",
       }
-      if item.can_promote then
-        ui[#ui + 1] = { type = "button", key = "approve:" .. tostring(i), label = "✓ 升为自动" }
+      if panelTab == "rules" then
+        ui[#ui + 1] = {
+          type = "text",
+          value = trim(item.original or "") .. "  →  " .. trim(item.replacement or ""),
+        }
+        ui[#ui + 1] = { type = "button", key = "undo_cur", label = "✕ 撤销规则" }
+      else
+        local term = trim(item.term or "")
+        local alias = trim(item.alias or "")
+        local head = (alias ~= "" and alias ~= term) and (alias .. "  →  " .. term) or term
+        ui[#ui + 1] = { type = "text", value = head }
+        if (panelTab == "review" and item.can_promote) or (panelTab == "archive" and not item.is_rule and alias ~= "" and alias ~= term) then
+          ui[#ui + 1] = { type = "button", key = "approve_cur", label = "✓ 升自动" }
+        end
+        ui[#ui + 1] = { type = "button", key = "reject_cur", label = "✕ 删掉" }
       end
-      ui[#ui + 1] = { type = "button", key = "reject:" .. tostring(i), label = "✕ 删掉" }
+      if #list > 1 then
+        ui[#ui + 1] = { type = "button", key = "prev_cur", label = "‹ 上条" }
+        ui[#ui + 1] = { type = "button", key = "next_cur", label = "下条 ›" }
+      end
     end
   end
 
   ui[#ui + 1] = { type = "divider" }
-  ui[#ui + 1] = { type = "section", label = "已生效自动规则（" .. tostring(stats.rules_count or #rules) .. " 条）" }
-  if #rules == 0 then
-    ui[#ui + 1] = { type = "text", value = "暂无自动替换规则。", style = "caption" }
-  else
-    local limit = math.min(#rules, 7)
-    for i = 1, limit do
-      local rule = rules[i]
-      ui[#ui + 1] = {
-        type = "text",
-        value = trim(rule.original or "") .. " → " .. trim(rule.replacement or "") ..
-          "（" .. tostring(rule.frequency or 1) .. "次）",
-      }
-      ui[#ui + 1] = { type = "button", key = "undo:" .. tostring(i), label = "✕ 撤销" }
-    end
-  end
+  ui[#ui + 1] = {
+    type = "button",
+    key = "tab_review",
+    label = (panelTab == "review" and "• " or "") .. "待审" .. tostring(stats.pending_count or 0),
+  }
+  ui[#ui + 1] = {
+    type = "button",
+    key = "tab_rules",
+    label = (panelTab == "rules" and "• " or "") .. "规则" .. tostring(stats.rules_count or 0),
+  }
+  ui[#ui + 1] = {
+    type = "button",
+    key = "tab_archive",
+    label = (panelTab == "archive" and "• " or "") .. "全部" .. tostring(stats.hotwords_count or 0),
+  }
+  ui[#ui + 1] = { type = "button", key = "refresh_all", label = "刷新" }
+  ui[#ui + 1] = { type = "button", key = "host:settings", label = "设置" }
   return ui
 end
 
@@ -555,6 +552,8 @@ function plugin.getPanelState(inputText)
     freshOpen = true
   end
   if freshOpen or not reviewLoaded then
+    cursors.review = 1
+    cursors.rules = 1
     fetchReviewState()
   end
 
@@ -581,51 +580,37 @@ end
 
 function plugin.onPanelAction(actionId)
   actionId = actionId or ""
-  local pending = (type(reviewState) == "table" and type(reviewState.pending) == "table") and reviewState.pending or {}
-  local rules = (type(reviewState) == "table" and type(reviewState.rules) == "table") and reviewState.rules or {}
-  local archive = (type(reviewState) == "table" and type(reviewState.archive) == "table") and reviewState.archive or {}
+  local list, idx = currentListAndCursor()
+  local item = list[idx]
 
   if actionId == "tab_review" then
     panelTab = "review"
     if not reviewLoaded then fetchReviewState() end
+  elseif actionId == "tab_rules" then
+    panelTab = "rules"
+    if not reviewLoaded then fetchReviewState() end
   elseif actionId == "tab_archive" then
     panelTab = "archive"
     if not reviewLoaded then fetchReviewState() end
+  elseif actionId == "prev_cur" then
+    if #list > 1 then
+      cursors[panelTab] = idx > 1 and (idx - 1) or #list
+    end
+  elseif actionId == "next_cur" then
+    if #list > 1 then
+      cursors[panelTab] = idx < #list and (idx + 1) or 1
+    end
   elseif actionId == "refresh_all" then
     if trim(originalText) ~= "" then
       fetchInstantCandidates()
     end
     fetchReviewState()
-  elseif actionId:match("^approve:(%d+)$") then
-    local idx = tonumber(actionId:match("^approve:(%d+)$"))
-    local item = idx and pending[idx]
-    if item then
-      runReviewAction({ action = "approve", term = item.term, alias = item.alias, app_id = "cyime-android" })
-    end
-  elseif actionId:match("^reject:(%d+)$") then
-    local idx = tonumber(actionId:match("^reject:(%d+)$"))
-    local item = idx and pending[idx]
-    if item then
-      runReviewAction({ action = "reject", term = item.term, alias = item.alias, app_id = "cyime-android" })
-    end
-  elseif actionId:match("^undo:(%d+)$") then
-    local idx = tonumber(actionId:match("^undo:(%d+)$"))
-    local rule = idx and rules[idx]
-    if rule then
-      runReviewAction({ action = "undo", original = rule.original, replacement = rule.replacement, app_id = "cyime-android" })
-    end
-  elseif actionId:match("^arch_approve:(%d+)$") then
-    local idx = tonumber(actionId:match("^arch_approve:(%d+)$"))
-    local item = idx and archive[idx]
-    if item then
-      runReviewAction({ action = "approve", term = item.term, alias = item.alias, app_id = "cyime-android" })
-    end
-  elseif actionId:match("^arch_reject:(%d+)$") then
-    local idx = tonumber(actionId:match("^arch_reject:(%d+)$"))
-    local item = idx and archive[idx]
-    if item then
-      runReviewAction({ action = "reject", term = item.term, alias = item.alias, app_id = "cyime-android" })
-    end
+  elseif actionId == "approve_cur" and item and panelTab ~= "rules" then
+    runReviewAction({ action = "approve", term = item.term, alias = item.alias, app_id = "cyime-android" })
+  elseif actionId == "reject_cur" and item and panelTab ~= "rules" then
+    runReviewAction({ action = "reject", term = item.term, alias = item.alias, app_id = "cyime-android" })
+  elseif actionId == "undo_cur" and item and panelTab == "rules" then
+    runReviewAction({ action = "undo", original = item.original, replacement = item.replacement, app_id = "cyime-android" })
   end
   awaitingRefresh = true
 end

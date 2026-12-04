@@ -189,7 +189,13 @@ def confirm(path, original, replacement, *, app_id="", source="manual", asr_prov
             )
 
 
-_AUTO_HOTWORD_SOURCES = ("cyime-commit-watch", "cyime-field-edit", "doubao-mac")
+_AUTO_HOTWORD_SOURCES = (
+    "cyime-commit-watch",
+    "cyime-field-edit",
+    "doubao-mac",
+    "windows-edit-watch",
+    "edit-watch",
+)
 _DAY_NS = 86_400 * 1_000_000_000
 
 

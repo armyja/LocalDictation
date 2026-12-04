@@ -1,11 +1,16 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from local_dictation.edit_learning import (correction_candidate, detect_reverted_rule,
                                            extract_teacher_hotwords,
                                            extract_teacher_safe_corrections,
                                            infer_commit_correction,
-                                           is_safe_auto_promote_pair)
-from local_dictation.lexicon import pronunciation_index
+                                           is_safe_auto_promote_pair,
+                                           learn_from_post_voice_edit,
+                                           touch_matched_hotwords)
+from local_dictation.lexicon import list_entries, pronunciation_index
+from local_dictation.personalization import Personalization
 
 
 class EditLearningTests(unittest.TestCase):
@@ -150,3 +155,53 @@ class EditLearningTests(unittest.TestCase):
             ("干饭三剑客", "干饭三健客"),
         )
         self.assertIsNone(detect_reverted_rule("马海蓉来了", "马海蓉来了。", "荣", rules))
+
+    def test_learn_from_post_voice_edit_supports_windows_offline_pipeline(self):
+        with TemporaryDirectory() as tmpdir:
+            settings_path = Path(tmpdir) / "settings.toml"
+            settings_path.write_text('hotkey = "F8"\n', encoding="utf-8")
+            profile = Personalization(settings_path)
+
+            long_voice = "今天下午我们在会议室讨论干饭三剑客这个新需求转测的事情"
+            long_edited = "今天下午我们在会议室讨论干饭三健客这个新需求转测的事情"
+            first = learn_from_post_voice_edit(
+                profile,
+                raw_text=long_voice,
+                final_text=long_voice,
+                edited_text=long_edited,
+                utterance_id="win-utt-1",
+                app_id="notepad.exe",
+                source="windows-edit-watch",
+            )
+            self.assertEqual(first["learned"], {"alias": "干饭三剑客", "term": "干饭三健客"})
+            self.assertIsNone(first["promoted"])
+            self.assertNotIn("干饭三剑客", profile.learned)
+
+            second = learn_from_post_voice_edit(
+                profile,
+                raw_text="干饭三剑客。",
+                final_text="干饭三剑客。",
+                edited_text="干饭三健客。",
+                utterance_id="win-utt-2",
+                app_id="notepad.exe",
+                source="windows-edit-watch",
+            )
+            self.assertEqual(second["promoted"], {"original": "干饭三剑客", "replacement": "干饭三健客"})
+            self.assertEqual(profile.learned.get("干饭三剑客"), "干饭三健客")
+
+            touched = touch_matched_hotwords(profile, "今天我看了干饭三健客。")
+            self.assertGreaterEqual(touched, 1)
+            entries = {e["term"]: e for e in list_entries(profile.lexicon_path)}
+            self.assertGreaterEqual(entries["干饭三健客"]["frequency"], 2)
+
+            undone = learn_from_post_voice_edit(
+                profile,
+                raw_text="干饭三剑客。",
+                final_text="干饭三健客。",
+                edited_text="干饭三剑客。",
+                utterance_id="win-utt-3",
+                app_id="notepad.exe",
+                source="windows-edit-watch",
+            )
+            self.assertEqual(undone["undone"], {"original": "干饭三剑客", "replacement": "干饭三健客"})
+            self.assertNotIn("干饭三剑客", profile.learned)

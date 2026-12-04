@@ -12,13 +12,14 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
-from time import monotonic
+from time import monotonic, time_ns
+from uuid import uuid4
 
-from . import lexicon_transfer
+from . import lexicon, lexicon_transfer
 from .core import Dictation, SAMPLE_RATE, Transcript
 from .correction_bar import CorrectionSession, build_correction_init, find_post_final_suggestion
 from .correction_dialog import CorrectionDialog
-from .edit_learning import correction_candidate
+from .edit_learning import learn_from_post_voice_edit, touch_matched_hotwords
 from .lexicon_editor import LexiconEditor
 from .personalization import Personalization
 from .selection import Selection, read_selection
@@ -38,6 +39,8 @@ class _EditWatch:
     guard: NativeEditGuard
     text: str
     expires: float
+    raw_text: str = ""
+    utterance_id: str = ""
     verified: bool = False
     check_at: float | None = None
 
@@ -191,6 +194,8 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
     target = None
     guard = None
     typed = None
+    last_raw_text = ""
+    last_prune_ns = 0
     interrupted = False
     learning = False
     loading = False
@@ -319,11 +324,24 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
     def engine_key(settings):
         return settings.hotword_score if settings.uses_hotwords else None
 
+    def maybe_prune_stale_hotwords(profile):
+        nonlocal last_prune_ns
+        now_ns = time_ns()
+        if now_ns - last_prune_ns < 6 * 3600 * 1_000_000_000:
+            return
+        last_prune_ns = now_ns
+        try:
+            if lexicon.prune_stale_auto_hotwords(profile.lexicon_path, ttl_days=30, now_ns=now_ns):
+                profile._load_lexicon()
+        except OSError:
+            pass
+
     def check_settings():
         nonlocal loading, next_check
         if worker is not None or learning or settings_process is not None or monotonic() < next_check:
             return
         next_check = monotonic() + 0.4
+        maybe_prune_stale_hotwords(personalization)
         try:
             if loading:
                 if reload_results.empty():
@@ -723,7 +741,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         nonlocal edit_watch, pending_correction, pending_until
         if pending_correction is not None and (not personalization.learning_enabled or now >= pending_until):
             pending_correction = None
-            if status.get().startswith(("发现改字候选", "已记入候选：")):
+            if status.get().startswith(("发现改字候选", "已记入候选：", "已自动学会：", "已自动撤销：")):
                 ready()
         if edit_watch is None:
             return
@@ -740,24 +758,38 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             revised = edit_watch.guard.revised_text()
             if revised is None:
                 edit_watch = None
-            elif match := correction_candidate(edit_watch.text, revised, personalization.pronunciations):
-                wrong, right = match
-                original_text = edit_watch.text
-                pending_correction, pending_until = match, now + 60
+                return
+            original_text = edit_watch.text
+            raw_text = edit_watch.raw_text or original_text
+            utterance_id = edit_watch.utterance_id
+            try:
+                outcome = learn_from_post_voice_edit(
+                    personalization,
+                    raw_text=raw_text,
+                    final_text=original_text,
+                    edited_text=revised,
+                    utterance_id=utterance_id,
+                    app_id=foreground_process_name(),
+                    source="windows-edit-watch",
+                )
+            except (OSError, ValueError):
+                outcome = {"undone": None, "learned": None, "promoted": None}
+            if outcome["undone"] is not None:
+                undone = outcome["undone"]
+                pending_correction = None
                 edit_watch = None
-                learned_candidate = False
-                try:
-                    personalization.remember_hotword(
-                        right,
-                        alias=wrong,
-                        source="edit-watch",
-                        original_text=original_text,
-                        revised_text=revised,
-                    )
-                    learned_candidate = True
-                except (OSError, ValueError):
-                    learned_candidate = False
-                status.set(f"已记入候选：{wrong} → {right}" if learned_candidate else "发现改字候选 · 右键托盘确认")
+                status.set(f"已自动撤销：{undone['original']} → {undone['replacement']}")
+            elif outcome["promoted"] is not None:
+                promoted = outcome["promoted"]
+                pending_correction = None
+                edit_watch = None
+                status.set(f"已自动学会：{promoted['original']} → {promoted['replacement']}")
+            elif outcome["learned"] is not None:
+                learned = outcome["learned"]
+                pending_correction = (learned["alias"], learned["term"])
+                pending_until = now + 60
+                edit_watch = None
+                status.set(f"已记入候选：{learned['alias']} → {learned['term']}")
         except RuntimeError:
             edit_watch = None
 
@@ -815,6 +847,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 status.set(str(error))
                 continue
             typed = None
+            last_raw_text = ""
             preview = StablePreview()
             interrupted = False
             active_turn = turn
@@ -995,6 +1028,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             except (OSError, RuntimeError, ValueError) as error:
                 cancel(str(error))
         if latest is not None and latest.final:
+            last_raw_text = (latest.text or "").strip()
             if active_turn is not None:
                 for key, turn in tuple(held.items()):
                     if turn is active_turn:
@@ -1005,8 +1039,17 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             if not interrupted and mode != "snippet":
                 if typed and guard is not None:
                     last_dictation = (target, guard, typed)
+                    with suppress(OSError):
+                        touch_matched_hotwords(personalization, typed)
                     if personalization.learning_enabled and len(typed) <= 512:
-                        edit_watch = _EditWatch(target, guard, typed, monotonic() + 12)
+                        edit_watch = _EditWatch(
+                            target,
+                            guard,
+                            typed,
+                            monotonic() + 12,
+                            raw_text=last_raw_text or typed,
+                            utterance_id=uuid4().hex,
+                        )
                 if mode == "retry":
                     status.set("已替换上一段" if typed else "没有识别到语音，已保留上一段")
                 else:
@@ -1047,6 +1090,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         tray = TrayIcon(events.put)
         status.trace_add("write", lambda *_: tray.status(status.get()))
         apply_settings(personalization, engine)
+        maybe_prune_stale_hotwords(personalization)
         ready()
         if first_run and has_trigger_settings:
             root.after_idle(open_settings_window, "keys")

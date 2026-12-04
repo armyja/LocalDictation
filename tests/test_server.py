@@ -554,7 +554,7 @@ class GatewayServerTests(unittest.TestCase):
         repo_root = Path(__file__).resolve().parent.parent
         archives = build_plugins(repo_root)
         names = {path.name for path in archives}
-        self.assertIn("local-dictation-tool-0.5.5.xipk", names)
+        self.assertIn("local-dictation-tool-0.5.6.xipk", names)
         self.assertIn("local-dictation-asr-0.3.3.xipk", names)
         for archive in archives:
             with zipfile.ZipFile(archive, "r") as zf:
