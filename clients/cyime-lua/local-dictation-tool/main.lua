@@ -210,62 +210,78 @@ local function isSingleCjkChar(text)
   return runeCount(text) == 1 and #text >= 3 and not CJK_PUNCT[text]
 end
 
-function plugin.onPluginEvent(eventType, payload)
-  if eventType == "text_committed" and type(payload) == "table" then
-    if payload.is_paste then
+local function nowSeconds()
+  if type(host) == "table" and type(host.crypto) == "table" and type(host.crypto.epochSeconds) == "function" then
+    local ok, sec = pcall(host.crypto.epochSeconds)
+    if ok and type(sec) == "number" then
+      return sec
+    end
+  end
+  return nil
+end
+
+local function handleTextCommitted(payload)
+  if payload.is_paste then
+    return
+  end
+  local committed = trim(payload.committed_text or "")
+  if committed == "" then
+    return
+  end
+  local previous = lastPhraseCommitted ~= "" and lastPhraseCommitted or lastCommitted
+  lastCommitted = committed
+  pushRecentCommitted(committed)
+
+  local now = nowSeconds()
+  local single = runeCount(committed) == 1
+  local targets = {}
+  if single then
+    local withinWindow = now == nil or shortBufferAt == 0 or (now - shortBufferAt <= 4)
+    if withinWindow and shortBuffer ~= "" then
+      shortBuffer = shortBuffer .. committed
+    else
+      shortBuffer = committed
+    end
+    shortBufferAt = now or 0
+    if runeCount(shortBuffer) >= 2 and runeCount(shortBuffer) <= 12 then
+      targets[#targets + 1] = shortBuffer
+    end
+    if isSingleCjkChar(committed) then
+      targets[#targets + 1] = committed
+    end
+    if #targets == 0 then
       return
     end
-    local committed = trim(payload.committed_text or "")
-    if committed ~= "" then
-      local previous = lastPhraseCommitted ~= "" and lastPhraseCommitted or lastCommitted
-      lastCommitted = committed
-      pushRecentCommitted(committed)
+  else
+    if runeCount(committed) >= 3 then
+      lastPhraseCommitted = committed
+    end
+    shortBuffer = ""
+    shortBufferAt = 0
+    if runeCount(committed) >= 2 and runeCount(committed) <= 24 then
+      targets[#targets + 1] = committed
+    end
+  end
 
-      local now = os.time()
-      local single = runeCount(committed) == 1
-      local targets = {}
-      if single then
-        if now - shortBufferAt <= 4 and shortBuffer ~= "" then
-          shortBuffer = shortBuffer .. committed
-        else
-          shortBuffer = committed
-        end
-        shortBufferAt = now
-        if runeCount(shortBuffer) >= 2 and runeCount(shortBuffer) <= 12 then
-          targets[#targets + 1] = shortBuffer
-        end
-        if isSingleCjkChar(committed) then
-          targets[#targets + 1] = committed
-        end
-        if #targets == 0 then
-          return
-        end
-      else
-        if runeCount(committed) >= 3 then
-          lastPhraseCommitted = committed
-        end
+  if baseUrl() ~= "" then
+    for _, observeTarget in ipairs(targets) do
+      local ok, data = pcall(postJson, "/v1/observe-commit", {
+        committed_text = observeTarget,
+        previous_text = previous ~= observeTarget and previous or "",
+        app_id = "cyime-android",
+      }, 1200)
+      if ok and type(data) == "table" and type(data.learned_hotword) == "table" then
         shortBuffer = ""
         shortBufferAt = 0
-        if runeCount(committed) >= 2 and runeCount(committed) <= 24 then
-          targets[#targets + 1] = committed
-        end
-      end
-
-      if baseUrl() ~= "" then
-        for _, observeTarget in ipairs(targets) do
-          local ok, data = pcall(postJson, "/v1/observe-commit", {
-            committed_text = observeTarget,
-            previous_text = previous ~= observeTarget and previous or "",
-            app_id = "cyime-android",
-          }, 1200)
-          if ok and type(data) == "table" and type(data.learned_hotword) == "table" then
-            shortBuffer = ""
-            shortBufferAt = 0
-            break
-          end
-        end
+        break
       end
     end
+  end
+end
+
+function plugin.onPluginEvent(eventType, payload)
+  if eventType == "text_committed" and type(payload) == "table" then
+    pcall(handleTextCommitted, payload)
   end
 end
 
