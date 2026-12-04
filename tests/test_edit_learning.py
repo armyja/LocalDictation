@@ -1,6 +1,7 @@
 import unittest
 
-from local_dictation.edit_learning import (correction_candidate, extract_teacher_hotwords,
+from local_dictation.edit_learning import (correction_candidate, detect_reverted_rule,
+                                           extract_teacher_hotwords,
                                            extract_teacher_safe_corrections,
                                            infer_commit_correction,
                                            is_safe_auto_promote_pair)
@@ -135,3 +136,17 @@ class EditLearningTests(unittest.TestCase):
         ):
             with self.subTest(voice=voice, commit=commit):
                 self.assertIsNone(infer_commit_correction(voice, commit))
+
+    def test_detect_reverted_rule(self):
+        rules = {"马海荣": "马海蓉", "干饭三剑客": "干饭三健客"}
+        for edit in ("荣", "海荣", "马海荣来了。"):
+            with self.subTest(edit=edit):
+                self.assertEqual(
+                    detect_reverted_rule("马海荣来了", "马海蓉来了。", edit, rules),
+                    ("马海荣", "马海蓉"),
+                )
+        self.assertEqual(
+            detect_reverted_rule("干饭三剑客", "干饭三健客。", "剑", rules),
+            ("干饭三剑客", "干饭三健客"),
+        )
+        self.assertIsNone(detect_reverted_rule("马海蓉来了", "马海蓉来了。", "荣", rules))

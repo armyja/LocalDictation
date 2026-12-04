@@ -297,6 +297,44 @@ def _expand_span_in_sentence(clean_v: str, start: int, end: int, replacement: st
     return clean_v[left:right], clean_v[left:start] + replacement + clean_v[end:right]
 
 
+def detect_reverted_rule(
+    raw_text: str,
+    final_text: str,
+    edited_text: str,
+    active_rules: dict[str, str],
+) -> tuple[str, str] | None:
+    """Return (wrong, right) if edited_text reverts an auto-applied rule on this utterance."""
+    clean_raw = _PUNCT_SPACE.sub("", raw_text or "")
+    clean_final = _PUNCT_SPACE.sub("", final_text or "")
+    clean_edit = _PUNCT_SPACE.sub("", edited_text or "")
+    if not clean_raw or not clean_final or not clean_edit or clean_raw == clean_final or not active_rules:
+        return None
+
+    fired = [
+        (wrong, right)
+        for wrong, right in active_rules.items()
+        if wrong and right and wrong != right and wrong in clean_raw and right in clean_final and wrong not in clean_final
+    ]
+    if not fired:
+        return None
+
+    inferred = infer_commit_correction(clean_final, clean_edit)
+    if inferred is not None:
+        rev_wrong, rev_right = inferred
+        for wrong, right in fired:
+            if rev_wrong == right and rev_right == wrong:
+                return wrong, right
+
+    for wrong, right in fired:
+        if wrong in clean_edit and right not in clean_edit:
+            return wrong, right
+        if len(clean_edit) == 1 and len(wrong) == len(right):
+            diffs = [(a, b) for a, b in zip(wrong, right) if a != b]
+            if len(diffs) == 1 and diffs[0][0] == clean_edit:
+                return wrong, right
+    return None
+
+
 def is_safe_auto_promote_pair(wrong: str, right: str) -> bool:
     """Return True when a multi-utterance observed Han pair is safe to promote to auto-correction."""
     if not wrong or not right or wrong == right or len(wrong) != len(right):

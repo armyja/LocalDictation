@@ -133,10 +133,23 @@ class GatewayRuntime:
         self._lock = Lock()
         self.profile = self.profile_factory(self.settings_path)
         self._watcher = SettingsWatcher(self.settings_path, self.profile.lexicon_path)
+        self._last_prune_ns = 0
+        self._maybe_prune_stale_hotwords()
+
+    def _maybe_prune_stale_hotwords(self) -> None:
+        now = time_ns()
+        if now - self._last_prune_ns < 6 * 3600 * 1_000_000_000:
+            return
+        self._last_prune_ns = now
+        pruned = lexicon.prune_stale_auto_hotwords(self.profile.lexicon_path, ttl_days=30, now_ns=now)
+        if pruned:
+            self.profile = self.profile_factory(self.settings_path)
+            print(f"[ttl-prune] expired 1-shot hotwords: {len(pruned)}", flush=True)
 
     def _reload_if_needed(self) -> None:
         if self._watcher.changed():
             self.profile = self.profile_factory(self.settings_path)
+        self._maybe_prune_stale_hotwords()
 
     def authorize(self, headers) -> bool:
         if not self.api_key:
@@ -194,7 +207,12 @@ class GatewayRuntime:
             db_path, audio_root = self._utterance_paths()
             save_audio = self.save_audio
             max_audio_mb = self.max_audio_mb
-        return utterances.save_utterance(
+            check_text = final_text or raw_text
+            used_terms = [
+                term for term in profile.learned_hotwords
+                if len(term) >= 2 and (term in check_text or (term.isascii() and term.casefold() in check_text.casefold()))
+            ]
+        utt_id = utterances.save_utterance(
             db_path,
             audio_root,
             pcm=pcm,
@@ -209,6 +227,9 @@ class GatewayRuntime:
             save_audio=save_audio,
             max_audio_mb=max_audio_mb,
         )
+        if used_terms:
+            lexicon.touch_used_hotwords(profile.lexicon_path, used_terms)
+        return utt_id
 
     def transcribe_wav(
         self,
@@ -683,35 +704,17 @@ class GatewayRuntime:
         )
         learned_from_field_edit = None
         promoted_from_field_edit = None
+        undone_rule = None
         if matched is None:
             probe_pairs = self._recent_voice_candidates(
                 db_path, app_id=app_id, exclude_text=original, extra_text=recent_voice
             )
-            with self._lock:
-                self._reload_if_needed()
-                if self.profile.learning_enabled and not lexicon.is_app_history_disabled(
-                    self.profile.lexicon_path, app_id
-                ):
-                    for utt_id, voice_text in probe_pairs:
-                        inferred = edit_learning.infer_commit_correction(
-                            voice_text, original, self.profile.pronunciations
-                        )
-                        if inferred is None:
-                            continue
-                        wrong, right = inferred
-                        try:
-                            learned_from_field_edit, promoted_from_field_edit = self._record_inferred_edit(
-                                wrong=wrong,
-                                right=right,
-                                voice_text=voice_text,
-                                edited_text=original,
-                                utterance_id=utt_id,
-                                app_id=app_id,
-                                source="cyime-field-edit",
-                            )
-                        except ValueError:
-                            pass
-                        break
+            learned_from_field_edit, promoted_from_field_edit, undone_rule, _ = self._process_post_voice_edit(
+                edited_text=original,
+                probe_pairs=probe_pairs,
+                app_id=app_id,
+                source="cyime-field-edit",
+            )
         matched_id = matched["id"] if matched else ""
         teacher_text = (matched.get("teacher_text") or "").strip() if matched else ""
         doubao_status = "ambiguous" if match_status == "ambiguous" else "none"
@@ -833,6 +836,7 @@ class GatewayRuntime:
             "candidates": candidates[:8],
             "learned_from_field_edit": learned_from_field_edit,
             "promoted_from_field_edit": promoted_from_field_edit,
+            "undone_rule": undone_rule,
         }
 
     def _recent_voice_candidates(
@@ -842,23 +846,102 @@ class GatewayRuntime:
         app_id: str,
         exclude_text: str,
         extra_text: str = "",
-    ) -> list[tuple[str, str]]:
-        """Collect recent 45s voice utterances with IDs first, falling back to extra_text."""
+    ) -> list[tuple[str, str, str]]:
+        """Collect recent 45s (id, raw_text, final_text) tuples, falling back to extra_text."""
         cutoff_ns = time_ns() - 45 * 1_000_000_000
-        pairs: list[tuple[str, str]] = []
+        pairs: list[tuple[str, str, str]] = []
         seen_texts: set[str] = set()
         for item in utterances.list_utterances(db_path, limit=5):
             if int(item.get("created_at", 0) or 0) < cutoff_ns:
                 continue
             if app_id and item.get("app_id") not in ("", app_id):
                 continue
-            text = (item.get("final_text") or item.get("raw_text") or "").strip()
-            if text and text != exclude_text:
-                pairs.append((str(item.get("id") or ""), text))
-                seen_texts.add(text)
+            raw_txt = (item.get("raw_text") or "").strip()
+            final_txt = (item.get("final_text") or raw_txt).strip()
+            if final_txt and final_txt != exclude_text:
+                pairs.append((str(item.get("id") or ""), raw_txt or final_txt, final_txt))
+                seen_texts.add(final_txt)
         if extra_text and extra_text != exclude_text and extra_text not in seen_texts:
-            pairs.append(("", extra_text))
+            pairs.append(("", extra_text, extra_text))
         return pairs
+
+    def _maybe_undo_reverted_rule(
+        self,
+        *,
+        raw_text: str,
+        final_text: str,
+        edited_text: str,
+        app_id: str,
+        source: str,
+    ) -> dict | None:
+        reverted = edit_learning.detect_reverted_rule(
+            raw_text, final_text, edited_text, self.profile.learned
+        )
+        if reverted is None:
+            return None
+        wrong, right = reverted
+        if lexicon.forget(
+            self.profile.lexicon_path,
+            wrong,
+            expected=right,
+            app_id=app_id,
+            source=source,
+            event_type="undo",
+            remove_alias=True,
+            original_text=final_text,
+            revised_text=edited_text,
+        ):
+            self.profile = self.profile_factory(self.settings_path)
+            print(f"[auto-undo] {wrong} -> {right}", flush=True)
+            return {"original": wrong, "replacement": right}
+        return None
+
+    def _process_post_voice_edit(
+        self,
+        *,
+        edited_text: str,
+        probe_pairs: list[tuple[str, str, str]],
+        app_id: str,
+        source: str,
+    ) -> tuple[dict | None, dict | None, dict | None, str]:
+        """Handle auto-undo first, otherwise infer and record hotword/promoted rule."""
+        with self._lock:
+            self._reload_if_needed()
+            if not self.profile.learning_enabled or lexicon.is_app_history_disabled(
+                self.profile.lexicon_path, app_id
+            ):
+                return None, None, None, ""
+            for _, raw_text, final_text in probe_pairs:
+                undone = self._maybe_undo_reverted_rule(
+                    raw_text=raw_text,
+                    final_text=final_text,
+                    edited_text=edited_text,
+                    app_id=app_id,
+                    source=source,
+                )
+                if undone is not None:
+                    return None, None, undone, final_text
+            for utt_id, _, voice_text in probe_pairs:
+                inferred = edit_learning.infer_commit_correction(
+                    voice_text, edited_text, self.profile.pronunciations
+                )
+                if inferred is None:
+                    continue
+                wrong, right = inferred
+                try:
+                    learned, promoted = self._record_inferred_edit(
+                        wrong=wrong,
+                        right=right,
+                        voice_text=voice_text,
+                        edited_text=edited_text,
+                        utterance_id=utt_id,
+                        app_id=app_id,
+                        source=source,
+                    )
+                    return learned, promoted, None, voice_text
+                except ValueError:
+                    continue
+        return None, None, None, ""
 
     def _record_inferred_edit(
         self,
@@ -907,52 +990,34 @@ class GatewayRuntime:
         return {"alias": wrong, "term": right}, promoted
 
     def observe_commit(self, payload: dict) -> dict:
-        """Observe a recent keyboard commit and learn candidates (auto-promoting repeated edits)."""
+        """Observe a recent keyboard commit, undoing reverted rules or learning edits."""
         if not isinstance(payload, dict):
             raise ValueError("Observe payload must be a JSON object.")
         committed = str(payload.get("committed_text") or "").strip()
         previous = str(payload.get("previous_text") or "").strip()
         app_id = str(payload.get("app_id") or "").strip()
         if not committed:
-            return {"ok": True, "learned_hotword": None, "promoted": None}
+            return {"ok": True, "learned_hotword": None, "promoted": None, "undone_rule": None}
 
         db_path, _ = self._utterance_paths()
         probe_pairs = self._recent_voice_candidates(
             db_path, app_id=app_id, exclude_text=committed, extra_text=previous
         )
-
-        with self._lock:
-            self._reload_if_needed()
-            if not self.profile.learning_enabled or lexicon.is_app_history_disabled(
-                self.profile.lexicon_path, app_id
-            ):
-                return {"ok": True, "learned_hotword": None, "promoted": None}
-            for utt_id, voice_text in probe_pairs:
-                inferred = edit_learning.infer_commit_correction(
-                    voice_text, committed, self.profile.pronunciations
-                )
-                if inferred is None:
-                    continue
-                wrong, right = inferred
-                try:
-                    learned_hotword, promoted = self._record_inferred_edit(
-                        wrong=wrong,
-                        right=right,
-                        voice_text=voice_text,
-                        edited_text=committed,
-                        utterance_id=utt_id,
-                        app_id=app_id,
-                        source="cyime-commit-watch",
-                    )
-                    return {
-                        "ok": True,
-                        "learned_hotword": learned_hotword,
-                        "promoted": promoted,
-                        "voice_text": voice_text,
-                    }
-                except ValueError:
-                    continue
-        return {"ok": True, "learned_hotword": None, "promoted": None}
+        learned_hotword, promoted, undone_rule, voice_text = self._process_post_voice_edit(
+            edited_text=committed,
+            probe_pairs=probe_pairs,
+            app_id=app_id,
+            source="cyime-commit-watch",
+        )
+        resp = {
+            "ok": True,
+            "learned_hotword": learned_hotword,
+            "promoted": promoted,
+            "undone_rule": undone_rule,
+        }
+        if voice_text:
+            resp["voice_text"] = voice_text
+        return resp
 
     def get_lexicon(self) -> dict:
         with self._lock:

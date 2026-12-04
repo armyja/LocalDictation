@@ -489,6 +489,27 @@ class GatewayServerTests(unittest.TestCase):
         )
         self.assertEqual(third["text"], "干饭三健客。")
 
+        # Reverting an auto-applied correction immediately undoes and blocks re-promotion.
+        status3, obs3 = self._request(
+            "POST",
+            "/v1/observe-commit",
+            body=json.dumps({
+                "committed_text": "剑",
+                "app_id": "cyime-android",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status3, 200)
+        self.assertEqual(obs3["undone_rule"], {"original": "干饭三剑客", "replacement": "干饭三健客"})
+        self.assertIsNone(obs3["learned_hotword"])
+        self.assertNotIn("干饭三剑客", self.runtime.profile.learned)
+
+        fourth = self.runtime.transcribe_wav(
+            encode_wav_bytes(b"\x01\x00" * 800),
+            app_id="cyime-android",
+        )
+        self.assertEqual(fourth["text"], "干饭三剑客。")
+
     def test_cyime_plugin_packager_produces_valid_xipk_archives(self):
         repo_root = Path(__file__).resolve().parent.parent
         archives = build_plugins(repo_root)

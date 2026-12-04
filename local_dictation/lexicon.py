@@ -177,7 +177,12 @@ def confirm(path, original, replacement, *, app_id="", source="manual", asr_prov
             )
 
 
-def forget(path, original, expected=None, *, app_id="", source="manual"):
+_AUTO_HOTWORD_SOURCES = ("cyime-commit-watch", "cyime-field-edit", "doubao-mac")
+_DAY_NS = 86_400 * 1_000_000_000
+
+
+def forget(path, original, expected=None, *, app_id="", source="manual", event_type="forget",
+           remove_alias=False, original_text="", revised_text=""):
     if not path.is_file():
         return False
     now = time_ns()
@@ -192,6 +197,7 @@ def forget(path, original, expected=None, *, app_id="", source="manual"):
         ).rowcount > 0
         if deleted:
             target = expected or (row[0] if row else "")
+            action = "undo" if event_type == "undo" else "forget"
             database.execute(
                 """
                 INSERT INTO correction_events (
@@ -199,9 +205,79 @@ def forget(path, original, expected=None, *, app_id="", source="manual"):
                     app_id, source, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                ("forget", original, target, original, target, app_id, source, now),
+                (action, original_text or original, revised_text or target,
+                 original, target, app_id, source, now),
             )
+            if remove_alias and target:
+                _remove_alias(database, target, original)
+                database.execute(
+                    """
+                    INSERT INTO correction_events (
+                        event_type, original, revised, wrong_span, right_span,
+                        app_id, source, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    ("remove_alias", original, target, original, target, app_id, source, now),
+                )
         return deleted
+
+
+def touch_used_hotwords(path, terms, *, now_ns=None):
+    """Bump frequency and last_used_at when learned hotwords appear in final output."""
+    unique = [t for t in dict.fromkeys(terms or ()) if t]
+    if not unique or not path.is_file():
+        return 0
+    now = time_ns() if now_ns is None else int(now_ns)
+    updated = 0
+    with _connect(path, write=True) as database:
+        if not _has_table(database, "personal_entries"):
+            return 0
+        for term in unique:
+            updated += database.execute(
+                """
+                UPDATE personal_entries
+                SET frequency = frequency + 1, last_used_at = ?
+                WHERE term = ? AND disabled = 0
+                """,
+                (now, term),
+            ).rowcount
+    return updated
+
+
+def prune_stale_auto_hotwords(path, *, ttl_days=30, now_ns=None):
+    """Remove only unverified 1-shot auto-guessed hotwords unused for ttl_days."""
+    if ttl_days <= 0 or not path.is_file():
+        return []
+    now = time_ns() if now_ns is None else int(now_ns)
+    cutoff = now - int(ttl_days) * _DAY_NS
+    placeholders = ",".join("?" for _ in _AUTO_HOTWORD_SOURCES)
+    with _connect(path, write=True) as database:
+        if not _has_table(database, "personal_entries"):
+            return []
+        rows = database.execute(
+            f"""
+            SELECT term FROM personal_entries
+            WHERE disabled = 0
+              AND frequency <= 1
+              AND source IN ({placeholders})
+              AND last_used_at < ?
+              AND term NOT IN (SELECT replacement FROM corrections)
+            """,
+            (*_AUTO_HOTWORD_SOURCES, cutoff),
+        ).fetchall()
+        terms = [row[0] for row in rows]
+        for term in terms:
+            database.execute("DELETE FROM personal_entries WHERE term = ?", (term,))
+            database.execute(
+                """
+                INSERT INTO correction_events (
+                    event_type, original, revised, wrong_span, right_span,
+                    source, created_at
+                ) VALUES (?, ?, ?, ?, ?, 'ttl-prune', ?)
+                """,
+                ("remove_term", term, term, "", term, now),
+            )
+        return terms
 
 
 def _observe_pair(path, event_type, wrong_span, right_span, *, observation_key="", app_id="",

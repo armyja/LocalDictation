@@ -54,3 +54,32 @@ class LexiconV2Tests(unittest.TestCase):
         self.assertTrue(lexicon.forget(self.db_path, "盗拔模式", "豆包模式"))
         third = {**args, "original_text": "盗拔模式再次启动", "revised_text": "豆包模式再次启动"}
         self.assertEqual(lexicon.observe_teacher_pair(self.db_path, "盗拔模式", "豆包模式", **third), 0)
+
+    def test_ttl_prune_keeps_confirmed_reused_and_manual_hotwords(self):
+        lexicon.add_hotword(self.db_path, "噪声单次", alias="早声", source="cyime-commit-watch")
+        lexicon.add_hotword(self.db_path, "高频自动", alias="高拼", source="cyime-commit-watch")
+        lexicon.touch_used_hotwords(self.db_path, ["高频自动"])
+        lexicon.add_hotword(self.db_path, "手动记住", alias="受动", source="manual")
+        lexicon.confirm(self.db_path, "错词表", "规则目标", source="cyime-commit-watch")
+
+        stale_ns = 1_000_000_000_000_000_000
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.execute("UPDATE personal_entries SET last_used_at = ?, created_at = ?", (stale_ns, stale_ns))
+            db.commit()
+
+        lexicon.add_hotword(self.db_path, "新鲜热词", alias="心先", source="cyime-commit-watch")
+        fresh_ts = stale_ns + 31 * 86_400 * 1_000_000_000
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.execute("UPDATE personal_entries SET last_used_at = ? WHERE term = '新鲜热词'", (fresh_ts,))
+            db.commit()
+
+        pruned = lexicon.prune_stale_auto_hotwords(self.db_path, ttl_days=30, now_ns=fresh_ts)
+        self.assertEqual(pruned, ["噪声单次"])
+        remaining = {entry["term"] for entry in lexicon.list_entries(self.db_path)}
+        self.assertEqual(remaining, {"高频自动", "手动记住", "规则目标", "新鲜热词"})
+
+        rebuilt = lexicon.rebuild_from_events(self.db_path)
+        self.assertEqual(rebuilt, {"错词表": "规则目标"})
+        rebuilt_terms = {entry["term"] for entry in lexicon.list_entries(self.db_path)}
+        self.assertNotIn("噪声单次", rebuilt_terms)
+        self.assertIn("规则目标", rebuilt_terms)
