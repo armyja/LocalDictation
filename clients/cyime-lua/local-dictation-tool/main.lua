@@ -447,31 +447,30 @@ end
 local function buildUi()
   local ui = {}
   local stats = (type(reviewState) == "table" and type(reviewState.stats) == "table") and reviewState.stats or {}
-  local summary = "待审 " .. tostring(stats.pending_count or 0) ..
-    " · 规则 " .. tostring(stats.rules_count or 0) ..
-    " · 热词 " .. tostring(stats.hotwords_count or 0)
-  ui[#ui + 1] = {
-    type = "text",
-    value = notice ~= "" and (notice .. "  (" .. summary .. ")") or summary,
-    style = "caption",
-  }
 
   if type(reviewState) ~= "table" then
-    ui[#ui + 1] = { type = "text", value = "正在连接服务端获取学习记录…", style = "caption" }
+    ui[#ui + 1] = {
+      type = "text",
+      value = notice ~= "" and notice or "正在连接服务端获取学习记录…",
+      style = "caption",
+    }
   else
     local list, idx = currentListAndCursor()
     if #list == 0 then
       local emptyMsg = panelTab == "rules" and "暂无自动纠错规则。"
-        or (panelTab == "archive" and "暂无已沉淀词条。" or "暂无待审热词；平时语音后改字会自动出现在这里。")
+        or (panelTab == "archive" and "暂无已沉淀词条。" or "暂无待审热词；平时语音后改字会自动收集到这里。")
+      if notice ~= "" then
+        ui[#ui + 1] = { type = "text", value = notice, style = "caption" }
+      end
       ui[#ui + 1] = { type = "text", value = emptyMsg }
     else
       local item = list[idx]
-      local tabLabel = panelTab == "rules" and "自动规则" or (panelTab == "archive" and (item.is_rule and "自动规则" or "热词") or "待审")
-      local freq = tostring(item.frequency or 1)
-      local src = sourceLabel(item.source or "")
+      local tabLabel = panelTab == "rules" and "规则" or (panelTab == "archive" and (item.is_rule and "规则" or "热词") or "待审")
+      local meta = tabLabel .. " " .. tostring(idx) .. "/" .. tostring(#list) .. " · " ..
+        sourceLabel(item.source or "") .. " · " .. tostring(item.frequency or 1) .. "次"
       ui[#ui + 1] = {
         type = "text",
-        value = tabLabel .. " " .. tostring(idx) .. "/" .. tostring(#list) .. " · " .. src .. " · " .. freq .. "次",
+        value = notice ~= "" and (notice .. " | " .. meta) or meta,
         style = "caption",
       }
       if panelTab == "rules" then
@@ -479,20 +478,20 @@ local function buildUi()
           type = "text",
           value = trim(item.original or "") .. "  →  " .. trim(item.replacement or ""),
         }
-        ui[#ui + 1] = { type = "button", key = "undo_cur", label = "✕ 撤销规则" }
+        ui[#ui + 1] = { type = "button", key = "undo_cur", label = "✕ 撤销" }
       else
         local term = trim(item.term or "")
         local alias = trim(item.alias or "")
         local head = (alias ~= "" and alias ~= term) and (alias .. "  →  " .. term) or term
         ui[#ui + 1] = { type = "text", value = head }
         if (panelTab == "review" and item.can_promote) or (panelTab == "archive" and not item.is_rule and alias ~= "" and alias ~= term) then
-          ui[#ui + 1] = { type = "button", key = "approve_cur", label = "✓ 升自动" }
+          ui[#ui + 1] = { type = "button", key = "approve_cur", label = "✓ 规则" }
         end
-        ui[#ui + 1] = { type = "button", key = "reject_cur", label = "✕ 删掉" }
+        ui[#ui + 1] = { type = "button", key = "reject_cur", label = "✕ 删" }
       end
       if #list > 1 then
-        ui[#ui + 1] = { type = "button", key = "prev_cur", label = "‹ 上条" }
-        ui[#ui + 1] = { type = "button", key = "next_cur", label = "下条 ›" }
+        ui[#ui + 1] = { type = "button", key = "prev_cur", label = "‹" }
+        ui[#ui + 1] = { type = "button", key = "next_cur", label = "›" }
       end
     end
   end
@@ -513,7 +512,6 @@ local function buildUi()
     key = "tab_archive",
     label = (panelTab == "archive" and "• " or "") .. "全部" .. tostring(stats.hotwords_count or 0),
   }
-  ui[#ui + 1] = { type = "button", key = "refresh_all", label = "刷新" }
   ui[#ui + 1] = { type = "button", key = "host:settings", label = "设置" }
   return ui
 end
@@ -583,15 +581,15 @@ function plugin.onPanelAction(actionId)
   local list, idx = currentListAndCursor()
   local item = list[idx]
 
-  if actionId == "tab_review" then
-    panelTab = "review"
-    if not reviewLoaded then fetchReviewState() end
-  elseif actionId == "tab_rules" then
-    panelTab = "rules"
-    if not reviewLoaded then fetchReviewState() end
-  elseif actionId == "tab_archive" then
-    panelTab = "archive"
-    if not reviewLoaded then fetchReviewState() end
+  if actionId == "tab_review" or actionId == "tab_rules" or actionId == "tab_archive" then
+    local nextTab = actionId:sub(5)
+    if panelTab == nextTab or not reviewLoaded then
+      fetchReviewState()
+      notice = ""
+    else
+      panelTab = nextTab
+      notice = ""
+    end
   elseif actionId == "prev_cur" then
     if #list > 1 then
       cursors[panelTab] = idx > 1 and (idx - 1) or #list
