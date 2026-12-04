@@ -2,7 +2,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from local_dictation.correction_bar import CorrectionSession, build_correction_init
+from local_dictation.correction_bar import (
+    CorrectionSession,
+    build_correction_init,
+    find_post_final_suggestion,
+)
 from local_dictation.personalization import Personalization
 from local_dictation.selection import Selection, parse_uia_selection
 
@@ -53,24 +57,22 @@ class CorrectionBarTests(unittest.TestCase):
             selection=sel,
             personalization=self.profile,
             apply_native=lambda *_: self.fail("should not use native"),
-            apply_sendinput=lambda text, _still: applied.append(text),
+            apply_sendinput=lambda bs, text, _still: applied.append((bs, text)),
             is_target_focused=lambda: focused[0],
             is_dialog_focused=lambda: False,
         )
 
-        # If target loses focus before user clicks candidate, replacement is refused safely.
         focused[0] = False
         reply, status = session.handle_request({"action": "apply", "wrong": "事物", "right": "事务", "remember": False})
         self.assertIn("焦点", reply["error"])
         self.assertIsNone(status)
         self.assertEqual(applied, [])
 
-        # When target stays focused, 1-click apply replaces via SendInput without writing SQLite.
         focused[0] = True
         reply, status = session.handle_request({"action": "apply", "wrong": "事物", "right": "事务", "remember": False})
         self.assertEqual(reply, {"action": "apply_result", "close": True})
         self.assertEqual(status, "本次已改正；没有写入个人词库")
-        self.assertEqual(applied, ["事务"])
+        self.assertEqual(applied, [(0, "事务")])
         self.assertNotIn("事物", Personalization(self.profile.path).corrections)
 
     def test_expanded_manual_edit_forbids_non_native_overwrite_but_allows_remember_only(self):
@@ -80,7 +82,7 @@ class CorrectionBarTests(unittest.TestCase):
             selection=sel,
             personalization=self.profile,
             apply_native=lambda *_: self.fail("should not use native"),
-            apply_sendinput=lambda text, _still: applied.append(text),
+            apply_sendinput=lambda bs, text, _still: applied.append((bs, text)),
             is_target_focused=lambda: False,
             is_dialog_focused=lambda: True,
         )
@@ -123,6 +125,73 @@ class CorrectionBarTests(unittest.TestCase):
         self.assertEqual(status, "本次已改正，并记入个人词库")
         self.assertEqual(applied, [("奈金克斯", "Nginx")])
         self.assertEqual(Personalization(self.profile.path).corrections["奈金克斯"], "Nginx")
+
+    def test_post_final_suggestion_detects_high_confidence_homophone_and_ignores_normal_text(self):
+        self.profile.remember_hotword("事务")
+        self.assertIsNone(find_post_final_suggestion("今天天气真不错。", "", self.profile))
+
+        hit = find_post_final_suggestion("请先提交这个事物。", "", self.profile)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["wrong"], "事物")
+        self.assertIn("事务", hit["candidates"])
+        self.assertEqual(hit["tail_units"], 3)
+        self.assertEqual(hit["tail_suffix"], "。")
+
+        # Too far from the end of the utterance -> skipped to avoid unsafe long backspaces.
+        far = "请先提交这个事物" + "然后做很多很多后面的测试内容验证一下长度限制。"
+        self.assertIsNone(find_post_final_suggestion(far, "", self.profile))
+
+    def test_post_final_session_replaces_tail_in_sendinput_and_native_modes(self):
+        self.profile.remember_hotword("事务")
+        hit = find_post_final_suggestion("请先提交这个事物。", "", self.profile)
+        sent = []
+        web_session = CorrectionSession(
+            selection=Selection(text=hit["wrong"], target=(10, 20)),
+            personalization=self.profile,
+            apply_native=lambda *_: self.fail("unused"),
+            apply_sendinput=lambda bs, text, _still: sent.append((bs, text)),
+            is_target_focused=lambda: True,
+            is_dialog_focused=lambda: False,
+            post_final=hit,
+        )
+        reply, status = web_session.handle_request({
+            "action": "apply", "wrong": "事物", "right": "事务", "remember": False,
+        })
+        self.assertEqual(reply, {"action": "apply_result", "close": True})
+        self.assertEqual(status, "本次已改正；没有写入个人词库")
+        self.assertEqual(sent, [(3, "事务。")])
+
+        native_updates = []
+        native_session = CorrectionSession(
+            selection=Selection(text=hit["wrong"], native_guard=object(), target=(1, 2)),
+            personalization=self.profile,
+            apply_native=lambda *_: self.fail("unused"),
+            apply_sendinput=lambda *_: self.fail("unused"),
+            is_target_focused=lambda: True,
+            is_dialog_focused=lambda: False,
+            post_final=hit,
+            apply_native_tail=lambda prev, updated, _still: native_updates.append((prev, updated)),
+        )
+        reply, _ = native_session.handle_request({
+            "action": "apply", "wrong": "事物", "right": "事务", "remember": True,
+        })
+        self.assertEqual(reply, {"action": "apply_result", "close": True})
+        self.assertEqual(native_updates, [("请先提交这个事物。", "请先提交这个事务。")])
+        self.assertEqual(Personalization(self.profile.path).learned["事物"], "事务")
+
+    def test_session_terms_for_app_prioritizes_tech_terms_in_code_editors(self):
+        self.profile.remember_hotword("FastAPI")
+        self.profile.remember_hotword("TypeScript")
+        for idx in range(10):
+            self.profile.remember_hotword(f"张开元{idx}")
+
+        chat_terms = self.profile.session_terms_for_app("", "wechat.exe")
+        self.assertNotIn("FastAPI", chat_terms)
+
+        ide_terms = self.profile.session_terms_for_app("", "code.exe")
+        self.assertIn("FastAPI", ide_terms)
+        self.assertIn("TypeScript", ide_terms)
+        self.assertLess(ide_terms.index("FastAPI"), ide_terms.index("张开元9"))
 
 
 if __name__ == "__main__":

@@ -15,8 +15,8 @@ DEFAULTS = f'''# LocalDictation 本地设置。用 UTF-8 保存，修改在空�
 hotkey = "{DEFAULT_HOTKEY}"
 # hold：按住说话、松开结束；toggle：按一下开始、再按一下结束。
 dictation_mode = "hold"
-# 选中错词后按此键。留空可关闭全局纠错键，托盘仍可手动添加。
-correct_hotkey = "F9"
+# 选中错词后按此键；默认留空关闭，改为定稿候选条与手改自动学候选。可设为如 "F9"。
+correct_hotkey = ""
 # true：原生接口读不到选区时，可临时复制文字并恢复系统剪贴板。
 selection_clipboard = true
 # 按住它说模板口令。留空会关闭此键。启用前应在 [snippets] 中添加模板。

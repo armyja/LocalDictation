@@ -19,7 +19,7 @@ class SettingsTests(unittest.TestCase):
             file.write("# 我的注释\n")
         profile = Personalization(self.path)
         self.assertEqual(profile.hotkey, "MOUSE5")
-        self.assertEqual(profile.correct_hotkey, "F9")
+        self.assertEqual(profile.correct_hotkey, "")
         original = self.path.read_bytes()
         watcher = SettingsWatcher(self.path, profile.lexicon_path)
         profile.remember("秦海洋", "覃海洋")

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -27,6 +28,9 @@ type correctionUpdate struct {
 	PersonalTerms []string `json:"personal_terms"`
 	Notice        string   `json:"notice"`
 	ReplaceMode   string   `json:"replace_mode"`
+	TitlePrefix   string   `json:"title_prefix"`
+	HideExpand    bool     `json:"hide_expand"`
+	AutoDismissMs int      `json:"auto_dismiss_ms"`
 	Rect          [4]int   `json:"rect"`
 	HasRect       bool     `json:"has_rect"`
 	Digit         int      `json:"digit"`
@@ -41,6 +45,10 @@ type correctionBar struct {
 	personalTerms []string
 	notice        string
 	replaceMode   string
+	titlePrefix   string
+	hideExpand    bool
+	autoDismissMs int
+	interacted    bool
 	remember      bool
 	expanded      bool
 	busy          bool
@@ -73,6 +81,9 @@ func newCorrectionBar(initial correctionUpdate, send func(correctionRequest)) *c
 		personalTerms: compactStrings(initial.PersonalTerms, 200),
 		notice:        initial.Notice,
 		replaceMode:   mode,
+		titlePrefix:   initial.TitlePrefix,
+		hideExpand:    initial.HideExpand,
+		autoDismissMs: initial.AutoDismissMs,
 		rect:          initial.Rect,
 		hasRect:       initial.HasRect,
 		send:          send,
@@ -166,6 +177,7 @@ func (v *correctionBar) applyCandidate(index int) {
 	if index < 0 || index >= len(v.candidates) {
 		return
 	}
+	v.interacted = true
 	right := v.candidates[index]
 	if v.replaceMode == "none" {
 		v.emit(correctionRequest{
@@ -225,6 +237,7 @@ func (v *correctionBar) setExpanded(expanded bool) {
 	if v.expanded == expanded {
 		return
 	}
+	v.interacted = true
 	v.expanded = expanded
 	v.message = ""
 	if expanded && v.right == "" && len(v.candidates) > 0 {
@@ -279,17 +292,27 @@ func (v *correctionBar) render(c *ui.Context) {
 	})
 }
 
+func (v *correctionBar) shouldAutoDismiss() bool {
+	return v.autoDismissMs > 0 && !v.interacted && !v.expanded && !v.busy
+}
+
 func (v *correctionBar) renderCompactBar(c *ui.Context, theme *ui.Theme) {
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "「"+shortText(v.wrong, 16)+"」").FontSize(13).TextColor(theme.TextMuted).DragWindow()
+		label := "「" + shortText(v.wrong, 16) + "」"
+		if v.titlePrefix != "" {
+			label = v.titlePrefix + " " + label
+		}
+		ui.Text(c, label).FontSize(13).TextColor(theme.TextMuted).DragWindow()
 		modeText := "直接替换"
 		if v.replaceMode == "none" {
 			modeText = "仅记词库"
 		}
 		ui.Badge(c, modeText)
 		ui.Spacer(c)
-		ui.Checkbox(c, &v.remember, "记住").Disabled(v.busy)
-		if ui.Button(c.Key("expand"), "手动改").Disabled(v.busy).Clicked() {
+		if ui.Checkbox(c, &v.remember, "记住").Disabled(v.busy).Changed() {
+			v.interacted = true
+		}
+		if !v.hideExpand && ui.Button(c.Key("expand"), "手动改").Disabled(v.busy).Clicked() {
 			v.setExpanded(true)
 		}
 		if ui.Button(c.Key("close"), "×").Clicked() {
@@ -503,6 +526,16 @@ func runCorrection() error {
 			window.Focus()
 		} else {
 			window.ShowInactive()
+		}
+		if bar.autoDismissMs > 0 {
+			delay := time.Duration(bar.autoDismissMs) * time.Millisecond
+			time.AfterFunc(delay, func() {
+				window.Update(func() {
+					if bar.shouldAutoDismiss() {
+						bar.cancel()
+					}
+				})
+			})
 		}
 
 		go func() {

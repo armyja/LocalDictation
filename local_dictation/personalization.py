@@ -11,6 +11,12 @@ from .settings import DEFAULT_HOTKEY, read_settings
 _cjk = r"[\u3400-\u9fff]"
 _name = re.compile(rf"([王李张刘陈杨黄赵周吴徐孙马胡朱郭何高林郑梁谢唐许韩曹邓彭萧曾覃秦]{_cjk}{{1,2}})(?=先生|女士|老师|医生|教授|说[：:])")
 _allowed_hotword = re.compile(r"[\w .'-]{2,64}\Z")
+_CODE_PROCESSES = frozenset({
+    "code.exe", "cursor.exe", "windsurf.exe", "idea64.exe", "pycharm64.exe",
+    "goland64.exe", "webstorm64.exe", "clion64.exe", "rider64.exe", "devenv.exe",
+    "windowsterminal.exe", "wt.exe", "powershell.exe", "pwsh.exe", "cmd.exe",
+    "mintty.exe", "wezterm-gui.exe", "alacritty.exe",
+})
 
 
 def _trigger(text):
@@ -28,7 +34,7 @@ class Personalization:
         self.dictation_mode = self.data.get("dictation_mode", "hold")
         if self.dictation_mode not in ("hold", "toggle"):
             raise ValueError("'dictation_mode' 只能是 hold 或 toggle")
-        self.correct_hotkey = self._key("correct_hotkey", "F9")
+        self.correct_hotkey = self._key("correct_hotkey", "")
         self.snippet_hotkey = self._key("snippet_hotkey", "")
         if not self.hotkey:
             raise ValueError("普通听写热键不能为空")
@@ -236,6 +242,21 @@ class Personalization:
 
     def session_terms(self, context):
         terms = self.terms_for(context)
+        if not self.letter_hotwords:
+            return terms
+        return tuple(dict.fromkeys((*terms, *letters.hotwords(self.letter_words))))
+
+    def session_terms_for_app(self, context, process_name=""):
+        if (process_name or "").strip().lower() in _CODE_PROCESSES:
+            dynamic = self._nearby_terms(context)[:8] if self.context_enabled else []
+            tech = [
+                term for term in (*self.personal_terms, *self.learned_hotwords)
+                if any(ch.isascii() and ch.isalpha() for ch in term) and _allowed_hotword.fullmatch(term)
+            ]
+            base = self.terms_for(context)
+            terms = tuple(dict.fromkeys((*self.hotwords, *dynamic, *tech, *base)))[:24]
+        else:
+            terms = self.terms_for(context)
         if not self.letter_hotwords:
             return terms
         return tuple(dict.fromkeys((*terms, *letters.hotwords(self.letter_words))))

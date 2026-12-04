@@ -71,6 +71,11 @@ user32.ClientToScreen.argtypes = (w.HWND, c.POINTER(w.POINT))
 user32.GetWindowRect.argtypes = (w.HWND, c.POINTER(w.RECT))
 kernel32.GetModuleHandleW.argtypes = (w.LPCWSTR,)
 kernel32.GetModuleHandleW.restype = w.HMODULE
+kernel32.OpenProcess.argtypes = (w.DWORD, w.BOOL, w.DWORD)
+kernel32.OpenProcess.restype = w.HANDLE
+kernel32.CloseHandle.argtypes = (w.HANDLE,)
+kernel32.QueryFullProcessImageNameW.argtypes = (w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD))
+kernel32.QueryFullProcessImageNameW.restype = w.BOOL
 
 
 def focused_target():
@@ -89,6 +94,25 @@ def foreground_process_id():
     if window := user32.GetForegroundWindow():
         user32.GetWindowThreadProcessId(window, c.byref(process))
     return process.value
+
+
+def foreground_process_name():
+    """Return lowercase executable basename of the foreground window, or ''."""
+    pid = foreground_process_id()
+    if not pid:
+        return ""
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        size = w.DWORD(260)
+        buf = c.create_unicode_buffer(size.value)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, c.byref(size)):
+            path = buf.value.replace("/", "\\")
+            return path.rsplit("\\", 1)[-1].lower()
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
 
 
 def cursor_pos():

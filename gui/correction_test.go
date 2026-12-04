@@ -227,3 +227,28 @@ func TestRenderCorrectionScreenshotsIfRequested(t *testing.T) {
 	}
 	_ = f3.Close()
 }
+
+func TestAutoDismissAndHideExpandForPostFinalBar(t *testing.T) {
+	bar := newCorrectionBar(correctionUpdate{
+		Wrong:         "事物",
+		Candidates:    []string{"事务"},
+		ReplaceMode:   "sendinput",
+		TitlePrefix:   "刚才",
+		HideExpand:    true,
+		AutoDismissMs: 4500,
+	}, nil)
+	if !bar.shouldAutoDismiss() {
+		t.Fatalf("expected fresh post-final bar to allow auto-dismiss")
+	}
+	w, h := bar.desiredSize()
+	tester := ui.NewTester(bar.render, w, h)
+	if !tester.HasText("刚才 「事物」") || tester.HasText("手动改") {
+		t.Fatalf("expected post-final prefix and hidden expand button, got %v", tester.Texts())
+	}
+	if err := tester.Click("记住"); err != nil {
+		t.Fatalf("toggle remember: %v", err)
+	}
+	if bar.shouldAutoDismiss() {
+		t.Fatalf("expected interaction to cancel auto-dismiss")
+	}
+}

@@ -16,7 +16,7 @@ from time import monotonic
 
 from . import lexicon_transfer
 from .core import Dictation, SAMPLE_RATE, Transcript
-from .correction_bar import CorrectionSession, build_correction_init
+from .correction_bar import CorrectionSession, build_correction_init, find_post_final_suggestion
 from .correction_dialog import CorrectionDialog
 from .edit_learning import correction_candidate
 from .lexicon_editor import LexiconEditor
@@ -28,8 +28,8 @@ from .stability import StablePreview
 from .tail import BYTES_PER_MS, TailGate
 from .tray import TrayIcon
 from .typing_delta import typing_delta
-from .win32 import (NativeEditGuard, focused_target, foreground_process_id, install_hotkey,
-                    root_window, send_typing_delta)
+from .win32 import (NativeEditGuard, cursor_pos, focused_target, foreground_process_id,
+                    foreground_process_name, install_hotkey, root_window, send_typing_delta)
 
 
 @dataclass
@@ -370,7 +370,8 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             microphone.detach(active_turn)
         status.set(message)
 
-    def show_correction(selection):
+    def show_correction(selection, *, post_final=None, candidates_override=None,
+                        title_prefix="", hide_expand=False, auto_dismiss_ms=0):
         nonlocal learning, correction_process, correction_session
 
         def apply_native_selection(captured, wrong, right):
@@ -380,17 +381,20 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             guard.replace_selection(wrong, right)
 
         if has_gui:
+            native_guard = selection.native_guard
             session = CorrectionSession(
                 selection=selection,
                 personalization=personalization,
                 apply_native=apply_native_selection,
-                apply_sendinput=lambda text, still: send_typing_delta(0, text, still),
+                apply_sendinput=send_typing_delta,
                 is_target_focused=lambda: (
                     selection.target is not None and focused_target() == selection.target
                 ),
                 is_dialog_focused=lambda: (
                     correction_process is not None and foreground_process_id() == correction_process.pid
                 ),
+                post_final=post_final,
+                apply_native_tail=(native_guard.replace_last if native_guard is not None else None),
             )
             try:
                 process = subprocess.Popen(
@@ -402,20 +406,29 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
             except OSError as error:
-                learning = False
+                if post_final is None:
+                    learning = False
                 status.set(str(error))
                 return
             correction_process = process
             correction_session = session
             try:
-                initial = build_correction_init(selection, personalization)
+                initial = build_correction_init(
+                    selection,
+                    personalization,
+                    candidates_override=candidates_override,
+                    title_prefix=title_prefix,
+                    hide_expand=hide_expand,
+                    auto_dismiss_ms=auto_dismiss_ms,
+                )
                 process.stdin.write(json.dumps(initial, ensure_ascii=False) + "\n")
                 process.stdin.flush()
             except (OSError, ValueError) as error:
                 process.terminate()
                 correction_process = None
                 correction_session = None
-                learning = False
+                if post_final is None:
+                    learning = False
                 status.set(f"无法打开纠错窗口：{error}")
                 return
 
@@ -429,6 +442,9 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 events.put(("correction-closed", process.wait()))
 
             threading.Thread(target=read_correction, daemon=True).start()
+            return
+
+        if post_final is not None:
             return
 
         def apply_selection(captured, wrong, right):
@@ -468,8 +484,13 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             except OSError:
                 pass
             return
-        if worker is not None or learning or loading or correction_process is not None:
+        if worker is not None or learning or loading:
             return
+        if correction_process is not None:
+            if correction_session is not None and correction_session.post_final is not None:
+                send_correction({"action": "close", "close": True})
+            else:
+                return
         try:
             editor = LexiconEditor(personalization.path)
             process = subprocess.Popen([str(settings_exe), "--settings"],
@@ -702,7 +723,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
         nonlocal edit_watch, pending_correction, pending_until
         if pending_correction is not None and (not personalization.learning_enabled or now >= pending_until):
             pending_correction = None
-            if status.get() == "发现改字候选 · 右键托盘确认":
+            if status.get().startswith(("发现改字候选", "已记入候选：")):
                 ready()
         if edit_watch is None:
             return
@@ -720,9 +741,23 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
             if revised is None:
                 edit_watch = None
             elif match := correction_candidate(edit_watch.text, revised, personalization.pronunciations):
+                wrong, right = match
+                original_text = edit_watch.text
                 pending_correction, pending_until = match, now + 60
                 edit_watch = None
-                status.set("发现改字候选 · 右键托盘确认")
+                learned_candidate = False
+                try:
+                    personalization.remember_hotword(
+                        right,
+                        alias=wrong,
+                        source="edit-watch",
+                        original_text=original_text,
+                        revised_text=revised,
+                    )
+                    learned_candidate = True
+                except (OSError, ValueError):
+                    learned_candidate = False
+                status.set(f"已记入候选：{wrong} → {right}" if learned_candidate else "发现改字候选 · 右键托盘确认")
         except RuntimeError:
             edit_watch = None
 
@@ -745,6 +780,8 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                 continue
             edit_watch = None
             pending_correction = None
+            if correction_process is not None and correction_session is not None and correction_session.post_final is not None:
+                send_correction({"action": "close", "close": True})
             mode, target = request.mode, request.target
             if mode == "snippet" and not personalization.snippets:
                 for key, held_turn in tuple(held.items()):
@@ -766,7 +803,10 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                     last_dictation = None
                     guard = NativeEditGuard.open(target[1])
                 context = guard.nearby_text() if guard else ""
-                hotwords = personalization.session_terms(context) if mode != "snippet" else ()
+                hotwords = (
+                    personalization.session_terms_for_app(context, foreground_process_name())
+                    if mode != "snippet" else ()
+                )
             except (OSError, RuntimeError, ValueError) as error:
                 for key, held_turn in tuple(held.items()):
                     if held_turn is turn:
@@ -971,6 +1011,28 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False):
                     status.set("已替换上一段" if typed else "没有识别到语音，已保留上一段")
                 else:
                     status.set("已在输入框定稿" if typed else "没有识别到语音")
+                if (typed and has_gui and not pending
+                        and correction_process is None and settings_process is None):
+                    nearby = guard.nearby_text() if guard is not None else ""
+                    if suggestion := find_post_final_suggestion(typed, nearby, personalization):
+                        anchor_rect = guard.selection_rect() if guard is not None else None
+                        if anchor_rect is None and (pos := cursor_pos()) is not None:
+                            anchor_rect = (int(pos[0]), int(pos[1]), 1, 18)
+                        post_sel = Selection(
+                            text=suggestion["wrong"],
+                            nearby=nearby,
+                            native_guard=guard,
+                            rect=anchor_rect,
+                            target=target,
+                        )
+                        show_correction(
+                            post_sel,
+                            post_final=suggestion,
+                            candidates_override=suggestion["candidates"],
+                            title_prefix="刚才",
+                            hide_expand=True,
+                            auto_dismiss_ms=4500,
+                        )
         if worker is None:
             start_pending()
             if worker is None:

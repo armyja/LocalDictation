@@ -291,7 +291,7 @@ class WindowsTests(unittest.TestCase):
         win32._send(hwnd, 0xB1, 0, 0)
         self.assertIsNone(guard.revised_text())
 
-    def test_manual_edit_becomes_a_pending_settings_candidate_without_auto_learning(self):
+    def test_manual_edit_learns_candidate_alias_without_auto_replacement_rule(self):
         import tkinter as tk
         from local_dictation import windows
         from local_dictation.core import Transcript
@@ -348,9 +348,11 @@ class WindowsTests(unittest.TestCase):
             root.after(1100, lambda: actions[0]("traymenu"))
             timeout = root.after(3000, root.quit)
             windows.run(object(), profile, lambda _: object(), (None, None, None))
-        self.assertEqual(offered, [({}, False)], notices)
+        self.assertEqual(offered, [({}, True)], notices)
         self.assertEqual(confirmed, [])
-        self.assertEqual(Personalization(path).learned, {})
+        reloaded = Personalization(path)
+        self.assertEqual(reloaded.learned, {})
+        self.assertEqual(reloaded.alias_candidates.get("瑞迪斯"), "Redis")
 
     def test_manual_edit_rejects_surrounding_text_changes(self):
         hwnd = self.make_edit("前😀旧后")
