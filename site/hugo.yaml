@@ -35,7 +35,7 @@ outputs:
 params:
   offline_search: true
   github_repo: https://github.com/armyja/LocalDictation
-  github_branch: mouse-first
+  github_branch: main
   copyright:
     authors: LocalDictation
     from_year: 2026

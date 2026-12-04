@@ -31,7 +31,7 @@ DOCS: tuple[DocSpec, ...] = (
 )
 
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
-_REPO_BLOB = "https://github.com/armyja/LocalDictation/blob/mouse-first"
+_REPO_BLOB = "https://github.com/armyja/LocalDictation/blob/main"
 
 
 def _extract_title_and_description(raw: str, fallback_title: str) -> tuple[str, str, str]:
