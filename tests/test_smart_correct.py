@@ -222,6 +222,44 @@ class PhoneticAndSmartCorrectTests(unittest.TestCase):
             self.assertEqual(resolved.model, "qwen2.5:3b")
         self.assertIsNone(resolve_local_disambiguator("off"))
 
+    def test_fuzzy_homophone_recall_rolling_context_and_negative_suppression(self):
+        aliases = {"心底": ("Cindy",)}
+        # Unseen homophone variant "新迪" (same pinyin xin di) recalls Cindy without explicit literal match.
+        fuzzy_hits = collect_contextual_candidates("帮我给新迪发一条消息。", aliases)
+        self.assertEqual(len(fuzzy_hits), 1)
+        self.assertEqual(fuzzy_hits[0][2], "新迪")
+        self.assertEqual(fuzzy_hits[0][3], ("Cindy",))
+
+        cfg = ContextualDisambiguatorConfig(model="qwen2.5:3b")
+        called = {"n": 0}
+
+        def spy_chooser(_cfg, _w, opts):
+            called["n"] += 1
+            return 1
+
+        # Negative collocation token ("发自") blocks replacement cleanly without calling LLM.
+        blocked, no_swaps = disambiguate_context(
+            "我发自心底感谢你。",
+            aliases,
+            cfg,
+            chooser=spy_chooser,
+            context_evidence={"Cindy": {"pos": {"消息": 1}, "neg": {"发自": 1}}},
+        )
+        self.assertEqual(blocked, "我发自心底感谢你。")
+        self.assertEqual(no_swaps, [])
+        self.assertEqual(called["n"], 0)
+
+        # Positive collocation support (>= 2 tokens) + rolling context works reliably.
+        auto_out, auto_swaps = disambiguate_context(
+            "请给新迪发一条消息。",
+            aliases,
+            cfg,
+            chooser=spy_chooser,
+            context_evidence={"Cindy": {"pos": {"请": 1, "消息": 1}, "neg": {}}},
+        )
+        self.assertEqual(auto_out, "请给Cindy发一条消息。")
+        self.assertEqual(auto_swaps[0]["source"], "collocation")
+
 
 if __name__ == "__main__":
     unittest.main()

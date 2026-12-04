@@ -450,6 +450,15 @@ def learn_from_post_voice_edit(
 ) -> dict:
     """Undo a reverted auto-rule or record/promote a post-voice edit correction."""
     from . import lexicon
+    from .phonetic import extract_context_tokens
+
+    def _tokens_for(text_val: str, target_span: str) -> tuple[str, ...]:
+        if not text_val or not target_span:
+            return ()
+        pos = text_val.find(target_span)
+        if pos < 0:
+            return ()
+        return extract_context_tokens(text_val, pos, pos + len(target_span), window=3)
 
     reload_fn = reload_profile or profile._load_lexicon
     reverted = detect_reverted_rule(raw_text, final_text, edited_text, profile.learned)
@@ -466,10 +475,23 @@ def learn_from_post_voice_edit(
             original_text=final_text,
             revised_text=edited_text,
         ):
+            neg_tokens = _tokens_for(final_text, right)
+            if neg_tokens:
+                lexicon.record_context_evidence(
+                    profile.lexicon_path, right, neg_tokens, polarity=-1, app_id=app_id
+                )
             reload_fn()
             return {"undone": {"original": wrong, "replacement": right}, "learned": None, "promoted": None}
 
-    if detect_reverted_rule(raw_text, final_text, edited_text, getattr(profile, "alias_candidates", {})) is not None:
+    reverted_alias = detect_reverted_rule(raw_text, final_text, edited_text, getattr(profile, "alias_candidates", {}))
+    if reverted_alias is not None:
+        _wrong, right = reverted_alias
+        neg_tokens = _tokens_for(final_text, right)
+        if neg_tokens:
+            lexicon.record_context_evidence(
+                profile.lexicon_path, right, neg_tokens, polarity=-1, app_id=app_id
+            )
+            reload_fn()
         return {"undone": None, "learned": None, "promoted": None}
 
     inferred = infer_commit_correction(final_text, edited_text, profile.pronunciations)
@@ -477,6 +499,11 @@ def learn_from_post_voice_edit(
         return {"undone": None, "learned": None, "promoted": None}
 
     wrong, right = inferred
+    pos_tokens = _tokens_for(edited_text, right)
+    if pos_tokens:
+        lexicon.record_context_evidence(
+            profile.lexicon_path, right, pos_tokens, polarity=1, app_id=app_id
+        )
     profile.remember_hotword(
         right,
         alias=wrong,

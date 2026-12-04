@@ -130,7 +130,11 @@ class Personalization:
         self.alias_candidates = pron_map
         self.term_frequency = {entry["term"]: int(entry.get("frequency", 1)) for entry in entries
                               if not entry["disabled"]}
+        self.term_last_used = {entry["term"]: int(entry.get("last_used_at", 0) or 0) for entry in entries
+                               if not entry["disabled"]}
         self.personal_terms = set(self.learned.values()) | set(self.term_frequency)
+        self.context_evidence = lexicon.context_scores(self.lexicon_path) if self.learning_enabled else {}
+        self.suppressed_terms = lexicon.load_suppressed_counts(self.lexicon_path) if self.learning_enabled else {}
         self.learned_hotwords = tuple(dict.fromkeys(hotwords))
         self._set_corrections(self.learned)
         contextual: dict[str, list[str]] = {}
@@ -276,7 +280,9 @@ class Personalization:
             return terms
         return tuple(dict.fromkeys((*terms, *letters.hotwords(self.letter_words))))
 
-    def suggestions(self, wrong, context):
+    def suggestions_with_scores(self, wrong, context):
+        """Return explainable, context- and suppression-aware candidate rankings for Issue #5/#11."""
+        from time import time_ns
         from .phonetic import PhoneticIndex
 
         exact = self.corrections.get(wrong, self.alias_candidates.get(wrong))
@@ -284,44 +290,104 @@ class Personalization:
             *self._nearby_terms(context), *self.hotwords, *self.context_terms,
             *self.personal_terms,
         )))
-        index = PhoneticIndex(extra_terms=nearby, learned=self.learned)
+        index = PhoneticIndex(
+            extra_terms=nearby,
+            learned=self.learned,
+            aliases=self.alias_candidates if self.learning_enabled else None,
+        )
         history = lexicon.confirmed_examples(self.lexicon_path, wrong, limit=200)
-        scored: dict[str, float] = {}
+        scored: dict[str, dict] = {}
+        now_ns = time_ns()
+
+        def record_score(term, total, reasons, neg_hits=0, ignore_cnt=0):
+            existing = scored.get(term)
+            if existing is None or total > existing["score"]:
+                tier = "keep"
+                if total >= 0.98 and neg_hits == 0 and ignore_cnt < 3:
+                    tier = "auto_replace"
+                elif total >= 0.70 and ignore_cnt < 4:
+                    tier = "suggest"
+                scored[term] = {
+                    "term": term,
+                    "score": round(total, 4),
+                    "tier": tier,
+                    "reasons": tuple(reasons),
+                }
+
         if exact and exact != wrong:
-            scored[exact] = 0.12
+            record_score(exact, 0.12, ("exact-alias",))
+
+        context_folded = context.casefold()
         for hit in index.suggest_for_word(wrong, min_score=0.68, limit=20):
             if hit.replacement == wrong:
                 continue
+            term = hit.replacement
             score = hit.score
-            if hit.replacement == exact:
+            reasons = [f"phonetic:{hit.score:.2f}"]
+            if term == exact:
                 score += 0.12
-            if hit.replacement.casefold() in context.casefold():
+                reasons.append("exact-alias:+0.12")
+            if term.casefold() in context_folded:
                 score += 0.18
-            # A confirmed personal term gets a modest tie-breaker, never enough to
-            # override a clearly better pronunciation match.
-            frequency = self.term_frequency.get(hit.replacement, 0)
-            score += min(0.12, max(0, frequency - 1) * 0.025)
-            context_folded = context.casefold()
+                reasons.append("nearby:+0.18")
+            # Apply frequency tie-breaker damped by >90-day inactivity decay.
+            frequency = self.term_frequency.get(term, 0)
+            last_used = self.term_last_used.get(term, 0)
+            age_days = max(0.0, (now_ns - last_used) / (86_400 * 1_000_000_000)) if last_used else 0.0
+            recency_factor = 0.25 if age_days > 90 else 1.0
+            freq_bonus = min(0.12, max(0, frequency - 1) * 0.025) * recency_factor
+            if freq_bonus > 0:
+                score += freq_bonus
+                reasons.append(f"freq:+{freq_bonus:.2f}")
+
             context_bonus = 0.0
             for example in history:
-                if example.get("right") != hit.replacement:
+                if example.get("right") != term:
                     continue
                 revised = str(example.get("revised_text") or "")
-                position = revised.find(hit.replacement)
+                position = revised.find(term)
                 if position < 0:
                     continue
                 left = revised[max(0, position - 3):position].strip()
-                right = revised[position + len(hit.replacement):position + len(hit.replacement) + 3].strip()
+                right = revised[position + len(term):position + len(term) + 3].strip()
                 sides = int(bool(left and left.casefold() in context_folded)) + int(
                     bool(right and right.casefold() in context_folded)
                 )
                 context_bonus = max(context_bonus, 0.08 * sides)
+            ev = self.context_evidence.get(term, {})
+            pos_hits = sum(1 for tok in ev.get("pos", {}) if tok.casefold() in context_folded)
+            neg_hits = sum(1 for tok in ev.get("neg", {}) if tok.casefold() in context_folded)
+            if pos_hits:
+                col_bonus = min(0.24, 0.08 * pos_hits)
+                context_bonus = max(context_bonus, col_bonus)
+                reasons.append(f"collocation:+{col_bonus:.2f}")
+            elif context_bonus > 0:
+                reasons.append(f"example:+{context_bonus:.2f}")
             score += context_bonus
-            scored[hit.replacement] = max(score, scored.get(hit.replacement, 0.0))
+
+            if neg_hits:
+                penalty = min(0.44, 0.22 * neg_hits)
+                score -= penalty
+                reasons.append(f"rejected-context:-{penalty:.2f}")
+            ignore_cnt = int(self.suppressed_terms.get(term, 0))
+            if ignore_cnt >= 3:
+                score -= 0.20
+                reasons.append(f"suppressed({ignore_cnt}):-0.20")
+            record_score(term, score, reasons, neg_hits=neg_hits, ignore_cnt=ignore_cnt)
+
         for term in self._nearby_terms(context):
             if term != wrong and term in self.personal_terms:
-                scored[term] = max(scored.get(term, 0.0), 0.85)
-        return tuple(sorted(scored, key=lambda term: (-scored[term], term.casefold())))[:5]
+                ev = self.context_evidence.get(term, {})
+                neg_hits = sum(1 for tok in ev.get("neg", {}) if tok.casefold() in context_folded)
+                ignore_cnt = int(self.suppressed_terms.get(term, 0))
+                base_score = 0.85 - (0.22 * neg_hits) - (0.20 if ignore_cnt >= 3 else 0.0)
+                record_score(term, base_score, ("nearby-personal",), neg_hits=neg_hits, ignore_cnt=ignore_cnt)
+
+        ranked = sorted(scored.values(), key=lambda item: (-item["score"], item["term"].casefold()))
+        return ranked[:5]
+
+    def suggestions(self, wrong, context):
+        return tuple(item["term"] for item in self.suggestions_with_scores(wrong, context))
 
     def snippet(self, transcript):
         return self.snippets.get(_trigger(transcript))

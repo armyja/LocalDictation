@@ -180,12 +180,22 @@ def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=m
 
 
 def run(engine, personalization, build_engine, overrides, *, first_run=False, disambiguator=None):
+    rolling_context = deque(maxlen=5)
+
     def finalize_formatted(raw_text, *, final=False):
         formatted = personalization.format(raw_text, final=final)
-        if final and disambiguator is not None and disambiguator.enabled:
+        if final:
             formatted, _ = disambiguate_context(
-                formatted, getattr(personalization, "contextual_aliases", {}), disambiguator
+                formatted,
+                getattr(personalization, "contextual_aliases", {}),
+                disambiguator,
+                rolling_context=tuple(rolling_context),
+                scene_hint="代码/终端" if "code" in (foreground_process_name() or "").lower() else "",
+                context_evidence=getattr(personalization, "context_evidence", {}),
+                suppressed_terms=getattr(personalization, "suppressed_terms", {}),
             )
+            if formatted and formatted.strip():
+                rolling_context.append(formatted.strip())
         return formatted
     root = tk.Tk()
     root.withdraw()
@@ -339,7 +349,9 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
             return
         last_prune_ns = now_ns
         try:
-            if lexicon.prune_stale_auto_hotwords(profile.lexicon_path, ttl_days=30, now_ns=now_ns):
+            pruned = lexicon.prune_stale_auto_hotwords(profile.lexicon_path, ttl_days=30, now_ns=now_ns)
+            demoted = lexicon.demote_stale_rules(profile.lexicon_path, ttl_days=180, now_ns=now_ns)
+            if pruned or demoted:
                 profile._load_lexicon()
         except OSError:
             pass

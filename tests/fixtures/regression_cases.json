@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "seed_once_hotwords": [
+    {"alias": "瑞迪斯", "term": "CustomRedis", "pos_tokens": ["缓存", "集群", "性能"], "neg_tokens": []},
+    {"alias": "阿米佳", "term": "Armyja", "pos_tokens": ["仓库", "代码", "提交"], "neg_tokens": []},
+    {"alias": "心底", "term": "Cindy", "pos_tokens": ["授权", "麦克风", "微信", "消息"], "neg_tokens": ["发自", "心底里", "默默"]},
+    {"alias": "布置", "term": "root", "pos_tokens": ["手机", "权限", "临时"], "neg_tokens": ["会场", "教室", "环境"]},
+    {"alias": "麦克", "term": "Mac", "pos_tokens": ["权限", "电脑", "终端"], "neg_tokens": ["唱歌", "麦克风"]},
+    {"alias": "韦御帅", "term": "韦玉帅", "pos_tokens": ["需求", "评审"], "neg_tokens": []}
+  ],
+  "positive_cases": [
+    {"id": "gen_redis_1", "category": "unseen_variant_generalization", "sentence": "换个新句式，把瑞迪思当做分布式缓存。", "wrong_span": "瑞迪思", "expected_term": "CustomRedis"},
+    {"id": "gen_armyja_1", "category": "unseen_variant_generalization", "sentence": "请把这段代码提交到阿米家的仓库里。", "wrong_span": "阿米家", "expected_term": "Armyja"},
+    {"id": "gen_cindy_1", "category": "unseen_variant_generalization", "sentence": "帮我给新迪发一条微信消息。", "wrong_span": "新迪", "expected_term": "Cindy"},
+    {"id": "gen_name_1", "category": "homophone_name", "sentence": "刚才请伟玉帅一起看需求评审。", "wrong_span": "伟玉帅", "expected_term": "韦玉帅"},
+    {"id": "dev_redis_builtin", "category": "dev_jargon", "sentence": "我平时用瑞迪斯做缓存和集群。", "wrong_span": "瑞迪斯", "expected_term": "Redis"},
+    {"id": "dev_opencode", "category": "dev_jargon", "sentence": "打开欧奔口德调试脚本。", "wrong_span": "欧奔口德", "expected_term": "OpenCode"},
+    {"id": "dev_claude_code", "category": "dev_jargon", "sentence": "我用克劳德口德写单元测试。", "wrong_span": "克劳德口德", "expected_term": "Claude Code"},
+    {"id": "dev_gemini", "category": "mixed_zh_en", "sentence": "用杰米尼查一下资料。", "wrong_span": "杰米尼", "expected_term": "Gemini"},
+    {"id": "dev_github", "category": "mixed_zh_en", "sentence": "把改动推到吉特哈布仓库。", "wrong_span": "吉特哈布", "expected_term": "GitHub"},
+    {"id": "dev_k8s", "category": "dev_jargon", "sentence": "酷波内提斯集群今天有点卡。", "wrong_span": "酷波内提斯", "expected_term": "Kubernetes"},
+    {"id": "dev_docker", "category": "dev_jargon", "sentence": "重启一下道克容器。", "wrong_span": "道克", "expected_term": "Docker"},
+    {"id": "dev_nginx", "category": "dev_jargon", "sentence": "检查奈金克斯转发配置。", "wrong_span": "奈金克斯", "expected_term": "Nginx"},
+    {"id": "dev_python", "category": "dev_jargon", "sentence": "派森虚拟环境安装好了。", "wrong_span": "派森", "expected_term": "Python"},
+    {"id": "dev_sqlite", "category": "dev_jargon", "sentence": "词库存在思快莱特数据库里。", "wrong_span": "思快莱特", "expected_term": "SQLite"},
+    {"id": "ctx_cindy_auth", "category": "mixed_zh_en", "sentence": "刚才我后面才授权了心底使用麦克风。", "wrong_span": "心底", "expected_term": "Cindy"},
+    {"id": "ctx_root_phone", "category": "dev_jargon", "sentence": "这台手机已经临时布置权限了。", "wrong_span": "布置", "expected_term": "root"},
+    {"id": "ctx_mac_perm", "category": "mixed_zh_en", "sentence": "请帮我看看麦克上这个权限配置。", "wrong_span": "麦克", "expected_term": "Mac"}
+  ],
+  "negative_cases": [
+    {"id": "neg_cindy_1", "category": "daily_chinese_negative", "sentence": "我发自心底感谢你的帮忙。", "expected_unchanged": true},
+    {"id": "neg_cindy_2", "category": "daily_chinese_negative", "sentence": "我在心底里非常感谢你。", "expected_unchanged": true},
+    {"id": "neg_cindy_3", "category": "daily_chinese_negative", "sentence": "在心底默默记住这件事就好。", "expected_unchanged": true},
+    {"id": "neg_root_1", "category": "daily_chinese_negative", "sentence": "我们把会场布置好了。", "expected_unchanged": true},
+    {"id": "neg_root_2", "category": "daily_chinese_negative", "sentence": "先把教室布置干净再开会。", "expected_unchanged": true},
+    {"id": "neg_mac_1", "category": "daily_chinese_negative", "sentence": "她对着麦克风唱了一首歌。", "expected_unchanged": true},
+    {"id": "neg_mac_2", "category": "daily_chinese_negative", "sentence": "检查一下电脑的麦克风音量。", "expected_unchanged": true},
+    {"id": "neg_short_1", "category": "short_tail", "sentence": "心底。", "expected_unchanged": true},
+    {"id": "neg_negation", "category": "negation_guard", "sentence": "这个问题不是因为算法错了。", "expected_unchanged": true},
+    {"id": "neg_number", "category": "number_letter", "sentence": "一百加三等于一百零三。", "expected_text": "100+3=103。"},
+    {"id": "neg_ip", "category": "number_letter", "sentence": "一九二点一六八点一点一", "expected_text": "192.168.1.1"},
+    {"id": "neg_letters", "category": "number_letter", "sentence": "我用 H T M L 写页面", "expected_text": "我用 HTML 写页面。"}
+  ]
+}

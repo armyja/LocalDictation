@@ -83,3 +83,40 @@ class LexiconV2Tests(unittest.TestCase):
         rebuilt_terms = {entry["term"] for entry in lexicon.list_entries(self.db_path)}
         self.assertNotIn("噪声单次", rebuilt_terms)
         self.assertIn("规则目标", rebuilt_terms)
+
+    def test_context_evidence_ignore_suppression_180d_demotion_and_stats(self):
+        self.assertEqual(lexicon.personal_stats(self.db_path)["total_terms"], 0)
+        lexicon.confirm(self.db_path, "瑞迪斯", "Redis", app_id="com.tencent.mm")
+        lexicon.record_context_evidence(self.db_path, "Redis", ("缓存", "集群"), polarity=1)
+        lexicon.record_context_evidence(self.db_path, "Cindy", ("发自",), polarity=-1)
+        self.assertEqual(lexicon.record_candidate_ignore(self.db_path, "误判热词"), 1)
+        self.assertEqual(lexicon.record_candidate_ignore(self.db_path, "误判热词"), 2)
+        self.assertEqual(lexicon.record_candidate_ignore(self.db_path, "误判热词"), 3)
+
+        ev = lexicon.context_scores(self.db_path, ["Redis", "Cindy"])
+        self.assertIn("缓存", ev["Redis"]["pos"])
+        self.assertIn("发自", ev["Cindy"]["neg"])
+        self.assertEqual(lexicon.load_suppressed_counts(self.db_path)["误判热词"], 3)
+
+        stale_ns = 1_000_000_000_000_000_000
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.execute("UPDATE corrections SET confirmed_at = ?", (stale_ns,))
+            db.execute("UPDATE personal_entries SET last_used_at = ?, created_at = ?", (stale_ns, stale_ns))
+            db.commit()
+        now_181d = stale_ns + 181 * 86_400 * 1_000_000_000
+        demoted = lexicon.demote_stale_rules(self.db_path, ttl_days=180, now_ns=now_181d)
+        self.assertEqual(demoted, [{"original": "瑞迪斯", "replacement": "Redis"}])
+        self.assertEqual(lexicon.load_corrections(self.db_path), {})
+        # Demoted rule preserves its personal entry for future recall.
+        self.assertIn("Redis", {e["term"] for e in lexicon.list_entries(self.db_path)})
+
+        stats = lexicon.personal_stats(self.db_path)
+        self.assertEqual(stats["suppressed_count"], 1)
+        self.assertEqual(stats["context_pos_count"], 2)
+        self.assertEqual(stats["context_neg_count"], 1)
+
+        bundle = lexicon.export_bundle(self.db_path)
+        restored = Path(self.folder.name) / "restored_v3.lexicon.sqlite3"
+        lexicon.import_bundle(restored, bundle, replace=True)
+        self.assertIn("缓存", lexicon.context_scores(restored)["Redis"]["pos"])
+        self.assertEqual(lexicon.load_suppressed_counts(restored)["误判热词"], 3)

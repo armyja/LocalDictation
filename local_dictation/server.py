@@ -1,6 +1,7 @@
 """OpenAI-compatible personal speech gateway and correction feedback HTTP server."""
 
 import base64
+from collections import deque
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from email.parser import BytesParser
@@ -19,7 +20,7 @@ from time import perf_counter, time_ns
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import doubao_bridge, edit_learning, lexicon, lexicon_transfer, utterances
+from . import doubao_bridge, edit_learning, eval_cases, lexicon, lexicon_transfer, utterances
 from .core import Dictation, SAMPLE_RATE
 from .correction_bar import find_post_final_suggestion
 from .personalization import Personalization
@@ -135,6 +136,7 @@ class GatewayRuntime:
         self.profile = self.profile_factory(self.settings_path)
         self._watcher = SettingsWatcher(self.settings_path, self.profile.lexicon_path)
         self._last_prune_ns = 0
+        self._rolling_context: deque[tuple[int, str]] = deque(maxlen=5)
         self._maybe_prune_stale_hotwords()
 
     def _maybe_prune_stale_hotwords(self) -> None:
@@ -143,9 +145,13 @@ class GatewayRuntime:
             return
         self._last_prune_ns = now
         pruned = lexicon.prune_stale_auto_hotwords(self.profile.lexicon_path, ttl_days=30, now_ns=now)
-        if pruned:
+        demoted = lexicon.demote_stale_rules(self.profile.lexicon_path, ttl_days=180, now_ns=now)
+        if pruned or demoted:
             self.profile = self.profile_factory(self.settings_path)
-            print(f"[ttl-prune] expired 1-shot hotwords: {len(pruned)}", flush=True)
+            if pruned:
+                print(f"[ttl-prune] expired 1-shot hotwords: {len(pruned)}", flush=True)
+            if demoted:
+                print(f"[ttl-demote] dormant rules demoted to hotword: {len(demoted)}", flush=True)
 
     def _reload_if_needed(self) -> None:
         if self._watcher.changed():
@@ -183,15 +189,37 @@ class GatewayRuntime:
                 },
             }
 
-    def _finalize_text(self, raw_text: str, profile: Personalization) -> tuple[str, list[dict]]:
+    @staticmethod
+    def _scene_hint(app_id: str) -> str:
+        low = (app_id or "").strip().lower()
+        if not low:
+            return ""
+        if any(k in low for k in ("code", "cursor", "idea", "term", "iterm", "ssh", "wt.exe", "vim")):
+            return "终端/代码"
+        if any(k in low for k in ("mm", "wechat", "qq", "feishu", "lark", "slack", "discord", "tg")):
+            return "聊天"
+        return ""
+
+    def _recent_rolling_context(self) -> tuple[str, ...]:
+        cutoff = time_ns() - 300 * 1_000_000_000
+        return tuple(txt for ts, txt in self._rolling_context if ts >= cutoff)
+
+    def _finalize_text(self, raw_text: str, profile: Personalization, *, app_id: str = "") -> tuple[str, list[dict]]:
         formatted = profile.format(raw_text, final=True)
+        rolling = self._recent_rolling_context()
         revised, swaps = disambiguate_context(
             formatted,
             getattr(profile, "contextual_aliases", {}),
             self.disambiguator,
+            rolling_context=rolling,
+            scene_hint=self._scene_hint(app_id),
+            context_evidence=getattr(profile, "context_evidence", {}),
+            suppressed_terms=getattr(profile, "suppressed_terms", {}),
         )
         for swap in swaps:
-            print(f"[contextual-llm] {swap['wrong']} -> {swap['right']}", flush=True)
+            print(f"[{swap.get('source', 'contextual-llm')}] {swap['wrong']} -> {swap['right']}", flush=True)
+        if revised and revised.strip() and not lexicon.is_app_history_disabled(profile.lexicon_path, app_id):
+            self._rolling_context.append((time_ns(), revised.strip()))
         return revised, swaps
 
     def _utterance_paths(self) -> tuple[Path, Path]:
@@ -258,7 +286,7 @@ class GatewayRuntime:
             hotwords = profile.session_terms(context)
         transcript = self.provider.transcribe_pcm(pcm, hotwords=hotwords, language=language)
         raw_text = transcript.text
-        final_text, _swaps = self._finalize_text(raw_text, profile)
+        final_text, _swaps = self._finalize_text(raw_text, profile, app_id=app_id)
         audio_ms = round(duration * 1000)
         decode_ms = round(transcript.decode_seconds * 1000)
         if profile.learning_enabled and raw_text:
@@ -912,12 +940,36 @@ class GatewayRuntime:
                 if outcome["undone"] is not None:
                     u = outcome["undone"]
                     print(f"[auto-undo] {u['original']} -> {u['replacement']}", flush=True)
+                    if self.save_audio:
+                        eval_cases.record_hard_case(
+                            eval_cases.eval_cases_path(self.settings_path),
+                            kind="auto_undo",
+                            raw_text=raw_text,
+                            final_text=final_text,
+                            edited_text=edited_text,
+                            wrong=u["original"],
+                            right=u["replacement"],
+                            app_id=app_id,
+                            source=source,
+                        )
                     return None, None, u, final_text
                 if outcome["learned"] is not None:
                     l = outcome["learned"]
                     p = outcome["promoted"]
                     note = " (promoted)" if p else ""
                     print(f"[{source}] {l['alias']} -> {l['term']}{note}", flush=True)
+                    if self.save_audio:
+                        eval_cases.record_hard_case(
+                            eval_cases.eval_cases_path(self.settings_path),
+                            kind="post_voice_edit",
+                            raw_text=raw_text,
+                            final_text=final_text,
+                            edited_text=edited_text,
+                            wrong=l["alias"],
+                            right=l["term"],
+                            app_id=app_id,
+                            source=source,
+                        )
                     return l, p, None, final_text
         return None, None, None, ""
 
@@ -1052,8 +1104,11 @@ class GatewayRuntime:
                 if not term:
                     raise ValueError("'term' is required.")
                 lexicon.remove_entry(self.profile.lexicon_path, term, alias=alias, app_id=app_id, source=source)
+                ignore_cnt = lexicon.record_candidate_ignore(
+                    self.profile.lexicon_path, term, app_id=app_id, source=source
+                )
                 self.profile = self.profile_factory(self.settings_path)
-                message = f"已删除并屏蔽误判：{term}"
+                message = f"已删除并记录忽略({ignore_cnt})：{term}"
             elif action == "undo":
                 original = str(payload.get("original") or "").strip()
                 replacement = str(payload.get("replacement") or "").strip()
@@ -1112,24 +1167,82 @@ class GatewayRuntime:
             self.profile = self.profile_factory(self.settings_path)
             return {"ok": True, "learned_count": len(self.profile.learned)}
 
+    def get_lexicon_stats(self) -> dict:
+        with self._lock:
+            self._reload_if_needed()
+            db_path, _ = self._utterance_paths()
+            stats = lexicon.personal_stats(self.profile.lexicon_path)
+            stats["utterances"] = utterances.utterance_stats(db_path)
+            stats["demo_data"] = False
+            return stats
+
     def update_app_privacy(self, payload: dict) -> dict:
         app_id = str(payload.get("app_id", "")).strip()
         if not app_id:
             raise ValueError("'app_id' is required.")
         with self._lock:
             deleted = 0
+            deleted_utterances = 0
             if "history_enabled" in payload:
                 lexicon.set_app_history_enabled(
                     self.profile.lexicon_path, app_id, bool(payload["history_enabled"])
                 )
             if payload.get("delete_history"):
                 deleted = lexicon.delete_app_history(self.profile.lexicon_path, app_id)
+                db_path, audio_root = self._utterance_paths()
+                deleted_utterances = utterances.delete_app_utterances(db_path, audio_root, app_id)
             return {
                 "ok": True,
                 "app_id": app_id,
                 "history_disabled": lexicon.is_app_history_disabled(self.profile.lexicon_path, app_id),
                 "deleted_events": deleted,
+                "deleted_utterances": deleted_utterances,
             }
+
+
+def _personal_stats_html() -> str:
+    """Zero-dependency local HTML statistics and privacy overview backed by live SQLite data."""
+    return """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>LocalDictation 个人语言统计与隐私控制</title>
+<style>
+body{font:1rem/1.55 system-ui;max-width:44rem;margin:1.5rem auto;padding:0 1rem;color:#1f2328}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(8.5rem,1fr));gap:.75rem;margin:1rem 0}
+.card{border:1px solid #d0d7de;border-radius:10px;padding:.75rem;background:#f6f8fa}
+.num{font-size:1.5rem;font-weight:700}
+table{width:100%;border-collapse:collapse;margin-top:.75rem}
+th,td{text-align:left;padding:.45rem .5rem;border-bottom:1px solid #e5e7eb;font-size:.92rem}
+.muted{color:#57606a;font-size:.9rem}
+</style></head><body>
+<h1>个人语言统计与隐私</h1>
+<p class="muted">仅展示本机 SQLite 真实统计数据（无任何模拟或演示数据）。</p>
+<label>访问密钥 <input id="k" type="password" placeholder="如服务设了密钥请填写" style="padding:4px 8px"></label>
+<button id="refresh">刷新</button>
+<div id="status" class="muted" style="margin:.75rem 0">加载中…</div>
+<div id="metrics" class="grid"></div>
+<h2>高频个人词条</h2>
+<table><thead><tr><th>词条</th><th>别名</th><th>频次</th><th>状态</th></tr></thead><tbody id="terms"></tbody></table>
+<h2>已停用历史记录的应用</h2>
+<div id="ignored" class="muted">无</div>
+<script>
+const keyEl=document.getElementById('k');
+function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+async function load(){
+  const st=document.getElementById('status');
+  const h=keyEl.value.trim()?{'Authorization':'Bearer '+keyEl.value.trim()}:{};
+  const r=await fetch('/v1/lexicon/stats',{headers:h,cache:'no-store'});
+  if(!r.ok){st.textContent='无法读取（请核对访问密钥）';return;}
+  const d=await r.json();
+  st.textContent=d.total_terms?`共记录语音 ${Math.round((d.speech_audio_ms||0)/1000)} 秒`:'暂无本地学习数据，听写并纠错后会在此统计。';
+  const items=[['总词条',d.total_terms||0],['已升自动规则',d.rules_count||0],['待审/候选热词',d.pending_count||0],['正向搭配线索',d.context_pos_count||0],['拒改边界线索',d.context_neg_count||0],['撤销次数',(d.event_counts||{}).undo||0]];
+  document.getElementById('metrics').innerHTML=items.map(([k,v])=>`<div class="card"><div class="num">${esc(v)}</div><div>${esc(k)}</div></div>`).join('');
+  document.getElementById('terms').innerHTML=(d.top_terms||[]).map(t=>`<tr><td>${esc(t.term)}</td><td>${esc((t.aliases||[]).join(' / ')||'—')}</td><td>${esc(t.frequency)}</td><td>${t.is_rule?'规则':'候选'}</td></tr>`).join('')||'<tr><td colspan="4" class="muted">暂无词条</td></tr>';
+  document.getElementById('ignored').textContent=(d.ignored_apps||[]).length?d.ignored_apps.join(', '):'无';
+}
+document.getElementById('refresh').onclick=load;
+keyEl.onchange=load;
+load();
+</script></body></html>"""
 
 
 def _read_exact(sock, count: int) -> bytes:
@@ -1320,7 +1433,7 @@ def create_server(
                         if msg_type == "finish":
                             result = dictation.finish()
                             elapsed = perf_counter() - started
-                            final_text, _swaps = runtime._finalize_text(result.text, profile)
+                            final_text, _swaps = runtime._finalize_text(result.text, profile, app_id=app_id)
                             duration = pcm_bytes / (SAMPLE_RATE * 2)
                             audio_ms = round(duration * 1000)
                             decode_ms = round(elapsed * 1000)
@@ -1367,7 +1480,7 @@ def create_server(
                             break
                 if not finished and pcm_bytes > 0:
                     result = dictation.finish()
-                    final_text, _swaps = runtime._finalize_text(result.text, profile)
+                    final_text, _swaps = runtime._finalize_text(result.text, profile, app_id=app_id)
                     duration = pcm_bytes / (SAMPLE_RATE * 2)
                     utt_id = runtime.record_utterance(
                         pcm=bytes(pcm_buffer),
@@ -1451,6 +1564,13 @@ document.getElementById('download').addEventListener('submit', async (event) => 
                 self.end_headers()
                 self.wfile.write(data)
                 return
+            if path in ("/lexicon-stats", "/lexicon-stats/"):
+                self._send_bytes(
+                    200,
+                    "text/html; charset=utf-8",
+                    _personal_stats_html().encode("utf-8"),
+                )
+                return
             if path in ("/corpus", "/corpus/"):
                 self._send_bytes(
                     200,
@@ -1491,6 +1611,8 @@ document.getElementById('download').addEventListener('submit', async (event) => 
                 self._send_json(200, runtime.get_lexicon())
             elif path == "/v1/lexicon/review":
                 self._send_json(200, runtime.get_lexicon_review())
+            elif path == "/v1/lexicon/stats":
+                self._send_json(200, runtime.get_lexicon_stats())
             elif path == "/v1/lexicon/export":
                 self._send_json(200, runtime.export_lexicon())
             elif path == "/v1/utterances":

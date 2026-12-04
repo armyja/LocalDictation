@@ -12,7 +12,14 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from .phonetic import PhoneticIndex, han_pinyin
+from .phonetic import (
+    PhoneticIndex,
+    extract_context_tokens,
+    han_pinyin,
+    recall_homophone_candidates,
+)
+
+_NEGATION_GUARD = frozenset({"不", "没", "没有", "不是", "别", "莫", "非", "未"})
 
 
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -398,8 +405,9 @@ def collect_contextual_candidates(
     contextual_aliases: dict[str, tuple[str, ...]],
     *,
     min_context_chars: int = 5,
+    fuzzy: bool = True,
 ) -> list[tuple[int, int, str, tuple[str, ...]]]:
-    """Return (start, end, alias, candidate_terms) hits with enough surrounding sentence context."""
+    """Return (start, end, span, candidate_terms) hits via literal aliases and fuzzy pinyin recall."""
     if not text or not contextual_aliases:
         return []
     clean_len = len(_PUNCT_WS_RE.sub("", text))
@@ -408,6 +416,8 @@ def collect_contextual_candidates(
     hits: list[tuple[int, int, str, tuple[str, ...]]] = []
     occupied: list[tuple[int, int]] = []
     for alias in sorted(contextual_aliases, key=len, reverse=True):
+        if _NEGATION_GUARD.__contains__(alias) or any(ch.isdigit() for ch in alias):
+            continue
         terms = tuple(t for t in contextual_aliases[alias] if t and t != alias)
         if not terms:
             continue
@@ -418,12 +428,28 @@ def collect_contextual_candidates(
             continue
         occupied.append((start, end))
         hits.append((start, end, alias, terms))
+    if fuzzy:
+        for start, end, span, terms, _reason in recall_homophone_candidates(text, contextual_aliases):
+            if _NEGATION_GUARD.__contains__(span) or any(ch.isdigit() for ch in span):
+                continue
+            if any(not (end <= a or start >= b) for a, b in occupied):
+                continue
+            occupied.append((start, end))
+            hits.append((start, end, span, terms))
+    hits.sort(key=lambda item: item[0])
     return hits
 
 
-def _call_ollama_choice(cfg: ContextualDisambiguatorConfig, wrong: str, options: list[str]) -> int:
+def _call_ollama_choice(
+    cfg: ContextualDisambiguatorConfig,
+    wrong: str,
+    options: list[str],
+    *,
+    context_note: str = "",
+) -> int:
     option_lines = "\n".join(f"{i}: {opt}" for i, opt in enumerate(options))
-    user_msg = f"疑点：{wrong} -> {' / '.join(options[1:])}\n{option_lines}"
+    prefix = f"{context_note}\n" if context_note else ""
+    user_msg = f"{prefix}疑点：{wrong} -> {' / '.join(options[1:])}\n{option_lines}"
     body = json.dumps(
         {
             "model": cfg.model.strip(),
@@ -452,34 +478,82 @@ def disambiguate_context(
     config: ContextualDisambiguatorConfig | None,
     *,
     chooser: Callable[[ContextualDisambiguatorConfig, str, list[str]], int] | None = None,
+    rolling_context: tuple[str, ...] = (),
+    scene_hint: str = "",
+    context_evidence: dict | None = None,
+    suppressed_terms: dict[str, int] | None = None,
 ) -> tuple[str, list[dict]]:
-    """Select among candidate alias replacements via a bounded local small-LLM gate; keep original on doubt."""
-    if not text or not config or not config.enabled:
+    """Select among candidate alias/homophone replacements using collocation boundaries + small LLM."""
+    if not text or not contextual_aliases:
         return text, []
+    llm_enabled = bool(config and config.enabled)
+    has_strong_collocation = bool(context_evidence)
+    if not llm_enabled and not has_strong_collocation:
+        return text, []
+
+    min_chars = config.min_context_chars if config else 5
     candidates = collect_contextual_candidates(
         text,
         contextual_aliases,
-        min_context_chars=config.min_context_chars,
+        min_context_chars=min_chars,
     )
     if not candidates:
         return text, []
-    select_fn = chooser or _call_ollama_choice
+
+    ev_map = context_evidence or {}
+    sup_map = suppressed_terms or {}
+    notes = []
+    if scene_hint:
+        notes.append(f"当前场景：{scene_hint}")
+    recent = [s.strip()[:60] for s in rolling_context[-2:] if s and s.strip()]
+    if recent:
+        notes.append("前文参考：" + " / ".join(recent))
+    context_note = "\n".join(notes)
+
+    select_fn = chooser or (
+        lambda c, w, opts: _call_ollama_choice(c, w, opts, context_note=context_note)
+    )
     current = text
     applied: list[dict] = []
-    # Process right-to-left or re-locate boundary-valid span so earlier replacements don't shift offsets.
     for _, _, wrong, right_options in candidates:
         start, end = _find_valid_span(current, wrong)
         if start < 0:
             continue
-        options = [current, *[current[:start] + term + current[end:] for term in right_options]]
+        neighbor_tokens = extract_context_tokens(current, start, end, window=3)
+        neighbor_set = {tok.casefold() for tok in neighbor_tokens}
+
+        filtered_options: list[str] = []
+        auto_winner: str | None = None
+        for term in right_options:
+            if int(sup_map.get(term, 0) or 0) >= 3:
+                continue
+            ev = ev_map.get(term, {})
+            neg_tokens = {str(k).casefold() for k in ev.get("neg", {})}
+            if neighbor_set & neg_tokens:
+                continue
+            pos_tokens = {str(k).casefold() for k in ev.get("pos", {})}
+            pos_hits = len(neighbor_set & pos_tokens)
+            filtered_options.append(term)
+            if pos_hits >= 2 and auto_winner is None:
+                auto_winner = term
+
+        if auto_winner is not None:
+            current = current[:start] + auto_winner + current[end:]
+            applied.append({"wrong": wrong, "right": auto_winner, "source": "collocation", "tier": "auto_replace"})
+            continue
+
+        if not llm_enabled or not filtered_options:
+            continue
+
+        options = [current, *[current[:start] + term + current[end:] for term in filtered_options]]
         try:
             choice = select_fn(config, wrong, options)
         except Exception:
             choice = 0
         if 1 <= choice < len(options):
-            chosen_term = right_options[choice - 1]
+            chosen_term = filtered_options[choice - 1]
             current = options[choice]
-            applied.append({"wrong": wrong, "right": chosen_term, "source": "local-llm"})
+            applied.append({"wrong": wrong, "right": chosen_term, "source": "local-llm", "tier": "auto_replace"})
     return current, applied
 
 

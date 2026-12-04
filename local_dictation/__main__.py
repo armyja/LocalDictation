@@ -8,12 +8,15 @@ import wave
 
 from .core import Dictation, SAMPLE_RATE
 from .lexicon import (
+    demote_stale_rules,
     export_bundle,
     forget,
     import_bundle,
     lexicon_path,
     list_events,
     load_corrections,
+    personal_stats,
+    prune_stale_auto_hotwords,
     rebuild_from_events,
 )
 from .personalization import Personalization
@@ -141,6 +144,8 @@ def main() -> int:
     lexicon_actions.add_parser("rebuild", help="Rebuild active corrections from immutable events")
     lexicon_events = lexicon_actions.add_parser("events", help="Print recent immutable correction events")
     lexicon_events.add_argument("--limit", type=int, default=50)
+    lexicon_actions.add_parser("stats", help="Print local personal language statistics as JSON")
+    lexicon_actions.add_parser("prune", help="Prune stale 1-shot hotwords (>30d) and demote dormant rules (>180d)")
     lexicon_forget = lexicon_actions.add_parser("forget", help="Remove a learned correction")
     lexicon_forget.add_argument("original")
     corpus_command = commands.add_parser("corpus", help="Inspect archived speech WAVs, error taxonomy, and replay benchmarks")
@@ -178,6 +183,12 @@ def main() -> int:
                 print(json.dumps(rebuild_from_events(database), ensure_ascii=False, indent=2))
             elif args.lexicon_action == "events":
                 print(json.dumps(list_events(database, limit=args.limit), ensure_ascii=False, indent=2))
+            elif args.lexicon_action == "stats":
+                print(json.dumps(personal_stats(database), ensure_ascii=False, indent=2))
+            elif args.lexicon_action == "prune":
+                pruned = prune_stale_auto_hotwords(database, ttl_days=30)
+                demoted = demote_stale_rules(database, ttl_days=180)
+                print(json.dumps({"pruned_hotwords": pruned, "demoted_rules": demoted}, ensure_ascii=False, indent=2))
             elif not forget(database, args.original.strip()):
                 parser.exit(1, "No learned correction for this phrase.\n")
             return 0

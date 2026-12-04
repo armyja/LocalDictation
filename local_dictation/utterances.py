@@ -523,6 +523,22 @@ def label_utterance(
         return _row_to_dict(updated)
 
 
+def delete_app_utterances(db_path: Path, audio_root: Path, app_id: str) -> int:
+    """Delete archived utterance rows and WAV clips recorded under a specific app_id."""
+    clean_app = (app_id or "").strip()
+    if not clean_app or not db_path.is_file():
+        return 0
+    with _connect(db_path, write=True) as db:
+        rows = db.execute(
+            "SELECT audio_relpath FROM utterances WHERE app_id = ?",
+            (clean_app,),
+        ).fetchall()
+        for (relpath,) in rows:
+            if relpath:
+                (audio_root / relpath).unlink(missing_ok=True)
+        return int(db.execute("DELETE FROM utterances WHERE app_id = ?", (clean_app,)).rowcount or 0)
+
+
 def attach_correction_to_recent_utterance(
     db_path: Path,
     original: str,

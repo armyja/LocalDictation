@@ -7,7 +7,7 @@ from time import time_ns
 from unicodedata import normalize
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def lexicon_path(settings_path):
@@ -60,6 +60,23 @@ def _ensure_schema(database):
         CREATE TABLE IF NOT EXISTS ignored_apps (
             app_id TEXT PRIMARY KEY,
             disabled_at INTEGER NOT NULL
+        )
+    """)
+    database.execute("""
+        CREATE TABLE IF NOT EXISTS context_evidence (
+            term TEXT NOT NULL,
+            token TEXT NOT NULL,
+            polarity INTEGER NOT NULL,
+            count INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (term, token, polarity)
+        )
+    """)
+    database.execute("""
+        CREATE TABLE IF NOT EXISTS candidate_suppression (
+            term TEXT PRIMARY KEY,
+            ignore_count INTEGER NOT NULL DEFAULT 0,
+            last_ignored_at INTEGER NOT NULL DEFAULT 0
         )
     """)
     database.execute(
@@ -176,6 +193,8 @@ def confirm(path, original, replacement, *, app_id="", source="manual", asr_prov
             (original, replacement, now),
         )
         _upsert_entry(database, replacement, original, source=source, timestamp=now)
+        if _has_table(database, "candidate_suppression"):
+            database.execute("DELETE FROM candidate_suppression WHERE term = ?", (replacement,))
         if not _is_app_ignored(database, app_id):
             database.execute(
                 """
@@ -635,6 +654,10 @@ def rebuild_from_events(path):
         ).fetchall()
         database.execute("DELETE FROM corrections")
         database.execute("DELETE FROM personal_entries")
+        if _has_table(database, "context_evidence"):
+            database.execute("DELETE FROM context_evidence")
+        if _has_table(database, "candidate_suppression"):
+            database.execute("DELETE FROM candidate_suppression")
         for event_type, wrong_span, right_span, source, created_at in rows:
             if event_type == "confirm" and wrong_span and right_span:
                 database.execute(
@@ -650,10 +673,22 @@ def rebuild_from_events(path):
                 _upsert_entry(database, right_span, wrong_span, source=source or "rebuild", timestamp=created_at)
             elif event_type in ("forget", "undo") and wrong_span:
                 database.execute("DELETE FROM corrections WHERE original = ?", (wrong_span,))
+            elif event_type == "demote" and wrong_span and right_span:
+                database.execute("DELETE FROM corrections WHERE original = ? AND replacement = ?", (wrong_span, right_span))
             elif event_type == "remove_alias":
                 _remove_alias(database, right_span, wrong_span)
             elif event_type == "remove_term":
                 database.execute("DELETE FROM personal_entries WHERE term = ?", (right_span,))
+            elif event_type == "ignore" and right_span:
+                database.execute(
+                    """
+                    INSERT INTO candidate_suppression VALUES (?, 1, ?)
+                    ON CONFLICT(term) DO UPDATE SET
+                        ignore_count = candidate_suppression.ignore_count + 1,
+                        last_ignored_at = excluded.last_ignored_at
+                    """,
+                    (right_span, created_at),
+                )
         return dict(database.execute(
             "SELECT original, replacement FROM corrections ORDER BY confirmed_at DESC, original"
         ))
@@ -667,6 +702,8 @@ def export_bundle(path):
             "personal_entries": [],
             "correction_events": [],
             "ignored_apps": [],
+            "context_evidence": [],
+            "candidate_suppression": [],
         }
     with _connect(path) as database:
         corrections = load_corrections(path)
@@ -676,12 +713,36 @@ def export_bundle(path):
         ignored = []
         if _has_table(database, "ignored_apps"):
             ignored = [row[0] for row in database.execute("SELECT app_id FROM ignored_apps ORDER BY app_id")]
+        ctx_rows = []
+        if _has_table(database, "context_evidence"):
+            ctx_rows = [
+                {
+                    "term": r[0],
+                    "token": r[1],
+                    "polarity": int(r[2]),
+                    "count": int(r[3]),
+                    "updated_at": int(r[4]),
+                }
+                for r in database.execute(
+                    "SELECT term, token, polarity, count, updated_at FROM context_evidence ORDER BY term, token"
+                )
+            ]
+        sup_rows = []
+        if _has_table(database, "candidate_suppression"):
+            sup_rows = [
+                {"term": r[0], "ignore_count": int(r[1]), "last_ignored_at": int(r[2])}
+                for r in database.execute(
+                    "SELECT term, ignore_count, last_ignored_at FROM candidate_suppression ORDER BY term"
+                )
+            ]
         return {
             "schema_version": SCHEMA_VERSION,
             "corrections": corrections,
             "personal_entries": entries,
             "correction_events": events,
             "ignored_apps": ignored,
+            "context_evidence": ctx_rows,
+            "candidate_suppression": sup_rows,
         }
 
 
@@ -694,6 +755,8 @@ def import_bundle(path, bundle, *, replace=False):
             database.execute("DELETE FROM personal_entries")
             database.execute("DELETE FROM correction_events")
             database.execute("DELETE FROM ignored_apps")
+            database.execute("DELETE FROM context_evidence")
+            database.execute("DELETE FROM candidate_suppression")
         now = time_ns()
         for app_id in bundle.get("ignored_apps", ()):
             if isinstance(app_id, str) and app_id.strip():
@@ -739,6 +802,256 @@ def import_bundle(path, bundle, *, replace=False):
                         (original, replacement, now),
                     )
                     _upsert_entry(database, replacement, original, source="import", timestamp=now)
+        for ev in bundle.get("context_evidence", ()):
+            if not isinstance(ev, dict):
+                continue
+            term = str(ev.get("term", "")).strip()
+            token = str(ev.get("token", "")).strip()
+            polarity = int(ev.get("polarity", 0) or 0)
+            count = max(1, int(ev.get("count", 1) or 1))
+            updated_at = int(ev.get("updated_at", now) or now)
+            if term and token and polarity in (1, -1):
+                database.execute(
+                    """
+                    INSERT INTO context_evidence (term, token, polarity, count, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(term, token, polarity) DO UPDATE SET
+                        count = MAX(context_evidence.count, excluded.count),
+                        updated_at = MAX(context_evidence.updated_at, excluded.updated_at)
+                    """,
+                    (term, token, polarity, count, updated_at),
+                )
+        for sup in bundle.get("candidate_suppression", ()):
+            if not isinstance(sup, dict):
+                continue
+            term = str(sup.get("term", "")).strip()
+            count = int(sup.get("ignore_count", 0) or 0)
+            ts = int(sup.get("last_ignored_at", now) or now)
+            if term and count > 0:
+                database.execute(
+                    """
+                    INSERT INTO candidate_suppression (term, ignore_count, last_ignored_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(term) DO UPDATE SET
+                        ignore_count = MAX(candidate_suppression.ignore_count, excluded.ignore_count),
+                        last_ignored_at = MAX(candidate_suppression.last_ignored_at, excluded.last_ignored_at)
+                    """,
+                    (term, count, ts),
+                )
+
+
+def record_context_evidence(path, term, tokens, *, polarity=1, app_id="", now_ns=None):
+    """Persist word-level collocation tokens (+1 supporting, -1 rejected) without storing full sentences."""
+    term = str(term or "").strip()
+    clean_tokens = [
+        str(t).strip()
+        for t in (tokens or ())
+        if str(t).strip() and 1 <= len(str(t).strip()) <= 8 and str(t).strip() != term
+    ]
+    if not term or not clean_tokens or polarity not in (1, -1):
+        return 0
+    now = int(now_ns) if now_ns is not None else time_ns()
+    with _connect(path, write=True) as db:
+        if app_id and _is_app_ignored(db, app_id):
+            return 0
+        for tok in dict.fromkeys(clean_tokens):
+            db.execute(
+                """
+                INSERT INTO context_evidence (term, token, polarity, count, updated_at)
+                VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT(term, token, polarity) DO UPDATE SET
+                    count = context_evidence.count + 1,
+                    updated_at = MAX(context_evidence.updated_at, excluded.updated_at)
+                """,
+                (term, tok, int(polarity), now),
+            )
+        return len(dict.fromkeys(clean_tokens))
+
+
+def context_scores(path, terms=None):
+    """Return {term: {'pos': {tok: count}, 'neg': {tok: count}}} from SQLite context_evidence."""
+    if not path.is_file():
+        return {}
+    with _connect(path) as db:
+        if not _has_table(db, "context_evidence"):
+            return {}
+        if terms:
+            term_list = [str(t) for t in terms if str(t)]
+            if not term_list:
+                return {}
+            placeholders = ",".join("?" for _ in term_list)
+            rows = db.execute(
+                f"SELECT term, token, polarity, count FROM context_evidence WHERE term IN ({placeholders})",
+                term_list,
+            ).fetchall()
+        else:
+            rows = db.execute("SELECT term, token, polarity, count FROM context_evidence").fetchall()
+        out = {}
+        for term, token, polarity, count in rows:
+            bucket = out.setdefault(term, {"pos": {}, "neg": {}})
+            side = "pos" if int(polarity) > 0 else "neg"
+            bucket[side][token] = int(count)
+        return out
+
+
+def record_candidate_ignore(path, term, *, app_id="", source="review", now_ns=None):
+    """Increment explicit candidate ignore count (used for negative suppression after 3+ skips)."""
+    term = str(term or "").strip()
+    if not term:
+        return 0
+    now = int(now_ns) if now_ns is not None else time_ns()
+    with _connect(path, write=True) as db:
+        db.execute(
+            """
+            INSERT INTO candidate_suppression VALUES (?, 1, ?)
+            ON CONFLICT(term) DO UPDATE SET
+                ignore_count = candidate_suppression.ignore_count + 1,
+                last_ignored_at = excluded.last_ignored_at
+            """,
+            (term, now),
+        )
+        db.execute(
+            """
+            INSERT INTO correction_events (
+                event_type, original, revised, wrong_span, right_span, app_id, source, created_at
+            ) VALUES ('ignore', ?, '', '', ?, ?, ?, ?)
+            """,
+            (term, term, app_id, source, now),
+        )
+        row = db.execute(
+            "SELECT ignore_count FROM candidate_suppression WHERE term = ?",
+            (term,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+
+def clear_candidate_ignore(path, term):
+    """Reset candidate ignore suppression when the user explicitly confirms a term."""
+    term = str(term or "").strip()
+    if not term or not path.is_file():
+        return
+    with _connect(path, write=True) as db:
+        if _has_table(db, "candidate_suppression"):
+            db.execute("DELETE FROM candidate_suppression WHERE term = ?", (term,))
+
+
+def load_suppressed_counts(path):
+    if not path.is_file():
+        return {}
+    with _connect(path) as db:
+        if not _has_table(db, "candidate_suppression"):
+            return {}
+        return {
+            row[0]: int(row[1])
+            for row in db.execute("SELECT term, ignore_count FROM candidate_suppression WHERE ignore_count > 0")
+        }
+
+
+def demote_stale_rules(path, *, ttl_days=180, now_ns=None):
+    """Demote long-unused confirmed rules back into Tier-1 candidates without deleting personal terms."""
+    if not path.is_file() or ttl_days <= 0:
+        return []
+    now = int(now_ns) if now_ns is not None else time_ns()
+    cutoff = now - int(ttl_days) * 86_400 * 1_000_000_000
+    demoted = []
+    with _connect(path, write=True) as db:
+        if not _has_table(db, "corrections") or not _has_table(db, "personal_entries"):
+            return []
+        rows = db.execute(
+            """
+            SELECT c.original, c.replacement, c.confirmed_at, COALESCE(p.last_used_at, c.confirmed_at) AS active_at
+            FROM corrections c
+            LEFT JOIN personal_entries p ON p.term = c.replacement
+            WHERE c.confirmed_at < ? AND COALESCE(p.last_used_at, c.confirmed_at) < ?
+            """,
+            (cutoff, cutoff),
+        ).fetchall()
+        for original, replacement, _confirmed_at, _active_at in rows:
+            db.execute("DELETE FROM corrections WHERE original = ? AND replacement = ?", (original, replacement))
+            db.execute(
+                """
+                INSERT INTO correction_events (
+                    event_type, original, revised, wrong_span, right_span, source, created_at
+                ) VALUES ('demote', ?, ?, ?, ?, 'ttl-demote', ?)
+                """,
+                (original, replacement, original, replacement, now),
+            )
+            demoted.append({"original": original, "replacement": replacement})
+        return demoted
+
+
+def personal_stats(path):
+    """Recompute personal language statistics strictly from local SQLite records (zero mock data)."""
+    if not path.is_file():
+        return {
+            "total_terms": 0,
+            "rules_count": 0,
+            "pending_count": 0,
+            "context_pos_count": 0,
+            "context_neg_count": 0,
+            "suppressed_count": 0,
+            "speech_audio_ms": 0,
+            "event_counts": {},
+            "ignored_apps": [],
+            "top_terms": [],
+        }
+    with _connect(path) as db:
+        rules = dict(db.execute("SELECT original, replacement FROM corrections")) if _has_table(db, "corrections") else {}
+        entries = list_entries(path)
+        active = [e for e in entries if not e.get("disabled")]
+        rule_targets = set(rules.values())
+        ev_counts = {}
+        speech_ms = 0
+        if _has_table(db, "correction_events"):
+            ev_counts = {
+                row[0]: int(row[1])
+                for row in db.execute("SELECT event_type, COUNT(*) FROM correction_events GROUP BY event_type")
+            }
+            speech_row = db.execute(
+                "SELECT COALESCE(SUM(audio_ms), 0) FROM correction_events WHERE event_type = 'transcribe'"
+            ).fetchone()
+            speech_ms = int(speech_row[0] or 0) if speech_row else 0
+        ctx_pos = 0
+        ctx_neg = 0
+        if _has_table(db, "context_evidence"):
+            for pol, cnt in db.execute("SELECT polarity, COUNT(*) FROM context_evidence GROUP BY polarity"):
+                if int(pol) > 0:
+                    ctx_pos = int(cnt)
+                else:
+                    ctx_neg = int(cnt)
+        suppressed = 0
+        if _has_table(db, "candidate_suppression"):
+            row = db.execute("SELECT COUNT(*) FROM candidate_suppression WHERE ignore_count >= 3").fetchone()
+            suppressed = int(row[0] or 0) if row else 0
+        ignored = (
+            [r[0] for r in db.execute("SELECT app_id FROM ignored_apps ORDER BY app_id")]
+            if _has_table(db, "ignored_apps")
+            else []
+        )
+        top_terms = [
+            {
+                "term": e["term"],
+                "aliases": e.get("aliases", []),
+                "frequency": int(e.get("frequency", 1) or 1),
+                "source": str(e.get("source") or ""),
+                "is_rule": e["term"] in rule_targets,
+                "first_seen_at": int(e.get("created_at", 0) or 0),
+                "last_used_at": int(e.get("last_used_at", 0) or 0),
+            }
+            for e in active[:20]
+        ]
+        return {
+            "total_terms": len(active),
+            "rules_count": len(rules),
+            "pending_count": sum(1 for e in active if e["term"] not in rule_targets),
+            "context_pos_count": ctx_pos,
+            "context_neg_count": ctx_neg,
+            "suppressed_count": suppressed,
+            "speech_audio_ms": speech_ms,
+            "event_counts": ev_counts,
+            "ignored_apps": ignored,
+            "top_terms": top_terms,
+        }
 
 
 def pronunciation(word):

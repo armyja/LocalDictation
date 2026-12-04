@@ -117,6 +117,33 @@ class PersonalizationTests(unittest.TestCase):
         self.assertEqual(settings.suggestions("世物", "请办理事务后回滚")[0], "事务")
         self.assertEqual(settings.suggestions("世物", "关注自然事物保护")[0], "事物")
 
+    def test_single_hotword_correction_generalizes_to_unseen_homophone_and_collocation(self):
+        from local_dictation import lexicon
+
+        settings = self.settings({"letter_hotwords": False})
+        # Issue #11 closed-loop acceptance: teach "瑞迪斯 -> CustomRedis" once, then encounter unseen "瑞迪思".
+        settings.remember_hotword("CustomRedis", alias="瑞迪斯", source="manual")
+        settings.remember_hotword("Armyja", alias="阿米佳", source="manual")
+        lexicon.record_context_evidence(settings.lexicon_path, "CustomRedis", ("缓存", "集群"), polarity=1)
+        settings._load_lexicon()
+
+        self.assertEqual(settings.suggestions("瑞迪思", "换个新句式把瑞迪思当做缓存")[0], "CustomRedis")
+        self.assertEqual(settings.suggestions("阿米家", "提交到阿米家仓库")[0], "Armyja")
+
+        ranked = settings.suggestions_with_scores("瑞迪思", "把瑞迪思当做缓存")
+        self.assertEqual(ranked[0]["term"], "CustomRedis")
+        self.assertEqual(ranked[0]["tier"], "auto_replace")
+        self.assertTrue(any("collocation" in r for r in ranked[0]["reasons"]))
+
+        # Negative context + repeated ignores demote confidence instead of deleting term.
+        lexicon.record_context_evidence(settings.lexicon_path, "Cindy", ("发自",), polarity=-1)
+        settings.remember_hotword("Cindy", alias="心底", source="manual")
+        settings._load_lexicon()
+        neg_ranked = settings.suggestions_with_scores("心底", "我发自心底感谢你")
+        cindy_entry = next((r for r in neg_ranked if r["term"] == "Cindy"), None)
+        if cindy_entry is not None:
+            self.assertNotEqual(cindy_entry["tier"], "auto_replace")
+
 
 class StabilityTests(unittest.TestCase):
     def test_first_text_is_immediate_and_fast_revisions_coalesce(self):

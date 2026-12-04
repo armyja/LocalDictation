@@ -598,3 +598,44 @@ class GatewayServerTests(unittest.TestCase):
         with patch("local_dictation.smart_correct._call_ollama_choice", return_value=0):
             res2 = self.runtime.transcribe_wav(encode_wav_bytes(b"\x01\x00" * 800), app_id="cyime-android")
         self.assertEqual(res2["text"], "我在心底里非常感谢你。")
+
+    def test_lexicon_stats_html_and_privacy_delete_per_app(self):
+        # Record a sample utterance and rule under a specific app, then verify stats + deletion.
+        self.provider.transcript_text = "测试隐私删除功能"
+        self.runtime.transcribe_wav(encode_wav_bytes(b"\x01\x00" * 800), app_id="secret.app")
+        self.runtime.profile.remember("错字集", "测试词", app_id="secret.app")
+
+        st_code, stats = self._request("GET", "/v1/lexicon/stats")
+        self.assertEqual(st_code, 200)
+        self.assertFalse(stats["demo_data"])
+        self.assertGreaterEqual(stats["total_terms"], 1)
+
+        with urlopen(f"http://127.0.0.1:{self.port}/lexicon-stats", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("个人语言统计与隐私", resp.read().decode("utf-8"))
+
+        priv_code, priv = self._request(
+            "POST",
+            "/v1/privacy/app",
+            body=json.dumps({"app_id": "secret.app", "history_enabled": False, "delete_history": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(priv_code, 200)
+        self.assertTrue(priv["history_disabled"])
+        self.assertGreaterEqual(priv["deleted_events"], 1)
+        self.assertEqual(priv["deleted_utterances"], 1)
+
+        # Disabled app must not record subsequent utterances.
+        self.runtime.transcribe_wav(encode_wav_bytes(b"\x01\x00" * 800), app_id="secret.app")
+        _, utts = self._request("GET", "/v1/utterances?limit=10")
+        self.assertFalse(any(u["app_id"] == "secret.app" for u in utts["utterances"]))
+
+    def test_eval_replay_strict_fixture_passes(self):
+        from scripts.eval_replay import run_text_regression
+
+        report = run_text_regression(
+            Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "regression_cases.json"
+        )
+        self.assertGreaterEqual(report["personal_learned"]["top5"], 0.9)
+        self.assertEqual(report["negatives"]["false_replace_count"], 0)
+        self.assertEqual(report["negatives"]["format_mismatch_count"], 0)

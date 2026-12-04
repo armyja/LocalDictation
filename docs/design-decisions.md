@@ -113,5 +113,7 @@ flowchart TD
 
 ## 三、双端数据收敛与部署边界
 
-1. **隐私收敛**：局域网监听必须显式配置 API Key（`Authorization` Header 校验，不接受 URL query token）；音频落盘（`--save-audio`）、联网百科/大模型候选（`--online-correction`）均为显式 opt-in；本地小模型消歧只访问 `127.0.0.1:11434`。
-2. **家庭 ↔ 公司漫游**：通过家庭服务 `/lexicon-transfer` 下载纯词条/别名/规则 JSON 导出包（不含音频与原始上下文），导入无网 Windows 便携包即可同步个人语言资产。
+1. **隐私收敛**：局域网监听必须显式配置 API Key（`Authorization` Header 校验，不接受 URL query token）；音频落盘（`--save-audio`）与 opt-in 难例记录（`eval_cases.jsonl`）、联网百科/大模型候选（`--online-correction`）均为显式 opt-in；本地小模型消歧只访问 `127.0.0.1:11434`。
+2. **模型无关的三层记忆与可解释排序**：SQLite 个人库（`SCHEMA_VERSION = 3`）除热词与规则外，独立记录词级正向搭配（`polarity=+1`）、撤销拒改负例边界（`polarity=-1`）以及忽略计数（`ignore_count >= 3` 自动降权），并支持 180 天未复用规则降级回候选；近音索引覆盖全部 1-shot 别名（首次学过 `瑞迪斯 → Redis` 后，新句式遇到未见过的 `瑞迪思` 即可跨变体召回），配合最近 5 分钟内存滑动上下文与轻量场景提示共同排序。
+3. **家庭 ↔ 公司漫游与统计**：通过家庭服务 `/lexicon-transfer` 下载纯词条/别名/规则/搭配证据 JSON 导出包（不含音频与原始整句），导入无网 Windows 便携包即可同步；`/lexicon-stats` 与 `lexicon stats` 提供零模拟数据的本机真实统计。
+4. **可重复回归基准（`scripts/eval_replay.py`）**：基于公开安全对照集 `tests/fixtures/regression_cases.json` 与 `test_wavs/`，本轮验证 `baseline Top-5 = 58.82% → 启用近音别名与搭配排序后 Top-1 = 94.12%、Top-3/Top-5 = 100%（P95 = 4.36 ms）`，`12` 条负样本误替换率 **`0.0%`**，M1 CPU 运行 X-ASR 四段样例音频 **`RTF P50 = 0.057`、`RSS = 563.3 MB`**。
