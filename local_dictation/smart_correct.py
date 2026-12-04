@@ -402,7 +402,7 @@ def _find_valid_span(text: str, span: str) -> tuple[int, int]:
 
 def collect_contextual_candidates(
     text: str,
-    contextual_aliases: dict[str, tuple[str, ...]],
+    contextual_aliases: dict[str, tuple[str, ...] | str],
     *,
     min_context_chars: int = 5,
     fuzzy: bool = True,
@@ -418,7 +418,9 @@ def collect_contextual_candidates(
     for alias in sorted(contextual_aliases, key=len, reverse=True):
         if _NEGATION_GUARD.__contains__(alias) or any(ch.isdigit() for ch in alias):
             continue
-        terms = tuple(t for t in contextual_aliases[alias] if t and t != alias)
+        raw_terms = contextual_aliases[alias]
+        seq = (raw_terms,) if isinstance(raw_terms, str) else raw_terms
+        terms = tuple(str(t).strip() for t in seq if str(t).strip() and str(t).strip() != alias)
         if not terms:
             continue
         start, end = _find_valid_span(text, alias)
@@ -515,6 +517,8 @@ def disambiguate_context(
     )
     current = text
     applied: list[dict] = []
+    chosen_in_sentence: set[str] = set()
+    unresolved: list[tuple[str, list[str]]] = []
     for _, _, wrong, right_options in candidates:
         start, end = _find_valid_span(current, wrong)
         if start < 0:
@@ -523,6 +527,7 @@ def disambiguate_context(
         neighbor_set = {tok.casefold() for tok in neighbor_tokens}
 
         filtered_options: list[str] = []
+        pos_hit_options: set[str] = set()
         auto_winner: str | None = None
         for term in right_options:
             if int(sup_map.get(term, 0) or 0) >= 3:
@@ -534,26 +539,46 @@ def disambiguate_context(
             pos_tokens = {str(k).casefold() for k in ev.get("pos", {})}
             pos_hits = len(neighbor_set & pos_tokens)
             filtered_options.append(term)
+            if pos_hits >= 1:
+                pos_hit_options.add(term)
             if pos_hits >= 2 and auto_winner is None:
                 auto_winner = term
 
         if auto_winner is not None:
             current = current[:start] + auto_winner + current[end:]
             applied.append({"wrong": wrong, "right": auto_winner, "source": "collocation", "tier": "auto_replace"})
+            chosen_in_sentence.add(auto_winner)
             continue
 
-        if not llm_enabled or not filtered_options:
-            continue
+        if llm_enabled and filtered_options:
+            options = [current, *[current[:start] + term + current[end:] for term in filtered_options]]
+            try:
+                choice = select_fn(config, wrong, options)
+            except Exception:
+                choice = 0
+            if 1 <= choice < len(options):
+                chosen_term = filtered_options[choice - 1]
+                current = options[choice]
+                applied.append({"wrong": wrong, "right": chosen_term, "source": "local-llm", "tier": "auto_replace"})
+                chosen_in_sentence.add(chosen_term)
+                continue
 
-        options = [current, *[current[:start] + term + current[end:] for term in filtered_options]]
-        try:
-            choice = select_fn(config, wrong, options)
-        except Exception:
-            choice = 0
-        if 1 <= choice < len(options):
-            chosen_term = filtered_options[choice - 1]
-            current = options[choice]
-            applied.append({"wrong": wrong, "right": chosen_term, "source": "local-llm", "tier": "auto_replace"})
+        if pos_hit_options:
+            unresolved.append((wrong, sorted(pos_hit_options)))
+
+    # Propagate strong same-sentence winners to sibling spans that already have >=1 positive cue and no negative cue.
+    if chosen_in_sentence and unresolved:
+        for wrong, hit_options in unresolved:
+            winner = next((t for t in hit_options if t in chosen_in_sentence), None)
+            if winner is None:
+                continue
+            start, end = _find_valid_span(current, wrong)
+            if start < 0:
+                continue
+            current = current[:start] + winner + current[end:]
+            applied.append(
+                {"wrong": wrong, "right": winner, "source": "sentence-consistency", "tier": "auto_replace"}
+            )
     return current, applied
 
 

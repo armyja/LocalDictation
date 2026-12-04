@@ -28,12 +28,16 @@ SHI_FOLLOWERS = "分足成全有之美拿"
 MEASURES = "号月日岁元米度倍斤克吨厘"
 # Decimals: allow 一点五, but not 一点零碎 (a word follows the digits).
 DECIMAL_FOLLOWERS = "倍万元米度秒分斤克吨升"
+# Approximate suffixes that follow a Chinese numeral (十几秒, 一百多位, 三百来人, 十余年).
+APPROX_FOLLOWERS = "几余来"
+APPROX_DUO_FOLLOWERS = "个位人岁名家条件天年周月日号点小时分秒块元万千亿米度倍斤克吨升层栋套辆批台座次回遍句项门"
+
 _CJK = re.compile(r"[\u3400-\u9fff]")
 
 ALIASED = re.compile(rf"[{_SPOKEN_DIGITS}点]+")
 # The model sometimes puts spaces between digits, as it does between letters.
 SPACED = re.compile(rf"[{_SPOKEN_DIGITS}点](?:[ \t\u3000]*[{_SPOKEN_DIGITS}点])*")
-PERCENT = re.compile(rf"百分之([{_NUMBER}]+(?:点[{DIGIT}]+)?)")
+PERCENT = re.compile(rf"百分之([{_NUMBER}]+(?:点[{DIGIT}]+)?)(?:[ \t]*[Pp]ercent\b)?")
 YEAR = re.compile(rf"([{DIGIT}]{{4}})年")
 ADDRESS = re.compile(rf"[{DIGIT}]+(?:点[{DIGIT}]+){{2,}}")
 DIGIT_RUN = re.compile(rf"[{DIGIT}]{{6,}}")
@@ -136,6 +140,15 @@ def _numeral(match, text):
     following = text[match.end():]
     if run in IDIOMS:
         return run
+    if match.start() > 0 and text[match.start() - 1] == "几":
+        return run  # 几十个人 stays Chinese, never 几10个人
+    if following and run.endswith(("十", "百", "千", "万", "亿")):
+        if following[0] in APPROX_FOLLOWERS:
+            return run  # 十几秒, 二十几岁, 三百来人, 十余年
+        if following[0] == "多" and (
+            run == "十" or len(following) == 1 or following[1] in APPROX_DUO_FOLLOWERS
+        ):
+            return run  # 十多年, 一百多位, 一千多块
     if len(run) > 1 and not any(char in _UNITS or char in _SECTIONS for char in run):
         spelled = spelled_digits(run)
         if spelled is None:

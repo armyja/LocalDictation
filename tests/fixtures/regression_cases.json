@@ -6,12 +6,14 @@
     {"alias": "心底", "term": "Cindy", "pos_tokens": ["授权", "麦克风", "微信", "消息"], "neg_tokens": ["发自", "心底里", "默默"]},
     {"alias": "布置", "term": "root", "pos_tokens": ["手机", "权限", "临时"], "neg_tokens": ["会场", "教室", "环境"]},
     {"alias": "麦克", "term": "Mac", "pos_tokens": ["权限", "电脑", "终端"], "neg_tokens": ["唱歌", "麦克风"]},
+    {"alias": "阿里配", "term": "Alipay", "pos_tokens": ["支付", "扫码", "轻轻", "轻易"], "neg_tokens": []},
     {"alias": "韦御帅", "term": "韦玉帅", "pos_tokens": ["需求", "评审"], "neg_tokens": []}
   ],
   "positive_cases": [
     {"id": "gen_redis_1", "category": "unseen_variant_generalization", "sentence": "换个新句式，把瑞迪思当做分布式缓存。", "wrong_span": "瑞迪思", "expected_term": "CustomRedis"},
     {"id": "gen_armyja_1", "category": "unseen_variant_generalization", "sentence": "请把这段代码提交到阿米家的仓库里。", "wrong_span": "阿米家", "expected_term": "Armyja"},
     {"id": "gen_cindy_1", "category": "unseen_variant_generalization", "sentence": "帮我给新迪发一条微信消息。", "wrong_span": "新迪", "expected_term": "Cindy"},
+    {"id": "gen_alipay_1", "category": "unseen_variant_generalization", "sentence": "他们觉得阿里佩很轻易的就能支付。", "wrong_span": "阿里佩", "expected_term": "Alipay"},
     {"id": "gen_name_1", "category": "homophone_name", "sentence": "刚才请伟玉帅一起看需求评审。", "wrong_span": "伟玉帅", "expected_term": "韦玉帅"},
     {"id": "dev_redis_builtin", "category": "dev_jargon", "sentence": "我平时用瑞迪斯做缓存和集群。", "wrong_span": "瑞迪斯", "expected_term": "Redis"},
     {"id": "dev_opencode", "category": "dev_jargon", "sentence": "打开欧奔口德调试脚本。", "wrong_span": "欧奔口德", "expected_term": "OpenCode"},
@@ -39,6 +41,10 @@
     {"id": "neg_negation", "category": "negation_guard", "sentence": "这个问题不是因为算法错了。", "expected_unchanged": true},
     {"id": "neg_number", "category": "number_letter", "sentence": "一百加三等于一百零三。", "expected_text": "100+3=103。"},
     {"id": "neg_ip", "category": "number_letter", "sentence": "一九二点一六八点一点一", "expected_text": "192.168.1.1"},
-    {"id": "neg_letters", "category": "number_letter", "sentence": "我用 H T M L 写页面", "expected_text": "我用 HTML 写页面。"}
+    {"id": "neg_letters", "category": "number_letter", "sentence": "我用 H T M L 写页面", "expected_text": "我用 HTML 写页面。"},
+    {"id": "neg_approx_1", "category": "number_letter", "sentence": "跑十几秒。", "expected_unchanged": true},
+    {"id": "neg_approx_2", "category": "number_letter", "sentence": "大概有一百多位。", "expected_unchanged": true},
+    {"id": "neg_approx_3", "category": "number_letter", "sentence": "几十个人。", "expected_unchanged": true},
+    {"id": "neg_percent_cs", "category": "number_letter", "sentence": "百分之九十九 percent", "expected_text": "99%"}
   ]
 }

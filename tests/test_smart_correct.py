@@ -260,6 +260,23 @@ class PhoneticAndSmartCorrectTests(unittest.TestCase):
         self.assertEqual(auto_out, "请给Cindy发一条消息。")
         self.assertEqual(auto_swaps[0]["source"], "collocation")
 
+    def test_contextual_aliases_accept_single_string_values(self):
+        hits = collect_contextual_candidates("他们觉得阿里佩很轻易的就能支付。", {"阿里配": "Alipay"})
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][2], "阿里佩")
+        self.assertEqual(hits[0][3], ("Alipay",))
+
+    def test_same_sentence_consistency_propagates_strong_collocation_winner(self):
+        out, swaps = disambiguate_context(
+            "他们之所以不用阿里配的原因就是因为他们觉得阿里佩很轻易的就能。",
+            {"阿里配": ("Alipay",)},
+            None,
+            context_evidence={"Alipay": {"pos": {"不用": 1, "觉得": 1, "轻易": 1}, "neg": {}}},
+        )
+        self.assertEqual(out, "他们之所以不用Alipay的原因就是因为他们觉得Alipay很轻易的就能。")
+        self.assertEqual(len(swaps), 2)
+        self.assertEqual({s["source"] for s in swaps}, {"collocation", "sentence-consistency"})
+
 
 if __name__ == "__main__":
     unittest.main()

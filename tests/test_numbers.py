@@ -94,6 +94,13 @@ class ArabicTests(unittest.TestCase):
         self.assertEqual(to_arabic("三个人加两个人", operators=True), "三个人加两个人")
         self.assertEqual(to_arabic("我加上一句", operators=True), "我加上一句")
 
+    def test_approximate_chinese_numerals_and_code_switch_percent(self):
+        for text in ("几十个人", "好几十个", "跑十几秒", "二十几岁", "一百多位", "一千多块", "三百来人", "十余年", "十多万"):
+            self.check(text, text)
+        self.assertEqual(to_arabic("百分之九十九 percent"), "99%")
+        self.assertEqual(to_arabic("百分之九十九 percent 的几率"), "99% 的几率")
+        self.assertEqual(to_arabic("百分之九十九点五percent"), "99.5%")
+
     def test_empty_text(self):
         self.assertEqual(to_arabic(""), "")
         self.assertEqual(to_arabic("hello", operators=True), "hello")

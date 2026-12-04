@@ -173,9 +173,16 @@ def extract_context_tokens(text: str, start: int, end: int, *, window: int = 3) 
     return tuple(dict.fromkeys((*left_tokens, *right_tokens)))
 
 
+def _alias_tuple(value) -> tuple[str, ...]:
+    if isinstance(value, str):
+        v = value.strip()
+        return (v,) if v else ()
+    return tuple(str(t).strip() for t in value if str(t).strip())
+
+
 def recall_homophone_candidates(
     text: str,
-    alias_map: dict[str, tuple[str, ...]],
+    alias_map: dict[str, tuple[str, ...] | str],
     *,
     limit: int = 4,
 ) -> list[tuple[int, int, str, tuple[str, ...], str]]:
@@ -185,7 +192,7 @@ def recall_homophone_candidates(
     spans = _segment_tokens(text)
     alias_readings: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = []
     for alias, terms in alias_map.items():
-        clean_terms = tuple(t for t in terms if t and t != alias)
+        clean_terms = tuple(t for t in _alias_tuple(terms) if t and t != alias)
         if not clean_terms or not _HAN.fullmatch(alias) or len(alias) < 2:
             continue
         py = han_pinyin(alias)
