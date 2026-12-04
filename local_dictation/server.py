@@ -1029,6 +1029,123 @@ class GatewayRuntime:
                 "events": lexicon.list_events(self.profile.lexicon_path, limit=50),
             }
 
+    def get_lexicon_review(self) -> dict:
+        with self._lock:
+            self._reload_if_needed()
+            entries = [e for e in lexicon.list_entries(self.profile.lexicon_path) if not e.get("disabled")]
+            entry_by_term = {e["term"]: e for e in entries}
+            rules_raw = lexicon.list_rules(self.profile.lexicon_path)
+            rule_targets = {r["replacement"] for r in rules_raw}
+
+            pending = []
+            for entry in sorted(entries, key=lambda e: (-int(e.get("last_used_at", 0) or 0), -int(e.get("frequency", 1) or 1))):
+                term = str(entry.get("term") or "")
+                if not term or term in rule_targets:
+                    continue
+                aliases = [str(a) for a in (entry.get("aliases") or []) if str(a).strip()]
+                alias = aliases[0] if aliases else ""
+                pending.append(
+                    {
+                        "term": term,
+                        "alias": alias,
+                        "aliases": aliases,
+                        "frequency": int(entry.get("frequency", 1) or 1),
+                        "source": str(entry.get("source") or ""),
+                        "can_promote": bool(alias and alias != term and len(alias) >= 2),
+                    }
+                )
+
+            rules = []
+            for r in rules_raw:
+                entry = entry_by_term.get(r["replacement"], {})
+                rules.append(
+                    {
+                        "original": r["original"],
+                        "replacement": r["replacement"],
+                        "frequency": int(entry.get("frequency", 1) or 1),
+                        "source": str(entry.get("source") or ""),
+                    }
+                )
+
+            archive = []
+            for entry in sorted(entries, key=lambda e: (-int(e.get("last_used_at", 0) or 0), -int(e.get("frequency", 1) or 1))):
+                term = str(entry.get("term") or "")
+                aliases = [str(a) for a in (entry.get("aliases") or []) if str(a).strip()]
+                archive.append(
+                    {
+                        "term": term,
+                        "alias": aliases[0] if aliases else "",
+                        "frequency": int(entry.get("frequency", 1) or 1),
+                        "source": str(entry.get("source") or ""),
+                        "is_rule": term in rule_targets,
+                    }
+                )
+
+            return {
+                "ok": True,
+                "stats": {
+                    "pending_count": len(pending),
+                    "rules_count": len(rules),
+                    "hotwords_count": len(entries),
+                },
+                "pending": pending[:20],
+                "rules": rules[:20],
+                "archive": archive[:24],
+            }
+
+    def review_lexicon(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("Review payload must be a JSON object.")
+        action = str(payload.get("action") or "").strip().lower()
+        app_id = str(payload.get("app_id") or "cyime-android").strip()
+        source = str(payload.get("source") or "cyime-review").strip() or "cyime-review"
+        message = ""
+
+        with self._lock:
+            self._reload_if_needed()
+            if action == "approve":
+                term = str(payload.get("term") or "").strip()
+                alias = str(payload.get("alias") or "").strip()
+                if not term:
+                    raise ValueError("'term' is required.")
+                if alias and alias != term:
+                    self.profile.remember(alias, term, app_id=app_id, source=source)
+                    message = f"已确认规则：{alias} → {term}"
+                else:
+                    self.profile.remember_hotword(term, app_id=app_id, source=source)
+                    message = f"已记住热词：{term}"
+            elif action == "reject":
+                term = str(payload.get("term") or "").strip()
+                alias = str(payload.get("alias") or "").strip()
+                if not term:
+                    raise ValueError("'term' is required.")
+                lexicon.remove_entry(self.profile.lexicon_path, term, alias=alias, app_id=app_id, source=source)
+                self.profile = self.profile_factory(self.settings_path)
+                message = f"已删除并屏蔽误判：{term}"
+            elif action == "undo":
+                original = str(payload.get("original") or "").strip()
+                replacement = str(payload.get("replacement") or "").strip()
+                if not original:
+                    raise ValueError("'original' is required.")
+                lexicon.forget(
+                    self.profile.lexicon_path,
+                    original,
+                    expected=replacement or None,
+                    app_id=app_id,
+                    source=source,
+                    event_type="undo",
+                    remove_alias=True,
+                )
+                self.profile = self.profile_factory(self.settings_path)
+                message = f"已撤销规则：{original} → {replacement or ''}".rstrip(" →")
+            else:
+                raise ValueError(f"Unsupported review action: {action}")
+
+        review = self.get_lexicon_review()
+        review["action"] = action
+        review["message"] = message
+        return review
+
     def forget_term(self, payload: dict) -> dict:
         original = str(payload.get("original", "")).strip()
         expected = payload.get("expected")
@@ -1440,6 +1557,8 @@ document.getElementById('download').addEventListener('submit', async (event) => 
                 return
             if path == "/v1/lexicon":
                 self._send_json(200, runtime.get_lexicon())
+            elif path == "/v1/lexicon/review":
+                self._send_json(200, runtime.get_lexicon_review())
             elif path == "/v1/lexicon/export":
                 self._send_json(200, runtime.export_lexicon())
             elif path == "/v1/utterances":
@@ -1522,6 +1641,8 @@ document.getElementById('download').addEventListener('submit', async (event) => 
                     self._send_json(200, runtime.observe_commit(payload))
                 elif path == "/v1/lexicon/forget":
                     self._send_json(200, runtime.forget_term(payload))
+                elif path == "/v1/lexicon/review":
+                    self._send_json(200, runtime.review_lexicon(payload))
                 elif path == "/v1/lexicon/rebuild":
                     self._send_json(200, runtime.rebuild_lexicon())
                 elif path == "/v1/lexicon/import":

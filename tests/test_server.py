@@ -510,11 +510,51 @@ class GatewayServerTests(unittest.TestCase):
         )
         self.assertEqual(fourth["text"], "干饭三剑客。")
 
+    def test_lexicon_review_approve_reject_and_undo(self):
+        self.runtime.profile.remember_hotword("韦玉帅", alias="韦御帅", source="cyime-commit-watch")
+        self.runtime.profile.remember_hotword("个需求转测", alias="个需求转侧", source="cyime-commit-watch")
+
+        status, rev = self._request("GET", "/v1/lexicon/review")
+        self.assertEqual(status, 200)
+        self.assertEqual(rev["stats"]["pending_count"], 2)
+        self.assertEqual({item["term"] for item in rev["pending"]}, {"韦玉帅", "个需求转测"})
+
+        status, rev2 = self._request(
+            "POST",
+            "/v1/lexicon/review",
+            body=json.dumps({"action": "approve", "term": "韦玉帅", "alias": "韦御帅"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(self.runtime.profile.learned.get("韦御帅"), "韦玉帅")
+        self.assertEqual(rev2["stats"]["pending_count"], 1)
+        self.assertEqual(rev2["stats"]["rules_count"], 1)
+
+        status, rev3 = self._request(
+            "POST",
+            "/v1/lexicon/review",
+            body=json.dumps({"action": "reject", "term": "个需求转测", "alias": "个需求转侧"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(rev3["stats"]["pending_count"], 0)
+        self.assertNotIn("个需求转测", self.runtime.profile.learned_hotwords)
+
+        status, rev4 = self._request(
+            "POST",
+            "/v1/lexicon/review",
+            body=json.dumps({"action": "undo", "original": "韦御帅", "replacement": "韦玉帅"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(rev4["stats"]["rules_count"], 0)
+        self.assertNotIn("韦御帅", self.runtime.profile.learned)
+
     def test_cyime_plugin_packager_produces_valid_xipk_archives(self):
         repo_root = Path(__file__).resolve().parent.parent
         archives = build_plugins(repo_root)
         names = {path.name for path in archives}
-        self.assertIn("local-dictation-tool-0.5.4.xipk", names)
+        self.assertIn("local-dictation-tool-0.5.5.xipk", names)
         self.assertIn("local-dictation-asr-0.3.3.xipk", names)
         for archive in archives:
             with zipfile.ZipFile(archive, "r") as zf:

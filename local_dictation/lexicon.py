@@ -100,6 +100,18 @@ def load_corrections(path):
         ))
 
 
+def list_rules(path):
+    if not path.is_file():
+        return []
+    with _connect(path) as database:
+        if not _has_table(database, "corrections"):
+            return []
+        rows = database.execute(
+            "SELECT original, replacement, confirmed_at FROM corrections ORDER BY confirmed_at DESC, original"
+        ).fetchall()
+        return [{"original": r[0], "replacement": r[1], "confirmed_at": r[2]} for r in rows]
+
+
 def _upsert_entry(database, term, alias, *, source="manual", domain="", timestamp=None):
     now = time_ns() if timestamp is None else timestamp
     row = database.execute(
@@ -220,6 +232,53 @@ def forget(path, original, expected=None, *, app_id="", source="manual", event_t
                     ("remove_alias", original, target, original, target, app_id, source, now),
                 )
         return deleted
+
+
+def remove_entry(path, term, *, alias="", app_id="", source="cyime-review"):
+    """Remove a personal_entries hotword and forget/block any associated auto-rule."""
+    term = (term or "").strip()
+    alias = (alias or "").strip()
+    if not term or not path.is_file():
+        return False
+    now = time_ns()
+    with _connect(path, write=True) as database:
+        matched_rules = database.execute(
+            "SELECT original, replacement FROM corrections WHERE replacement = ? OR original = ?",
+            (term, alias or term),
+        ).fetchall()
+        deleted = database.execute("DELETE FROM personal_entries WHERE term = ?", (term,)).rowcount > 0
+        for orig, repl in matched_rules:
+            database.execute("DELETE FROM corrections WHERE original = ? AND replacement = ?", (orig, repl))
+            database.execute(
+                """
+                INSERT INTO correction_events (
+                    event_type, original, revised, wrong_span, right_span,
+                    app_id, source, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("forget", orig, repl, orig, repl, app_id, source, now),
+            )
+        if alias and not any(orig == alias for orig, _ in matched_rules):
+            database.execute(
+                """
+                INSERT INTO correction_events (
+                    event_type, original, revised, wrong_span, right_span,
+                    app_id, source, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("forget", alias, term, alias, term, app_id, source, now),
+            )
+        if deleted:
+            database.execute(
+                """
+                INSERT INTO correction_events (
+                    event_type, original, revised, wrong_span, right_span,
+                    app_id, source, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("remove_term", term, term, "", term, app_id, source, now),
+            )
+        return deleted or bool(matched_rules)
 
 
 def touch_used_hotwords(path, terms, *, now_ns=None):

@@ -25,6 +25,9 @@ local candidates = {}
 local notice = ""
 local awaitingRefresh = false
 local rememberCandidate = false
+local reviewState = nil
+local panelTab = "review"
+local reviewLoaded = false
 
 local function trim(s)
   return (s or ""):match("^%s*(.-)%s*$")
@@ -91,16 +94,20 @@ local function authHeaders()
   return headers
 end
 
-local function postJson(path, payload, timeoutMs)
+local function requestJson(method, path, payload, timeoutMs)
   local base = baseUrl()
   if base == "" then
     return nil, "请先在插件设置中填写 LocalDictation 服务地址"
   end
-  local encoded = host.json.encode(payload)
-  if not encoded then
-    return nil, "JSON 编码失败"
+  local body = nil
+  if payload ~= nil then
+    local encoded = host.json.encode(payload)
+    if not encoded then
+      return nil, "JSON 编码失败"
+    end
+    body = host.bin.utf8(encoded)
   end
-  local resp = host.http.request("POST", base .. path, authHeaders(), host.bin.utf8(encoded), timeoutMs or QUICK_TIMEOUT_MS)
+  local resp = host.http.request(method, base .. path, authHeaders(), body, timeoutMs or QUICK_TIMEOUT_MS)
   if not resp then
     return nil, host.http.lastError() or "连不上 LocalDictation 服务端"
   end
@@ -113,6 +120,14 @@ local function postJson(path, payload, timeoutMs)
     return nil, "服务端返回的 JSON 无法解析"
   end
   return data, nil
+end
+
+local function postJson(path, payload, timeoutMs)
+  return requestJson("POST", path, payload, timeoutMs)
+end
+
+local function getJson(path, timeoutMs)
+  return requestJson("GET", path, nil, timeoutMs)
 end
 
 function plugin.getSettingsSchema()
@@ -325,26 +340,53 @@ local function fetchInstantCandidates()
     end
   end
 
-  if type(data.promoted_from_field_edit) == "table" and trim(data.promoted_from_field_edit.replacement or "") ~= "" then
+  if type(data.undone_rule) == "table" and trim(data.undone_rule.original or "") ~= "" then
+    notice = "已撤销自动规则：" .. trim(data.undone_rule.original or "") ..
+      " → " .. trim(data.undone_rule.replacement or "")
+  elseif type(data.promoted_from_field_edit) == "table" and trim(data.promoted_from_field_edit.replacement or "") ~= "" then
     notice = "已自动学会：" .. trim(data.promoted_from_field_edit.original or "") ..
       " → " .. trim(data.promoted_from_field_edit.replacement or "")
   elseif type(data.learned_from_field_edit) == "table" and trim(data.learned_from_field_edit.term or "") ~= "" then
-    notice = "已从你的修改学入候选：" .. trim(data.learned_from_field_edit.alias or "") ..
+    notice = "已从当前文本学入：" .. trim(data.learned_from_field_edit.alias or "") ..
       " → " .. trim(data.learned_from_field_edit.term or "")
   elseif #candidates > 0 then
     local top = candidates[1]
     if top.wrong ~= "" and top.right ~= "" then
-      notice = top.reason .. "：" .. top.wrong .. " → " .. top.right ..
-        (rememberCandidate and "（点选后替换并记住）" or "（点选后只改本次）")
-    else
-      notice = "已自动匹配 " .. tostring(#candidates) .. " 个候选（首选：" .. top.reason .. "），点上方直接替换。"
+      notice = "当前框有纠错候选：" .. top.wrong .. " → " .. top.right .. "（点上方直接替换）"
     end
-  elseif doubaoStatus == "ambiguous" then
-    notice = "这段文字可能对应多条听写记录，已停止自动关联，避免把纠错记到别句。请选中完整句子后重试。"
-  elseif matchStatus == "id_text_mismatch" or matchStatus == "id_not_found" then
-    notice = "这段文字与上次关联的录音不一致，已停止自动关联；请刷新纠错候选。"
-  else
-    notice = "暂无自动候选，可直接修改文本后点「学习当前修改」。"
+  end
+end
+
+local function fetchReviewState()
+  local data, err = getJson("/v1/lexicon/review", QUICK_TIMEOUT_MS)
+  if err then
+    if notice == "" then notice = err end
+    return
+  end
+  reviewState = data
+  reviewLoaded = true
+end
+
+local function sourceLabel(src)
+  if src == "cyime-commit-watch" then return "键盘改字" end
+  if src == "cyime-field-edit" then return "整框对照" end
+  if src == "doubao-mac" then return "闲时对照" end
+  if src == "cyime-review" then return "审核确认" end
+  if src == "cyime-lua-tool" or src == "cyime-lua-phonetic" or src == "manual" then return "手动记住" end
+  return src ~= "" and src or "学习"
+end
+
+local function runReviewAction(payload)
+  local data, err = postJson("/v1/lexicon/review", payload, QUICK_TIMEOUT_MS)
+  if err then
+    notice = err
+    return
+  end
+  reviewState = data
+  reviewLoaded = true
+  notice = trim(data.message or "已更新词库")
+  if trim(originalText) ~= "" then
+    fetchInstantCandidates()
   end
 end
 
@@ -380,48 +422,109 @@ end
 
 local function buildUi()
   local ui = {}
-  if trim(originalText) == "" then
-    ui[#ui + 1] = { type = "section", label = "暂无待纠错文本" }
-    ui[#ui + 1] = {
-      type = "text",
-      value = "先语音输入或选中错词后再点「语音纠错」，面板会自动给出本地拼音候选。",
-      style = "caption",
-    }
-    ui[#ui + 1] = { type = "button", key = "host:settings", label = "设置" }
-    return ui
-  end
-
-  ui[#ui + 1] = { type = "section", label = "点上方候选直接替换（必要时可下方微调）" }
   if notice ~= "" then
     ui[#ui + 1] = { type = "text", value = notice, style = "caption" }
   end
+
+  local stats = (type(reviewState) == "table" and type(reviewState.stats) == "table") and reviewState.stats or {}
+  ui[#ui + 1] = { type = "metric", label = "待审热词", value = tostring(stats.pending_count or 0), unit = "条" }
+  ui[#ui + 1] = { type = "metric", label = "自动规则", value = tostring(stats.rules_count or 0), unit = "条" }
+  ui[#ui + 1] = { type = "metric", label = "全部沉淀", value = tostring(stats.hotwords_count or 0), unit = "条" }
+
   ui[#ui + 1] = {
     type = "button",
-    key = "toggle_candidate_learning",
-    label = rememberCandidate and "候选改正后：记入个人词库（点此改为仅本次）"
-      or "候选改正后：仅改本次（点此改为同时记住）",
+    key = "tab_review",
+    label = (panelTab == "review" and "• " or "") .. "静默学习审核",
   }
-  ui[#ui + 1] = { type = "textarea", key = "host:edit", value = revisedText }
-  for i, item in ipairs(recentCommitted) do
-    if item ~= originalText then
+  ui[#ui + 1] = {
+    type = "button",
+    key = "tab_archive",
+    label = (panelTab == "archive" and "• " or "") .. "历史沉淀",
+  }
+  ui[#ui + 1] = { type = "button", key = "refresh_all", label = "刷新" }
+  ui[#ui + 1] = { type = "button", key = "host:settings", label = "设置" }
+
+  if type(reviewState) ~= "table" then
+    ui[#ui + 1] = { type = "text", value = "正在连接服务端获取学习记录… 点「设置」可检查地址与密钥。", style = "caption" }
+    return ui
+  end
+
+  if panelTab == "archive" then
+    local archive = type(reviewState.archive) == "table" and reviewState.archive or {}
+    ui[#ui + 1] = { type = "section", label = "历史沉淀词库（按最近使用）" }
+    if #archive == 0 then
+      ui[#ui + 1] = { type = "text", value = "暂无已沉淀词条。", style = "caption" }
+      return ui
+    end
+    local limit = math.min(#archive, 14)
+    for i = 1, limit do
+      local item = archive[i]
+      local term = trim(item.term or "")
+      local alias = trim(item.alias or "")
+      local head = (alias ~= "" and alias ~= term) and (alias .. " → " .. term) or term
+      local kind = item.is_rule and "自动规则" or "热词"
       ui[#ui + 1] = {
-        type = "button",
-        key = "pick_recent:" .. tostring(i),
-        label = "切换最近句：" .. shortLabel(item, 24),
+        type = "text",
+        value = head .. "（" .. kind .. " · " .. tostring(item.frequency or 1) .. "次 · " .. sourceLabel(item.source or "") .. "）",
       }
+      if not item.is_rule and alias ~= "" and alias ~= term then
+        ui[#ui + 1] = { type = "button", key = "arch_approve:" .. tostring(i), label = "✓ 升规则" }
+      end
+      ui[#ui + 1] = { type = "button", key = "arch_reject:" .. tostring(i), label = "✕ 删掉" }
+    end
+    return ui
+  end
+
+  local pending = type(reviewState.pending) == "table" and reviewState.pending or {}
+  local rules = type(reviewState.rules) == "table" and reviewState.rules or {}
+  ui[#ui + 1] = { type = "section", label = "待二次审核（✓ 升为自动 / ✕ 删误判）" }
+  if #pending == 0 then
+    ui[#ui + 1] = {
+      type = "text",
+      value = "暂无待审热词；平时语音后改字会自动收集到这里。",
+      style = "caption",
+    }
+  else
+    local limit = math.min(#pending, 7)
+    for i = 1, limit do
+      local item = pending[i]
+      local term = trim(item.term or "")
+      local alias = trim(item.alias or "")
+      local head = (alias ~= "" and alias ~= term) and (alias .. " → " .. term) or term
+      ui[#ui + 1] = {
+        type = "text",
+        value = head .. "（" .. tostring(item.frequency or 1) .. "次 · " .. sourceLabel(item.source or "") .. "）",
+      }
+      if item.can_promote then
+        ui[#ui + 1] = { type = "button", key = "approve:" .. tostring(i), label = "✓ 升为自动" }
+      end
+      ui[#ui + 1] = { type = "button", key = "reject:" .. tostring(i), label = "✕ 删掉" }
     end
   end
+
   ui[#ui + 1] = { type = "divider" }
-  ui[#ui + 1] = { type = "button", key = "refresh_cand", label = "刷新本地纠错候选" }
-  if trim(revisedText) ~= "" and trim(revisedText) ~= trim(originalText) then
-    ui[#ui + 1] = { type = "button", key = "learn_manual", label = "学习当前修改" }
+  ui[#ui + 1] = { type = "section", label = "已生效自动规则（" .. tostring(stats.rules_count or #rules) .. " 条）" }
+  if #rules == 0 then
+    ui[#ui + 1] = { type = "text", value = "暂无自动替换规则。", style = "caption" }
+  else
+    local limit = math.min(#rules, 7)
+    for i = 1, limit do
+      local rule = rules[i]
+      ui[#ui + 1] = {
+        type = "text",
+        value = trim(rule.original or "") .. " → " .. trim(rule.replacement or "") ..
+          "（" .. tostring(rule.frequency or 1) .. "次）",
+      }
+      ui[#ui + 1] = { type = "button", key = "undo:" .. tostring(i), label = "✕ 撤销" }
+    end
   end
-  ui[#ui + 1] = { type = "button", key = "host:settings", label = "设置" }
   return ui
 end
 
 function plugin.getPanelState(inputText)
   local incoming = trim(inputText or "")
+  local freshOpen = not awaitingRefresh
+  awaitingRefresh = false
   if incoming ~= "" then
     if incoming ~= originalText then
       originalText = incoming
@@ -430,21 +533,6 @@ function plugin.getPanelState(inputText)
       matchedUtteranceId = ""
       doubaoStatus = ""
       matchStatus = ""
-      rememberCandidate = false
-      lastFetchedKey = ""
-      notice = ""
-    end
-  elseif awaitingRefresh then
-    awaitingRefresh = false
-  elseif lastCommitted ~= "" then
-    if lastCommitted ~= originalText then
-      originalText = lastCommitted
-      revisedText = lastCommitted
-      candidates = {}
-      matchedUtteranceId = ""
-      doubaoStatus = ""
-      matchStatus = ""
-      rememberCandidate = false
       lastFetchedKey = ""
       notice = ""
     end
@@ -455,22 +543,24 @@ function plugin.getPanelState(inputText)
     matchedUtteranceId = ""
     doubaoStatus = ""
     matchStatus = ""
-    rememberCandidate = false
     lastFetchedKey = ""
-    notice = ""
+    if freshOpen then
+      notice = ""
+    end
   end
 
   if originalText ~= "" and lastFetchedKey ~= originalText then
     lastFetchedKey = originalText
     fetchInstantCandidates()
+    freshOpen = true
+  end
+  if freshOpen or not reviewLoaded then
+    fetchReviewState()
   end
 
   local items = {}
   for i, cand in ipairs(candidates) do
     items[#items + 1] = { id = "cand:" .. tostring(i), text = cand.revised }
-  end
-  if trim(revisedText) ~= "" and trim(revisedText) ~= trim(originalText) then
-    items[#items + 1] = { id = "revised", text = revisedText }
   end
 
   return {
@@ -490,26 +580,52 @@ function plugin.onPanelInput(text)
 end
 
 function plugin.onPanelAction(actionId)
-  local recentIdx = tonumber((actionId or ""):match("^pick_recent:(%d+)$") or "")
-  if recentIdx and recentCommitted[recentIdx] then
-    originalText = recentCommitted[recentIdx]
-    revisedText = originalText
-    candidates = {}
-    matchedUtteranceId = ""
-    doubaoStatus = ""
-    matchStatus = ""
-    rememberCandidate = false
-    lastFetchedKey = ""
-    notice = ""
-    fetchInstantCandidates()
-  elseif actionId == "toggle_candidate_learning" then
-    rememberCandidate = not rememberCandidate
-    notice = rememberCandidate and "已选择：应用候选后记入个人词库。"
-      or "已选择：候选只改本次，不写入个人词库。"
-  elseif actionId == "refresh_cand" then
-    fetchInstantCandidates()
-  elseif actionId == "learn_manual" then
-    submitCorrectionItem(trim(originalText), trim(revisedText), "", "", true, "cyime-lua-tool")
+  actionId = actionId or ""
+  local pending = (type(reviewState) == "table" and type(reviewState.pending) == "table") and reviewState.pending or {}
+  local rules = (type(reviewState) == "table" and type(reviewState.rules) == "table") and reviewState.rules or {}
+  local archive = (type(reviewState) == "table" and type(reviewState.archive) == "table") and reviewState.archive or {}
+
+  if actionId == "tab_review" then
+    panelTab = "review"
+    if not reviewLoaded then fetchReviewState() end
+  elseif actionId == "tab_archive" then
+    panelTab = "archive"
+    if not reviewLoaded then fetchReviewState() end
+  elseif actionId == "refresh_all" then
+    if trim(originalText) ~= "" then
+      fetchInstantCandidates()
+    end
+    fetchReviewState()
+  elseif actionId:match("^approve:(%d+)$") then
+    local idx = tonumber(actionId:match("^approve:(%d+)$"))
+    local item = idx and pending[idx]
+    if item then
+      runReviewAction({ action = "approve", term = item.term, alias = item.alias, app_id = "cyime-android" })
+    end
+  elseif actionId:match("^reject:(%d+)$") then
+    local idx = tonumber(actionId:match("^reject:(%d+)$"))
+    local item = idx and pending[idx]
+    if item then
+      runReviewAction({ action = "reject", term = item.term, alias = item.alias, app_id = "cyime-android" })
+    end
+  elseif actionId:match("^undo:(%d+)$") then
+    local idx = tonumber(actionId:match("^undo:(%d+)$"))
+    local rule = idx and rules[idx]
+    if rule then
+      runReviewAction({ action = "undo", original = rule.original, replacement = rule.replacement, app_id = "cyime-android" })
+    end
+  elseif actionId:match("^arch_approve:(%d+)$") then
+    local idx = tonumber(actionId:match("^arch_approve:(%d+)$"))
+    local item = idx and archive[idx]
+    if item then
+      runReviewAction({ action = "approve", term = item.term, alias = item.alias, app_id = "cyime-android" })
+    end
+  elseif actionId:match("^arch_reject:(%d+)$") then
+    local idx = tonumber(actionId:match("^arch_reject:(%d+)$"))
+    local item = idx and archive[idx]
+    if item then
+      runReviewAction({ action = "reject", term = item.term, alias = item.alias, app_id = "cyime-android" })
+    end
   end
   awaitingRefresh = true
 end
