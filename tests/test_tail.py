@@ -3,7 +3,7 @@
 from array import array
 import unittest
 
-from local_dictation.tail import BYTES_PER_MS, TailGate, level
+from local_dictation.tail import BYTES_PER_MS, SpeechActivityGate, TailGate, level
 
 STEP = 0.04
 
@@ -76,6 +76,28 @@ class TailGateTests(unittest.TestCase):
         gate = self.make()
         self.assertEqual(gate.released(1000, 0.0), "long")
         self.assertAlmostEqual(self.run_after_release(gate, QUIET, 0.0), 0.16, delta=STEP)
+
+
+class SpeechActivityGateTests(unittest.TestCase):
+    def test_silence_is_held_back_until_activity_and_onset_preroll_is_preserved(self):
+        gate = SpeechActivityGate()
+        self.assertEqual(gate.feed(QUIET), ())
+        self.assertEqual(gate.feed(LOUD), ())
+        released = gate.feed(LOUD)
+        self.assertTrue(gate.active)
+        self.assertEqual(released, (QUIET, LOUD, LOUD))
+        self.assertEqual(gate.feed(QUIET), (QUIET,))
+
+    def test_single_transient_does_not_open_gate(self):
+        gate = SpeechActivityGate()
+        self.assertEqual(gate.feed(LOUD), ())
+        self.assertEqual(gate.feed(QUIET), ())
+        self.assertEqual(gate.feed(QUIET), ())
+        self.assertFalse(gate.active)
+
+    def test_invalid_activity_window_is_rejected(self):
+        with self.assertRaises(ValueError):
+            SpeechActivityGate(window_blocks=2, required_blocks=3)
 
 
 if __name__ == "__main__":

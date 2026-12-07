@@ -37,6 +37,22 @@ class LexiconEditorTests(unittest.TestCase):
         self.assertEqual(Personalization(self.path).format(text, final=True), "用瑞迪斯和Redis，也试锐迪斯")
         self.assertEqual(self.editor.groups()[0]["candidates"], ["瑞迪斯"])
 
+    def test_automatic_variant_preserves_literal_edge_spaces_and_transfers(self):
+        preview = self.edit("-", " 杠 \n", action="preview", text="A 杠 B 杠 C")
+        self.assertEqual(preview["preview"], "A-B-C")
+        self.assertEqual(preview["matches"], [" 杠  → -"])
+
+        group = self.edit("-", " 杠 ")["groups"][0]
+        self.assertEqual(group["automatic"], [" 杠 "])
+        profile = Personalization(self.path)
+        self.assertEqual(profile.format("A 杠 B 杠 C", final=True), "A-B-C")
+        self.assertEqual(profile.format("A杠B", final=True), "A杠B")
+
+        other = self.path.with_name("other.toml")
+        bundle = lexicon_transfer.export_file(profile.lexicon_path)
+        lexicon_transfer.import_file(lexicon.lexicon_path(other), bundle)
+        self.assertEqual(Personalization(other).format("A 杠 B 杠 C", final=True), "A-B-C")
+
     def test_move_requires_confirming_current_owner_and_stale_edit_is_rejected(self):
         old = self.edit("Redis", "瑞迪斯", "锐迪斯")["groups"][0]
         conflict = self.edit("RediSearch", "瑞迪斯\n瑞迪思", "锐迪斯")["conflicts"]

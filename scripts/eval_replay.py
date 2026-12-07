@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-import resource
 import statistics
 import sys
 from tempfile import TemporaryDirectory
@@ -17,10 +16,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from local_dictation import lexicon
+from local_dictation.eval_metrics import process_max_rss_mb
+from local_dictation.finalize import finalize_text
 from local_dictation.personalization import Personalization
 from local_dictation.provider import XasrProvider
 from local_dictation.settings import initialize_settings
-from local_dictation.smart_correct import collect_contextual_candidates, disambiguate_context
+from local_dictation.smart_correct import collect_contextual_candidates
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -94,14 +95,7 @@ def run_text_regression(fixture_path: Path) -> dict:
             format_mismatches: list[dict] = []
             for case in negatives:
                 raw = case["sentence"]
-                formatted = profile.format(raw, final=True)
-                out, swaps = disambiguate_context(
-                    formatted,
-                    profile.contextual_aliases,
-                    None,
-                    context_evidence=profile.context_evidence,
-                    suppressed_terms=profile.suppressed_terms,
-                )
+                out, swaps = finalize_text(profile, raw, final=True)
                 if case.get("expected_unchanged"):
                     if swaps or out.rstrip("。") != raw.rstrip("。"):
                         false_replaces.append({"id": case["id"], "in": raw, "out": out, "swaps": swaps})
@@ -148,8 +142,7 @@ def run_wav_benchmark(model_dir: Path, wav_dir: Path) -> dict:
                 "rtf": round(tr.rtf, 3),
             }
         )
-    rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    rss_mb = round(rss_kb / (1024 * 1024 if sys.platform == "darwin" else 1024), 1)
+    rss_mb = process_max_rss_mb()
     return {
         "files": len(samples),
         "rtf_p50": round(statistics.median(rtfs), 3) if rtfs else 0.0,

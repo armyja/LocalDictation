@@ -25,9 +25,9 @@ from .personalization import Personalization
 from .selection import Selection, read_selection
 from .settings import (SettingsWatcher, initialize_settings, save_boolean_setting,
                        save_dictation_mode, save_hotkey, save_snippets)
-from .smart_correct import disambiguate_context
+from .finalize import finalize_text
 from .stability import StablePreview
-from .tail import BYTES_PER_MS, TailGate
+from .tail import BYTES_PER_MS, SpeechActivityGate, TailGate
 from .tray import TrayIcon
 from .typing_delta import typing_delta
 from .win32 import (NativeEditGuard, cursor_pos, focused_target, foreground_process_id,
@@ -137,6 +137,7 @@ def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=m
 
     try:
         session = Dictation(engine.open(hotwords))
+        activity = SpeechActivityGate()
         captured = 0
         released = False
 
@@ -154,6 +155,7 @@ def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=m
                 now = clock()
                 if pcm is not None:
                     gate.observe(pcm)
+                    captured += len(pcm)
                 if stop.is_set() and not released:
                     released = True
                     held_bytes = captured if turn.released_bytes is None else turn.released_bytes
@@ -162,8 +164,8 @@ def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=m
                 if released and not turn.cut.is_set() and not gate.keep(pcm, now):
                     break
                 if pcm is not None:
-                    captured += len(pcm)
-                    decode(pcm)
+                    for block in activity.feed(pcm):
+                        decode(block)
         finally:
             microphone.detach(turn)
             if owns_microphone:
@@ -172,8 +174,12 @@ def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=m
         if turn.dropped.is_set():
             raise RuntimeError("Audio was dropped. Try again with fewer CPU-intensive apps.")
         while not turn.chunks.empty():
-            decode(turn.chunks.get_nowait())
-        publish(session.finish())
+            pcm = turn.chunks.get_nowait()
+            captured += len(pcm)
+            gate.observe(pcm)
+            for block in activity.feed(pcm):
+                decode(block)
+        publish(session.finish() if activity.active else Transcript("", final=True))
     except (OSError, ValueError, RuntimeError, sd.PortAudioError) as error:
         microphone.detach(turn)
         publish(error)
@@ -183,17 +189,16 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
     rolling_context = deque(maxlen=5)
 
     def finalize_formatted(raw_text, *, final=False):
-        formatted = personalization.format(raw_text, final=final)
+        scene_hint = ("代码/终端" if "code" in (foreground_process_name() or "").lower() else "") if final else ""
+        formatted, _ = finalize_text(
+            personalization,
+            raw_text,
+            final=final,
+            disambiguator=disambiguator,
+            rolling_context=tuple(rolling_context),
+            scene_hint=scene_hint,
+        )
         if final:
-            formatted, _ = disambiguate_context(
-                formatted,
-                getattr(personalization, "contextual_aliases", {}),
-                disambiguator,
-                rolling_context=tuple(rolling_context),
-                scene_hint="代码/终端" if "code" in (foreground_process_name() or "").lower() else "",
-                context_evidence=getattr(personalization, "context_evidence", {}),
-                suppressed_terms=getattr(personalization, "suppressed_terms", {}),
-            )
             if formatted and formatted.strip():
                 rolling_context.append(formatted.strip())
         return formatted

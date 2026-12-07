@@ -195,6 +195,22 @@ class PhoneticAndSmartCorrectTests(unittest.TestCase):
         self.assertEqual(out, "我拿麦克风测了一下Mac的音量。")
         self.assertEqual(len(swaps), 1)
 
+    def test_context_candidates_cannot_replace_spoken_version_numbers(self):
+        sentence = "我测试 Gemini 1.5 Flash，屏幕上写着 Gemini 2.5。"
+        for aliases in (
+            {"Gemini 1.5": ("Gemini 2.5",)},
+            {"Gemini": ("Gemini 2.5",)},
+        ):
+            self.assertEqual(collect_contextual_candidates(sentence, aliases), [])
+            revised, swaps = disambiguate_context(
+                sentence,
+                aliases,
+                ContextualDisambiguatorConfig(model="qwen2.5:3b"),
+                chooser=lambda _cfg, _wrong, _options: 1,
+            )
+            self.assertEqual(revised, sentence)
+            self.assertEqual(swaps, [])
+
     def test_disambiguate_context_calls_local_ollama_and_falls_back_safely(self):
         cfg = ContextualDisambiguatorConfig(base_url="http://127.0.0.1:11434", model="qwen2.5:3b")
         aliases = {"心底": ("Cindy",)}

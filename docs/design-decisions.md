@@ -117,6 +117,18 @@ flowchart TD
 2. **模型无关的三层记忆与可解释排序**：SQLite 个人库（`SCHEMA_VERSION = 3`）除热词与规则外，独立记录词级正向搭配（`polarity=+1`）、撤销拒改负例边界（`polarity=-1`）以及忽略计数（`ignore_count >= 3` 自动降权），并支持 180 天未复用规则降级回候选；近音索引覆盖全部 1-shot 别名（首次学过 `瑞迪斯 → Redis` 后，新句式遇到未见过的 `瑞迪思` 即可跨变体召回），配合最近 5 分钟内存滑动上下文与轻量场景提示共同排序。
 3. **家庭 ↔ 公司漫游与统计**：通过家庭服务 `/lexicon-transfer` 下载纯词条/别名/规则/搭配证据 JSON 导出包（不含音频与原始整句），导入无网 Windows 便携包即可同步；`/lexicon-stats` 与 `lexicon stats` 提供零模拟数据的本机真实统计。
 4. **可重复回归基准（`scripts/eval_replay.py` & `scripts/bench_ascend.py`）**：
-   - **迭代门禁（`scripts/eval_replay.py --strict`）**：基于公开安全对照集 [regression_cases.json](https://github.com/armyja/LocalDictation/blob/main/tests/fixtures/regression_cases.json)（18 条正样本 + 16 条负样本/格式校验）与 `test_wavs/`，本轮验证 `baseline Top-5 = 55.56% → 启用近音别名与搭配排序后 Top-1 = 94.44%、Top-3/Top-5 = 100%（P95 = 4.22 ms）`，`16` 条负样本误替换率 **`0.0%`**（格式错误 `0`），M1 CPU 运行 X-ASR 四段样例音频 **`RTF P50 = 0.056`、`RSS = 553.0 MB`**。
+   - **迭代门禁（`scripts/eval_replay.py --strict`）**：基于公开安全对照集 [regression_cases.json](https://github.com/armyja/LocalDictation/blob/main/tests/fixtures/regression_cases.json)（18 条正样本 + 17 条负样本/格式校验）与 `test_wavs/`，最近验证 `baseline Top-5 = 55.56% → 启用近音别名与搭配排序后 Top-1 = 94.44%、Top-3/Top-5 = 100%（P95 = 3.92 ms）`，`17` 条负样本误替换率 **`0.0%`**（格式错误 `0`），M1 CPU 运行 X-ASR 四段样例音频 **`RTF P50 = 0.056`、`RSS = 553.0 MB`**。
    - **公开中英混说基准（`CAiRE/ASCEND` official test，1,279 条去 `[UNK]` 有效句 / 3,139.1s）**：接入共用分词指标与 1.0x 真实时钟回放（`local_dictation/eval_metrics.py`、`scripts/bench_ascend.py`），实测纯 `X-ASR`（关热词）全量 `MER = 13.52%`（`zh = 11.28%`、`en = 29.23%`、`mixed = 12.24%`）；开启内置字母热词后降至 **`13.40%`**（`mixed = 12.13%`）；叠加上下文小写缩写合并与标点（`number_style="off"`）进一步降至 **`13.36%`**（`en = 28.51%`）；12 条混说句 1.0x 实时回放首字壁钟 P50/P95 为 `1171.1 / 1646.9 ms`，松手定稿增量为 `96.3 / 102.0 ms`。
    - **基准驱动的问题修复**：ASCEND 坏例分析直接暴露并修复了三类真实缺陷——[numbers.py](https://github.com/armyja/LocalDictation/blob/main/local_dictation/numbers.py) 对汉语概数（`几十个人`、`十几秒`、`一百多位`）及中英混说双百分号（`百分之九十九 percent → 99%`）的误改（`3_l2_current` 全量 `MER` 从 `13.73%` 降至 `13.67%`），以及 [smart_correct.py](https://github.com/armyja/LocalDictation/blob/main/local_dictation/smart_correct.py) 对同句复现未见同音变体（如 ASCEND 真实句中 `阿里配 / 阿里佩 → Alipay`）的一致性传递（单句 `MER 25.93% → 3.70%`）。
+
+## 四、从 DoNotType 借鉴的五个可验证做法
+
+我们保留实时、本地、单一 X-ASR 的主路径，只吸收能融入现有架构的工程做法：
+
+1. **短光标邻域只作本场提示**：Windows 可核对的原生 Edit/Rich Edit 在听写开始时读取目标文本用于安全核验；密码框会先检查 `ES_PASSWORD`，在读取控件文本前拒绝。传给热词选择的上下文只取光标附近有限前后文，在本地进程内使用，不写入词库或语料，也不上传。网页和自绘输入框未开放时不猜测读取。CyIME 语音插件当前只接收音频分片，没有调用读取光标邻域的宿主接口，因此手机端暂不采集字段内容。
+2. **上下文不能覆盖口述数字**：上下文候选只用于拼写与词界。别名或候选词含数字时，消歧层不生成这类候选；例如候选库里的 `Gemini 2.5` 不能把口述的 `Gemini 1.5` 改掉。明确配置的精确替换仍按用户规则执行。
+3. **在声学解码前挡近静音**：Windows 对三块 40 ms PCM 做低门槛 RMS 活动检测，至少两块有活动才把缓冲音频交给 ASR，并保留至多 120 ms 起音。它只拦近静音，不等同于抗噪声的神经网络 VAD；不新增模型下载和运行时负担。
+4. **评测复用线上定稿函数**：Windows、本地网关、快速回归与 ASCEND 基准共用 `finalize.py` 的格式化和上下文消歧入口。基准仍可单独统计 L2 和 L3 耗时，但 L3 不再复制生产实现。
+5. **隐私检查先于读取**：`NativeEditGuard.open()` 先限定控件类型并检查密码框，再构造文本快照；完整快照仅为验证焦点、原文和光标是否变化而短暂保存在进程内存。它不会被写入数据库或作为语音请求发出。
+
+数字版本号对抗用例进入共享负例集；空格敏感的词库变体也通过预览和便携词库导入/导出回归，避免界面输入时悄悄改变用户配置。

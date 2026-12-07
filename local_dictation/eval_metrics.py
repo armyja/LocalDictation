@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
+import sys
 from time import perf_counter, sleep
 from typing import Iterable, Sequence
 from unicodedata import category, normalize
@@ -41,6 +42,21 @@ class PacedTranscript:
     first_partial_wall_ms: float | None
     final_after_release_ms: float
     total_wall_ms: float
+
+
+def process_max_rss_mb() -> float | None:
+    """Return peak resident memory where the standard library exposes it.
+
+    ``resource`` is unavailable on Windows. Its absence should omit only this
+    optional metric, not prevent text or audio evaluation from running.
+    """
+    try:
+        import resource
+    except ImportError:
+        return None
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+    return round(peak / divisor, 1)
 
 
 def normalize_for_mer(

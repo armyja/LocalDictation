@@ -302,7 +302,7 @@ func (v *lexiconWindow) renderEditor(c *ui.Context) {
 	} else {
 		ui.Row(c).Gap(16).Children(func() {
 			ui.Column(c.Key("automatic-field")).Gap(6).Children(func() {
-				ui.Text(c, "自动替换 · 每行一个变体")
+				ui.Text(c, "自动替换 · 每行一个变体（首尾空格会保留）")
 				ui.TextArea(c.Key("automatic"), &v.draft.Automatic).Width(344).Height(128).Disabled(v.busy)
 			})
 			ui.Column(c.Key("candidates-field")).Gap(6).Children(func() {

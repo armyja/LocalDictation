@@ -23,8 +23,15 @@ def _valid(value):
             not any(category(char) in {"Cc", "Cs"} for char in value))
 
 
-def _lines(text):
-    return list(dict.fromkeys(line.strip() for line in text.splitlines() if line.strip()))
+def _lines(text, *, preserve_edges=False):
+    values = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        value = line if preserve_edges else line.strip()
+        if value not in values:
+            values.append(value)
+    return values
 
 
 class LexiconEditor:
@@ -108,8 +115,10 @@ class LexiconEditor:
                 automatic.append(spaced)
                 candidates = [alias for alias in candidates if alias != spaced]
         else:
-            automatic = _lines(request["automatic"])
-            candidates = _lines(request["candidates"])
+            # Alias whitespace is literal. A user may intentionally map a surrounded token
+            # such as " 杠 " to punctuation, so do not trim the line after filtering blanks.
+            automatic = _lines(request["automatic"], preserve_edges=True)
+            candidates = _lines(request["candidates"], preserve_edges=True)
             if request.get("remove"):
                 automatic, candidates = [], []
             for alias in automatic:

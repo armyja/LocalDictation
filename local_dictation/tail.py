@@ -7,6 +7,7 @@ amount of guessed silence can replace sound that was never captured.
 """
 
 from array import array
+from collections import deque
 from sys import byteorder
 
 BYTES_PER_MS = 32  # 16 kHz mono signed 16-bit
@@ -17,6 +18,9 @@ GRACE_MAX_MS = 800  # longest extra capture for a short hold
 QUIET_MS = 300  # speech counts as finished after this much quiet
 QUIET_RATIO = 0.08  # quiet is below this share of the loudest block
 QUIET_FLOOR = 120.0  # ... and below this absolute level, whatever the peak
+ACTIVITY_FLOOR = 120.0
+ACTIVITY_WINDOW_BLOCKS = 3
+ACTIVITY_REQUIRED_BLOCKS = 2
 
 
 def level(pcm: bytes) -> float:
@@ -28,6 +32,41 @@ def level(pcm: bytes) -> float:
     if not samples:
         return 0.0
     return (sum(value * value for value in samples) / len(samples)) ** 0.5
+
+
+class SpeechActivityGate:
+    """Hold the first few blocks until low-level audio activity is confirmed.
+
+    This deliberately uses a low RMS floor and a short pre-roll instead of a
+    second model: near-silence never reaches ASR, while quiet speech keeps its
+    onset frames once two of three consecutive blocks contain audio activity.
+    """
+
+    def __init__(self, floor=ACTIVITY_FLOOR, window_blocks=ACTIVITY_WINDOW_BLOCKS,
+                 required_blocks=ACTIVITY_REQUIRED_BLOCKS):
+        if window_blocks < 1 or not 1 <= required_blocks <= window_blocks:
+            raise ValueError("Invalid speech activity window")
+        self.floor = float(floor)
+        self.window_blocks = window_blocks
+        self.required_blocks = required_blocks
+        self._levels = deque(maxlen=window_blocks)
+        self._pre_roll = deque(maxlen=window_blocks)
+        self.active = False
+
+    def feed(self, pcm: bytes) -> tuple[bytes, ...]:
+        """Return decoder blocks, including onset pre-roll once activity begins."""
+        if not pcm:
+            return ()
+        if self.active:
+            return (pcm,)
+        self._pre_roll.append(pcm)
+        self._levels.append(level(pcm))
+        if sum(value >= self.floor for value in self._levels) < self.required_blocks:
+            return ()
+        self.active = True
+        buffered = tuple(self._pre_roll)
+        self._pre_roll.clear()
+        return buffered
 
 
 class TailGate:

@@ -23,11 +23,12 @@ from urllib.parse import parse_qs, urlparse
 from . import doubao_bridge, edit_learning, eval_cases, lexicon, lexicon_transfer, utterances
 from .core import Dictation, SAMPLE_RATE
 from .correction_bar import find_post_final_suggestion
+from .finalize import finalize_text
 from .personalization import Personalization
 from .phonetic import PhoneticIndex
 from .provider import AsrProvider, decode_wav_bytes
 from .settings import SettingsWatcher
-from .smart_correct import ContextualDisambiguatorConfig, LlmConfig, disambiguate_context, smart_correct
+from .smart_correct import ContextualDisambiguatorConfig, LlmConfig, smart_correct
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _OUTER_PUNCT = " \t\r\n。，！？；：、,.!?;:\"“”'‘’（）()"
@@ -205,16 +206,14 @@ class GatewayRuntime:
         return tuple(txt for ts, txt in self._rolling_context if ts >= cutoff)
 
     def _finalize_text(self, raw_text: str, profile: Personalization, *, app_id: str = "") -> tuple[str, list[dict]]:
-        formatted = profile.format(raw_text, final=True)
         rolling = self._recent_rolling_context()
-        revised, swaps = disambiguate_context(
-            formatted,
-            getattr(profile, "contextual_aliases", {}),
-            self.disambiguator,
+        revised, swaps = finalize_text(
+            profile,
+            raw_text,
+            final=True,
+            disambiguator=self.disambiguator,
             rolling_context=rolling,
             scene_hint=self._scene_hint(app_id),
-            context_evidence=getattr(profile, "context_evidence", {}),
-            suppressed_terms=getattr(profile, "suppressed_terms", {}),
         )
         for swap in swaps:
             print(f"[{swap.get('source', 'contextual-llm')}] {swap['wrong']} -> {swap['right']}", flush=True)

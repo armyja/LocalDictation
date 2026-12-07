@@ -6,6 +6,7 @@
     {"alias": "心底", "term": "Cindy", "pos_tokens": ["授权", "麦克风", "微信", "消息"], "neg_tokens": ["发自", "心底里", "默默"]},
     {"alias": "布置", "term": "root", "pos_tokens": ["手机", "权限", "临时"], "neg_tokens": ["会场", "教室", "环境"]},
     {"alias": "麦克", "term": "Mac", "pos_tokens": ["权限", "电脑", "终端"], "neg_tokens": ["唱歌", "麦克风"]},
+    {"alias": "Gemini", "term": "Gemini 2.5", "pos_tokens": ["版本", "Flash"], "neg_tokens": []},
     {"alias": "阿里配", "term": "Alipay", "pos_tokens": ["支付", "扫码", "轻轻", "轻易"], "neg_tokens": []},
     {"alias": "韦御帅", "term": "韦玉帅", "pos_tokens": ["需求", "评审"], "neg_tokens": []}
   ],
@@ -37,6 +38,7 @@
     {"id": "neg_root_2", "category": "daily_chinese_negative", "sentence": "先把教室布置干净再开会。", "expected_unchanged": true},
     {"id": "neg_mac_1", "category": "daily_chinese_negative", "sentence": "她对着麦克风唱了一首歌。", "expected_unchanged": true},
     {"id": "neg_mac_2", "category": "daily_chinese_negative", "sentence": "检查一下电脑的麦克风音量。", "expected_unchanged": true},
+    {"id": "neg_version_number", "category": "context_must_not_override_spoken_number", "sentence": "我测试 Gemini 1.5 Flash，屏幕上写着 Gemini 2.5。", "expected_unchanged": true},
     {"id": "neg_short_1", "category": "short_tail", "sentence": "心底。", "expected_unchanged": true},
     {"id": "neg_negation", "category": "negation_guard", "sentence": "这个问题不是因为算法错了。", "expected_unchanged": true},
     {"id": "neg_number", "category": "number_letter", "sentence": "一百加三等于一百零三。", "expected_text": "100+3=103。"},

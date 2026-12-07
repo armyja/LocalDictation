@@ -421,7 +421,10 @@ def collect_contextual_candidates(
         raw_terms = contextual_aliases[alias]
         seq = (raw_terms,) if isinstance(raw_terms, str) else raw_terms
         terms = tuple(str(t).strip() for t in seq if str(t).strip() and str(t).strip() != alias)
-        if not terms:
+        # A screen/context candidate must never overwrite a spoken version number.
+        # Protect digits on either side of the mapping, including an alias like
+        # "Gemini" whose preferred candidate is "Gemini 2.5".
+        if not terms or any(ch.isdigit() for term in terms for ch in term):
             continue
         start, end = _find_valid_span(text, alias)
         if start < 0:
@@ -432,7 +435,8 @@ def collect_contextual_candidates(
         hits.append((start, end, alias, terms))
     if fuzzy:
         for start, end, span, terms, _reason in recall_homophone_candidates(text, contextual_aliases):
-            if _NEGATION_GUARD.__contains__(span) or any(ch.isdigit() for ch in span):
+            if (_NEGATION_GUARD.__contains__(span) or any(ch.isdigit() for ch in span)
+                    or any(ch.isdigit() for term in terms for ch in term)):
                 continue
             if any(not (end <= a or start >= b) for a, b in occupied):
                 continue

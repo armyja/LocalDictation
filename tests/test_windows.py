@@ -57,6 +57,22 @@ class WindowsTests(unittest.TestCase):
         win32._send(hwnd, 0xB1, 1, 1)
         self.assertFalse(guard.matches("中文"))
 
+    def test_password_control_is_rejected_before_reading_its_text(self):
+        hwnd = self.make_edit("")
+        win32.user32.SetWindowLongW(hwnd, -16, 0x20)  # ES_PASSWORD
+        with patch.object(win32.NativeEditGuard, "_snapshot") as snapshot:
+            with self.assertRaises(win32.PasswordControl):
+                win32.NativeEditGuard.open(hwnd)
+        snapshot.assert_not_called()
+
+    def test_caret_context_is_bounded_to_nearby_text(self):
+        hwnd = self.make_edit("前" * 2000 + "后" * 1000)
+        win32._send(hwnd, 0xB1, 2000, 2000)
+        guard = win32.NativeEditGuard.open(hwnd)
+        left, right = guard.nearby_parts()
+        self.assertEqual(left, "前" * 768)  # 1536 UTF-16 bytes
+        self.assertEqual(right, "后" * 256)  # 512 UTF-16 bytes
+
     def test_keyboard_batch_contains_only_backspaces_and_utf16(self):
         captured = []
 

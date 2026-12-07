@@ -8,7 +8,6 @@ from collections import deque
 import json
 from pathlib import Path
 import re
-import resource
 import statistics
 import sys
 from tempfile import TemporaryDirectory
@@ -18,11 +17,17 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from local_dictation.eval_metrics import aggregate_mer, classify_code_switch, score_mer, transcribe_paced
+from local_dictation.eval_metrics import (
+    aggregate_mer,
+    classify_code_switch,
+    process_max_rss_mb,
+    score_mer,
+    transcribe_paced,
+)
+from local_dictation.finalize import disambiguate_formatted_text
 from local_dictation.personalization import Personalization
 from local_dictation.provider import XasrProvider, decode_wav_bytes
 from local_dictation.settings import initialize_settings
-from local_dictation.smart_correct import disambiguate_context
 
 DEFAULT_MANIFEST = Path("/Volumes/Untitled/localdictation-bench/ascend/manifest.jsonl")
 DEFAULT_MODEL = (
@@ -202,14 +207,11 @@ def run_benchmark(
 
                 # 3) L3 Contextual reranking
                 t_l3 = perf_counter()
-                l3_text, swaps = disambiguate_context(
+                l3_text, swaps = disambiguate_formatted_text(
+                    profile,
                     l2_text,
-                    profile.contextual_aliases,
-                    None,
                     rolling_context=tuple(rolling),
                     scene_hint="",
-                    context_evidence=profile.context_evidence,
-                    suppressed_terms=profile.suppressed_terms,
                 )
                 l3_ms = (perf_counter() - t_l3) * 1000
                 l3_ms_list.append(l3_ms)
@@ -312,8 +314,7 @@ def run_benchmark(
             "final_after_release_p95_ms": round(_percentile(rel_wall, 95), 1) if rel_wall else None,
         }
 
-    rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    rss_mb = round(rss_kb / (1024 * 1024 if sys.platform == "darwin" else 1024), 1)
+    rss_mb = process_max_rss_mb()
 
     return {
         "dataset": str(manifest_path),

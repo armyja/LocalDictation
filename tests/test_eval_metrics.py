@@ -1,8 +1,10 @@
 import unittest
+from unittest.mock import patch
 
 from local_dictation.eval_metrics import (
     aggregate_mer,
     classify_code_switch,
+    process_max_rss_mb,
     score_mer,
     tokenize_mixed,
     transcribe_paced,
@@ -66,6 +68,10 @@ class EvalMetricsTests(unittest.TestCase):
         self.assertEqual(paced.text, "用 Redis 做缓存")
         self.assertIsNotNone(paced.first_partial_wall_ms)
         self.assertGreaterEqual(paced.final_after_release_ms, 0.0)
+
+    def test_rss_metric_is_optional_when_resource_module_is_unavailable(self):
+        with patch.dict("sys.modules", {"resource": None}):
+            self.assertIsNone(process_max_rss_mb())
 
 
 if __name__ == "__main__":
