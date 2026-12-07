@@ -24,10 +24,11 @@ from .lexicon_editor import LexiconEditor
 from .personalization import Personalization
 from .selection import Selection, read_selection
 from .settings import (SettingsWatcher, initialize_settings, save_boolean_setting,
-                       save_dictation_mode, save_hotkey, save_snippets)
+                       save_dictation_mode, save_hotkey, save_snippets,
+                       save_toggle_silence)
 from .finalize import finalize_text
 from .stability import StablePreview
-from .tail import BYTES_PER_MS, SpeechActivityGate, TailGate
+from .tail import BYTES_PER_MS, SilenceAutoStopGate, SpeechActivityGate, TailGate
 from .tray import TrayIcon
 from .typing_delta import typing_delta
 from .win32 import (NativeEditGuard, cursor_pos, focused_target, foreground_process_id,
@@ -125,7 +126,7 @@ class _Microphone:
 
 
 def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=monotonic,
-            *, microphone=None, turn=None):
+            *, microphone=None, turn=None, auto_stop_ms=0):
     import sounddevice as sd
 
     gate = gate if gate is not None else TailGate()
@@ -138,8 +139,10 @@ def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=m
     try:
         session = Dictation(engine.open(hotwords))
         activity = SpeechActivityGate()
+        auto_stop = SilenceAutoStopGate(auto_stop_ms) if auto_stop_ms else None
         captured = 0
         released = False
+        auto_stopped = False
 
         def decode(pcm: bytes) -> None:
             if update := session.feed(pcm):
@@ -159,13 +162,21 @@ def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=m
                 if stop.is_set() and not released:
                     released = True
                     held_bytes = captured if turn.released_bytes is None else turn.released_bytes
-                    if gate.released(held_bytes / BYTES_PER_MS, now) == "short" and not turn.cut.is_set():
+                    tail_kind = gate.released(
+                        held_bytes / BYTES_PER_MS, now, force_drain=auto_stopped
+                    )
+                    if tail_kind == "short" and not turn.cut.is_set():
                         publish(("note", "松手太快，正在补录尾音"))
                 if released and not turn.cut.is_set() and not gate.keep(pcm, now):
                     break
                 if pcm is not None:
                     for block in activity.feed(pcm):
                         decode(block)
+                    if (auto_stop is not None and not released and not stop.is_set()
+                            and auto_stop.observe(pcm, now, activity.active)):
+                        auto_stopped = True
+                        microphone.release(turn)
+                        publish(("note", "检测到设定时长的静音，正在定稿"))
         finally:
             microphone.detach(turn)
             if owns_microphone:
@@ -550,6 +561,8 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
                 "selected": binding[0],
                 "page": page,
                 "dictation_mode": personalization.dictation_mode,
+                "toggle_silence_auto_stop": personalization.toggle_silence_auto_stop,
+                "toggle_silence_ms": personalization.toggle_silence_ms,
                 "snippet_hotkey": personalization.snippet_hotkey,
                 "join_spaced_uppercase": personalization.join_spaced_uppercase,
                 "snippets": personalization.data.get("snippets", {}),
@@ -687,6 +700,25 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
                 return {"dictation_mode": updated.dictation_mode, "message": "听写模式已保存并生效"}
             except (OSError, ValueError) as error:
                 return {"error": str(error), "dictation_mode": personalization.dictation_mode}
+        if action == "save_toggle_silence":
+            enabled = request.get("enabled")
+            silence_ms = request.get("silence_ms")
+            try:
+                save_toggle_silence(personalization.path, enabled, silence_ms)
+                updated = Personalization(personalization.path)
+                apply_settings(updated, engine)
+                watcher.previous = watcher.signature()
+                return {
+                    "toggle_silence_auto_stop": updated.toggle_silence_auto_stop,
+                    "toggle_silence_ms": updated.toggle_silence_ms,
+                    "message": "静音自动结束设置已保存并生效",
+                }
+            except (OSError, ValueError) as error:
+                return {
+                    "error": str(error),
+                    "toggle_silence_auto_stop": personalization.toggle_silence_auto_stop,
+                    "toggle_silence_ms": personalization.toggle_silence_ms,
+                }
         if action == "save_snippet":
             trigger = request.get("trigger", "").strip()
             text = request.get("text", "")
@@ -878,9 +910,13 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
             active_turn = turn
             status.set({"snippet": "正在听取模板口令", "retry": "正在重说 · 松手确认"}.get(mode, "正在听写"))
             gate = TailGate(personalization.short_hold_ms, personalization.tail_grace_ms)
+            auto_stop_ms = (
+                personalization.toggle_silence_ms
+                if turn.toggle and personalization.toggle_silence_auto_stop else 0
+            )
             worker = threading.Thread(
                 target=_listen, args=(engine, hotwords, turn.stop, events.put, gate),
-                kwargs={"microphone": microphone, "turn": turn}, daemon=True,
+                kwargs={"microphone": microphone, "turn": turn, "auto_stop_ms": auto_stop_ms}, daemon=True,
             )
             worker.start()
 

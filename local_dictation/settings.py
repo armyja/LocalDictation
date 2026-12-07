@@ -15,6 +15,10 @@ DEFAULTS = f'''# LocalDictation 本地设置。用 UTF-8 保存，修改在空�
 hotkey = "{DEFAULT_HOTKEY}"
 # hold：按住说话、松开结束；toggle：按一下开始、再按一下结束。
 dictation_mode = "hold"
+# 开关听写模式下，连续静音达到设定时长后自动结束；默认关闭。
+toggle_silence_auto_stop = false
+# 自动结束静音阈值，范围 800–1800 毫秒；默认 1200 毫秒。
+toggle_silence_ms = 1200
 # 选中错词后按此键；默认留空关闭，改为定稿候选条与手改自动学候选。可设为如 "F9"。
 correct_hotkey = ""
 # true：原生接口读不到选区时，可临时复制文字并恢复系统剪贴板。
@@ -152,6 +156,27 @@ def save_dictation_mode(path, value):
         initialize_settings(path)
         document = tomlkit.parse(path.read_text(encoding="utf-8-sig"))
         document["dictation_mode"] = value
+        text = tomlkit.dumps(document)
+    _replace_settings(path, text)
+
+
+def save_toggle_silence(path, enabled, silence_ms):
+    if not isinstance(enabled, bool):
+        raise ValueError("静音自动结束开关必须是布尔值")
+    if type(silence_ms) is not int or not 800 <= silence_ms <= 1800:
+        raise ValueError("静音时长必须是 800 到 1800 毫秒之间的整数")
+    if uses_json(path):
+        document = read_settings(path)
+        document["toggle_silence_auto_stop"] = enabled
+        document["toggle_silence_ms"] = silence_ms
+        text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    else:
+        import tomlkit
+
+        initialize_settings(path)
+        document = tomlkit.parse(path.read_text(encoding="utf-8-sig"))
+        document["toggle_silence_auto_stop"] = enabled
+        document["toggle_silence_ms"] = silence_ms
         text = tomlkit.dumps(document)
     _replace_settings(path, text)
 

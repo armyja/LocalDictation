@@ -18,7 +18,8 @@ type settingsRequest struct {
 	Trigger   string         `json:"trigger,omitempty"`
 	Text      string         `json:"text,omitempty"`
 	Target    string         `json:"target,omitempty"`
-	Enabled   bool           `json:"enabled,omitempty"`
+	Enabled   bool           `json:"enabled"`
+	SilenceMs int            `json:"silence_ms,omitempty"`
 	Operation string         `json:"operation,omitempty"`
 	Request   lexiconRequest `json:"request,omitempty"`
 }
@@ -29,38 +30,42 @@ type correctionSuggestion struct {
 }
 
 type settingsUpdate struct {
-	Action              string                `json:"action"`
-	Selected            string                `json:"selected"`
-	Page                string                `json:"page"`
-	Groups              *[]wordGroup          `json:"groups"`
-	Candidate           *correctionSuggestion `json:"candidate"`
-	Message             string                `json:"message"`
-	Error               string                `json:"error"`
-	Dictionary          *lexiconReply         `json:"dictionary"`
-	JoinSpacedUppercase *bool                 `json:"join_spaced_uppercase"`
-	DictationMode       string                `json:"dictation_mode"`
-	Snippets            map[string]string     `json:"snippets"`
-	SnippetHotkey       string                `json:"snippet_hotkey"`
-	DetectingHotkey     *bool                 `json:"detecting_hotkey"`
-	DetectingTarget     string                `json:"detecting_target"`
+	Action                string                `json:"action"`
+	Selected              string                `json:"selected"`
+	Page                  string                `json:"page"`
+	Groups                *[]wordGroup          `json:"groups"`
+	Candidate             *correctionSuggestion `json:"candidate"`
+	Message               string                `json:"message"`
+	Error                 string                `json:"error"`
+	Dictionary            *lexiconReply         `json:"dictionary"`
+	JoinSpacedUppercase   *bool                 `json:"join_spaced_uppercase"`
+	DictationMode         string                `json:"dictation_mode"`
+	ToggleSilenceAutoStop *bool                 `json:"toggle_silence_auto_stop"`
+	ToggleSilenceMs       *int                  `json:"toggle_silence_ms"`
+	Snippets              map[string]string     `json:"snippets"`
+	SnippetHotkey         string                `json:"snippet_hotkey"`
+	DetectingHotkey       *bool                 `json:"detecting_hotkey"`
+	DetectingTarget       string                `json:"detecting_target"`
 }
 
 type settingsWindow struct {
-	page                string
-	selected            string
-	joinSpacedUppercase bool
-	dictationMode       string
-	snippets            map[string]string
-	snippetHotkey       string
-	snippetTrigger      string
-	snippetText         string
-	detectingTarget     string
-	detectingHotkey     bool
-	message             string
-	busy                bool
-	confirmUndo         bool
-	candidate           *correctionSuggestion
-	dictionary          lexiconWindow
+	page                  string
+	selected              string
+	joinSpacedUppercase   bool
+	dictationMode         string
+	toggleSilenceAutoStop bool
+	toggleSilenceMs       float64
+	snippets              map[string]string
+	snippetHotkey         string
+	snippetTrigger        string
+	snippetText           string
+	detectingTarget       string
+	detectingHotkey       bool
+	message               string
+	busy                  bool
+	confirmUndo           bool
+	candidate             *correctionSuggestion
+	dictionary            lexiconWindow
 }
 
 func runSettings() error {
@@ -75,17 +80,22 @@ func runSettings() error {
 	}
 	view := &settingsWindow{
 		page: initial.Page, selected: initial.Selected, candidate: initial.Candidate,
-		joinSpacedUppercase: initial.JoinSpacedUppercase != nil && *initial.JoinSpacedUppercase,
-		dictationMode:       initial.DictationMode,
-		snippets:            initial.Snippets,
-		snippetHotkey:       initial.SnippetHotkey,
-		dictionary:          lexiconWindow{groups: valueOrEmpty(initial.Groups), message: initial.Error},
+		joinSpacedUppercase:   initial.JoinSpacedUppercase != nil && *initial.JoinSpacedUppercase,
+		dictationMode:         initial.DictationMode,
+		toggleSilenceAutoStop: initial.ToggleSilenceAutoStop != nil && *initial.ToggleSilenceAutoStop,
+		toggleSilenceMs:       1200,
+		snippets:              initial.Snippets,
+		snippetHotkey:         initial.SnippetHotkey,
+		dictionary:            lexiconWindow{groups: valueOrEmpty(initial.Groups), message: initial.Error},
 	}
 	if view.page == "" {
 		view.page = "keys"
 	}
 	if view.dictationMode == "" {
 		view.dictationMode = "hold"
+	}
+	if initial.ToggleSilenceMs != nil {
+		view.toggleSilenceMs = float64(*initial.ToggleSilenceMs)
 	}
 	if view.snippets == nil {
 		view.snippets = map[string]string{}
@@ -164,6 +174,12 @@ func (v *settingsWindow) receive(update settingsUpdate) {
 	}
 	if update.DictationMode != "" {
 		v.dictationMode = update.DictationMode
+	}
+	if update.ToggleSilenceAutoStop != nil {
+		v.toggleSilenceAutoStop = *update.ToggleSilenceAutoStop
+	}
+	if update.ToggleSilenceMs != nil {
+		v.toggleSilenceMs = float64(*update.ToggleSilenceMs)
 	}
 	if update.Snippets != nil {
 		v.snippets = update.Snippets
@@ -256,6 +272,19 @@ func (v *settingsWindow) renderKeys(c *ui.Context) {
 		}
 	})
 	ui.Text(c, "按住模式松开后定稿；开关模式按一次开始录音、再按一次结束并定稿。")
+	ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+		if ui.Checkbox(c.Key("toggle-silence-auto-stop"), &v.toggleSilenceAutoStop, "静音后自动结束").Disabled(v.busy || v.dictationMode != "toggle").Changed() {
+			v.send(settingsRequest{Action: "save_toggle_silence", Enabled: v.toggleSilenceAutoStop,
+				SilenceMs: int(v.toggleSilenceMs)})
+		}
+		ui.NumberInput(c.Key("toggle-silence-ms"), &v.toggleSilenceMs, 800, 1800, 100).
+			Label("静音时长（毫秒）").Disabled(v.busy || v.dictationMode != "toggle")
+		if ui.Button(c.Key("save-toggle-silence-ms"), "保存时长").Disabled(v.busy || v.dictationMode != "toggle").Clicked() {
+			v.send(settingsRequest{Action: "save_toggle_silence", Enabled: v.toggleSilenceAutoStop,
+				SilenceMs: int(v.toggleSilenceMs)})
+		}
+	})
+	ui.Text(c, "仅开关模式生效：检测到说话后，连续静音达到阈值就自动定稿；默认关闭，阈值可设 800–1800 毫秒。")
 	ui.Text(c, "支持 MOUSE4、MOUSE5、F1–F12 和右 Ctrl。字母、数字、Enter、Esc 等会保留正常输入，不作为全局听写键。")
 	ui.Text(c, "识别和词库处理都在本机完成。")
 	if ui.Checkbox(c, &v.joinSpacedUppercase, "合并空格分开的连续大写字母（X Y Z → XYZ）").Disabled(v.busy).Changed() {

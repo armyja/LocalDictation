@@ -3,7 +3,13 @@
 from array import array
 import unittest
 
-from local_dictation.tail import BYTES_PER_MS, SpeechActivityGate, TailGate, level
+from local_dictation.tail import (
+    BYTES_PER_MS,
+    SilenceAutoStopGate,
+    SpeechActivityGate,
+    TailGate,
+    level,
+)
 
 STEP = 0.04
 
@@ -98,6 +104,40 @@ class SpeechActivityGateTests(unittest.TestCase):
     def test_invalid_activity_window_is_rejected(self):
         with self.assertRaises(ValueError):
             SpeechActivityGate(window_blocks=2, required_blocks=3)
+
+
+class SilenceAutoStopGateTests(unittest.TestCase):
+    def test_silence_timer_starts_only_after_speech_and_uses_configured_duration(self):
+        gate = SilenceAutoStopGate(800)
+        self.assertFalse(gate.observe(QUIET, 0.0, speech_active=False))
+        self.assertFalse(gate.observe(QUIET, 1.0, speech_active=False))
+        self.assertFalse(gate.observe(LOUD, 1.1, speech_active=True))
+        self.assertFalse(gate.observe(QUIET, 1.2, speech_active=True))
+        self.assertFalse(gate.observe(QUIET, 1.99, speech_active=True))
+        self.assertTrue(gate.observe(QUIET, 2.01, speech_active=True))
+
+    def test_new_speech_resets_the_silence_timer(self):
+        gate = SilenceAutoStopGate(800)
+        self.assertFalse(gate.observe(LOUD, 0.0, speech_active=True))
+        self.assertFalse(gate.observe(QUIET, 0.1, speech_active=True))
+        self.assertFalse(gate.observe(QUIET, 0.7, speech_active=True))
+        self.assertFalse(gate.observe(LOUD, 0.8, speech_active=True))
+        self.assertFalse(gate.observe(QUIET, 0.9, speech_active=True))
+        self.assertFalse(gate.observe(QUIET, 1.69, speech_active=True))
+        self.assertTrue(gate.observe(QUIET, 1.71, speech_active=True))
+
+    def test_invalid_silence_duration_is_rejected(self):
+        for silence_ms in (799, 1801, True):
+            with self.subTest(silence_ms=silence_ms), self.assertRaises(ValueError):
+                SilenceAutoStopGate(silence_ms)
+
+
+class TailGateAutomaticReleaseTests(unittest.TestCase):
+    def test_automatic_release_skips_short_hold_grace_and_only_drains_queued_frames(self):
+        gate = TailGate(short_hold_ms=1500, grace_ms=800, drain_ms=160)
+        self.assertEqual(gate.released(200, 0.2, force_drain=True), "long")
+        self.assertTrue(gate.keep(LOUD, 0.35))
+        self.assertFalse(gate.keep(LOUD, 0.36))
 
 
 if __name__ == "__main__":

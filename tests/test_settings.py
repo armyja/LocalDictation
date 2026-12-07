@@ -4,7 +4,12 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from local_dictation.personalization import Personalization
-from local_dictation.settings import SettingsWatcher, initialize_settings, save_hotkey
+from local_dictation.settings import (
+    SettingsWatcher,
+    initialize_settings,
+    save_hotkey,
+    save_toggle_silence,
+)
 
 
 class SettingsTests(unittest.TestCase):
@@ -65,3 +70,14 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(updated.hotkey, "MOUSE4")
         self.assertEqual(updated.corrections, {"甲": "乙"})
         self.assertIn("# 保留我的键", self.path.read_text(encoding="utf-8"))
+
+    def test_toggle_silence_settings_save_and_reload_immediately(self):
+        initialize_settings(self.path)
+        save_toggle_silence(self.path, True, 1600)
+        updated = Personalization(self.path)
+        self.assertTrue(updated.toggle_silence_auto_stop)
+        self.assertEqual(updated.toggle_silence_ms, 1600)
+
+        with self.assertRaises(ValueError):
+            save_toggle_silence(self.path, True, 799)
+        self.assertEqual(Personalization(self.path).toggle_silence_ms, 1600)

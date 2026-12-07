@@ -69,6 +69,32 @@ class SpeechActivityGate:
         return buffered
 
 
+class SilenceAutoStopGate:
+    """Stop toggle-mode capture after speech is followed by sustained quiet."""
+
+    def __init__(self, silence_ms, quiet_floor=QUIET_FLOOR, quiet_ratio=QUIET_RATIO):
+        if type(silence_ms) is not int or not 800 <= silence_ms <= 1800:
+            raise ValueError("静音时长必须是 800 到 1800 毫秒之间的整数")
+        self.silence_seconds = silence_ms / 1000
+        self.quiet_floor = float(quiet_floor)
+        self.quiet_ratio = float(quiet_ratio)
+        self.peak = 0.0
+        self.quiet_since = None
+
+    def observe(self, pcm: bytes, now: float, speech_active: bool) -> bool:
+        """Return true once active speech is followed by the configured quiet interval."""
+        if not pcm or not speech_active:
+            return False
+        current = level(pcm)
+        self.peak = max(self.peak, current)
+        if current <= max(self.quiet_floor, self.peak * self.quiet_ratio):
+            if self.quiet_since is None:
+                self.quiet_since = now
+            return now - self.quiet_since >= self.silence_seconds
+        self.quiet_since = None
+        return False
+
+
 class TailGate:
     """Decide how long the microphone keeps running after a release.
 
@@ -92,10 +118,10 @@ class TailGate:
         """Track the loudest block so room noise does not count as speech."""
         self.peak = max(self.peak, level(pcm))
 
-    def released(self, captured_ms: float, now: float) -> str:
-        """Start the tail window and report whether the hold was ``short`` or ``long``."""
+    def released(self, captured_ms: float, now: float, *, force_drain=False) -> str:
+        """Start the tail window; automatic silence stops only drain queued device frames."""
         self.released_at = now
-        short = self.grace_ms > 0 and captured_ms < self.short_hold_ms
+        short = not force_drain and self.grace_ms > 0 and captured_ms < self.short_hold_ms
         self.deadline = now + (max(self.drain_ms, self.grace_ms) if short else self.drain_ms) / 1000
         self.quiet_at = now + self.quiet_ms / 1000 if short else None
         return "short" if short else "long"
