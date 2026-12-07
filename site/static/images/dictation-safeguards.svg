@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 960" role="img" aria-labelledby="title desc">
+  <title id="title">LocalDictation Windows 离线听写与纠错保护流程</title>
+  <desc id="desc">Windows 离线麦克风经过近静音门控、X-ASR 和共享定稿进入原输入框；Windows 原生输入框上下文先通过密码框隐私检查；标点别名容忍字母数字之间的空格变化，版本号以口述为准；评测复用生产定稿路径。</desc>
+  <defs>
+    <linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#255c8a"/>
+      <stop offset="1" stop-color="#173857"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10Z" fill="#6b8298"/>
+    </marker>
+  </defs>
+  <rect width="600" height="960" rx="24" fill="#f5f7fa"/>
+  <text x="34" y="42" fill="#173857" font-family="system-ui, sans-serif" font-size="23" font-weight="700">Windows 离线听写：快、谨慎、可验证</text>
+  <text x="34" y="68" fill="#536579" font-family="system-ui, sans-serif" font-size="15">起音保护 × 隐私边界 × 共享纠错入口；上下文不改写口述内容。</text>
+
+  <g font-family="system-ui, sans-serif">
+    <g>
+      <rect x="34" y="94" width="532" height="58" rx="13" fill="#fff" stroke="#c9d5e0"/>
+      <circle cx="62" cy="123" r="16" fill="url(#brand)"/>
+      <text x="62" y="129" fill="#fff" font-size="15" font-weight="700" text-anchor="middle">1</text>
+      <text x="90" y="119" fill="#173857" font-size="17" font-weight="700">Windows 本地麦克风</text>
+      <text x="90" y="139" fill="#536579" font-size="14">16 kHz PCM；公司离线端不传语音</text>
+      <path d="M300 154v12" stroke="#6b8298" stroke-width="2" marker-end="url(#arrow)"/>
+    </g>
+    <g>
+      <rect x="34" y="172" width="532" height="58" rx="13" fill="#fff" stroke="#c9d5e0"/>
+      <circle cx="62" cy="201" r="16" fill="#2b7795"/>
+      <text x="62" y="207" fill="#fff" font-size="15" font-weight="700" text-anchor="middle">2</text>
+      <text x="90" y="197" fill="#173857" font-size="17" font-weight="700">轻量活动门控（Windows）</text>
+      <text x="90" y="217" fill="#536579" font-size="14">3 块 × 40 ms 中至少 2 块有声；保留最多 120 ms 起音</text>
+      <path d="M300 232v12" stroke="#6b8298" stroke-width="2" marker-end="url(#arrow)"/>
+    </g>
+    <g>
+      <rect x="34" y="250" width="532" height="58" rx="13" fill="#fff" stroke="#c9d5e0"/>
+      <circle cx="62" cy="279" r="16" fill="#2b7795"/>
+      <text x="62" y="285" fill="#fff" font-size="15" font-weight="700" text-anchor="middle">3</text>
+      <text x="90" y="275" fill="#173857" font-size="17" font-weight="700">X-ASR 流式识别</text>
+      <text x="90" y="295" fill="#536579" font-size="14">边说边预览；近静音不送入解码</text>
+      <path d="M300 310v12" stroke="#6b8298" stroke-width="2" marker-end="url(#arrow)"/>
+    </g>
+    <g>
+      <rect x="34" y="328" width="532" height="58" rx="13" fill="#fff" stroke="#c9d5e0"/>
+      <circle cx="62" cy="357" r="16" fill="#2b7795"/>
+      <text x="62" y="363" fill="#fff" font-size="15" font-weight="700" text-anchor="middle">4</text>
+      <text x="90" y="353" fill="#173857" font-size="17" font-weight="700">共享定稿入口</text>
+      <text x="90" y="373" fill="#536579" font-size="14">L2 格式整理 + L3 拼写候选；数字以语音为准</text>
+      <path d="M300 388v12" stroke="#6b8298" stroke-width="2" marker-end="url(#arrow)"/>
+    </g>
+    <g>
+      <rect x="34" y="406" width="532" height="58" rx="13" fill="#fff" stroke="#c9d5e0"/>
+      <circle cx="62" cy="435" r="16" fill="#28745f"/>
+      <text x="62" y="441" fill="#fff" font-size="15" font-weight="700" text-anchor="middle">5</text>
+      <text x="90" y="431" fill="#173857" font-size="17" font-weight="700">写回原输入框</text>
+      <text x="90" y="451" fill="#536579" font-size="14">焦点或原文变化时，停止本轮上屏</text>
+    </g>
+  </g>
+
+  <rect x="34" y="488" width="532" height="174" rx="16" fill="#eaf1f7" stroke="#c3d4e2"/>
+  <text x="54" y="519" fill="#173857" font-family="system-ui, sans-serif" font-size="18" font-weight="700">Windows 原生输入框：上下文先过隐私检查</text>
+  <text x="54" y="548" fill="#314b64" font-family="system-ui, sans-serif" font-size="15">密码框先拦截 → 只读取光标附近有限文本 → 本场临时热词提示</text>
+  <text x="54" y="575" fill="#536579" font-family="system-ui, sans-serif" font-size="14">上下文不写入词库、不随语音上传；手机 CyIME 暂无读取宿主输入框的接口。</text>
+  <text x="54" y="620" fill="#536579" font-family="system-ui, sans-serif" font-size="14">来源：DoNotType 的光标邻域、前置隐私门和保真对抗评测实践。</text>
+
+  <text x="34" y="704" fill="#173857" font-family="system-ui, sans-serif" font-size="18" font-weight="700">两个真实例子</text>
+  <rect x="34" y="722" width="532" height="72" rx="13" fill="#fff" stroke="#c9d5e0"/>
+  <text x="54" y="750" fill="#173857" font-family="system-ui, sans-serif" font-size="16" font-weight="700">“ 杠 ” → “-”</text>
+  <text x="54" y="777" fill="#536579" font-family="system-ui, sans-serif" font-size="14">A 杠 B 或 A杠B → A-B；“杠杆”保持不变</text>
+
+  <rect x="34" y="806" width="532" height="72" rx="13" fill="#fff" stroke="#c9d5e0"/>
+  <text x="54" y="834" fill="#173857" font-family="system-ui, sans-serif" font-size="16" font-weight="700">口述版本优先于上下文候选</text>
+  <text x="54" y="861" fill="#536579" font-family="system-ui, sans-serif" font-size="14">口述 Gemini 1.5、上下文有 Gemini 2.5 → 仍保留 1.5</text>
+
+  <rect x="34" y="898" width="532" height="40" rx="12" fill="url(#brand)"/>
+  <text x="300" y="924" fill="#fff" font-family="system-ui, sans-serif" font-size="15" font-weight="600" text-anchor="middle">生产定稿与回归评测共用同一纠错入口</text>
+</svg>

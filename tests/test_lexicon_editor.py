@@ -46,12 +46,20 @@ class LexiconEditorTests(unittest.TestCase):
         self.assertEqual(group["automatic"], [" 杠 "])
         profile = Personalization(self.path)
         self.assertEqual(profile.format("A 杠 B 杠 C", final=True), "A-B-C")
-        self.assertEqual(profile.format("A杠B", final=True), "A杠B")
+        self.assertEqual(profile.format("A杠B杠C", final=True), "A-B-C")
+        self.assertEqual(profile.format("A  杠\u3000B", final=True), "A-B")
+        self.assertEqual(profile.format("杠杆和顶杠", final=True), "杠杆和顶杠")
+
+        no_space_preview = self.edit("-", " 杠 ", action="preview", text="A杠B杠C")
+        self.assertEqual(no_space_preview["preview"], "A-B-C")
+        self.assertEqual(no_space_preview["matches"], [" 杠  → -"])
 
         other = self.path.with_name("other.toml")
         bundle = lexicon_transfer.export_file(profile.lexicon_path)
         lexicon_transfer.import_file(lexicon.lexicon_path(other), bundle)
-        self.assertEqual(Personalization(other).format("A 杠 B 杠 C", final=True), "A-B-C")
+        transferred = Personalization(other)
+        self.assertEqual(transferred.format("A 杠 B 杠 C", final=True), "A-B-C")
+        self.assertEqual(transferred.format("A杠B杠C", final=True), "A-B-C")
 
     def test_move_requires_confirming_current_owner_and_stale_edit_is_rejected(self):
         old = self.edit("Redis", "瑞迪斯", "锐迪斯")["groups"][0]

@@ -166,6 +166,7 @@ class Personalization:
 
     def _compile_corrections(self):
         alternatives = []
+        space_padded = []
         for word in sorted(self.corrections, key=len, reverse=True):
             pattern = re.escape(word)
             if word[0].isascii() and word[0].isalnum():
@@ -173,7 +174,22 @@ class Personalization:
             if word[-1].isascii() and word[-1].isalnum():
                 pattern += r"(?![A-Za-z0-9_])"
             alternatives.append(pattern)
+            target = self.corrections[word]
+            core = word.strip()
+            if (word != core and core and not any(ch.isspace() for ch in core)
+                    and target and all(not ch.isalnum() and not ch.isspace() for ch in target)):
+                # ASR spacing around a spoken separator is unstable (e.g. "A杠B"
+                # vs. "A 杠 B"). Keep the user's padded alias literal in storage,
+                # but accept whitespace variants only between ASCII letters/digits
+                # and only when the configured replacement is punctuation.
+                flexible = (
+                    r"(?<=[A-Za-z0-9])[^\S\r\n]*"
+                    + re.escape(core)
+                    + r"[^\S\r\n]*(?=[A-Za-z0-9])"
+                )
+                space_padded.append((word, re.compile(flexible)))
         self.pattern = re.compile("|".join(alternatives)) if alternatives else None
+        self.space_padded_alias_patterns = tuple(space_padded)
 
     def remember(self, wrong, right, *, app_id="", source="manual", asr_provider="",
                  original_text="", revised_text=""):
@@ -225,6 +241,8 @@ class Personalization:
         return removed
 
     def format(self, text, final=False, *, on_match=None):
+        for alias, pattern in self.space_padded_alias_patterns:
+            text = pattern.sub(lambda _match, value=alias: value, text)
         if self.pattern:
             def replace(match):
                 result = self.corrections[match[0]]
