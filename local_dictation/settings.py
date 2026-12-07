@@ -13,6 +13,8 @@ DEFAULTS = f'''# LocalDictation 本地设置。用 UTF-8 保存，修改在空�
 
 # 普通听写键。GUI 支持 MOUSE4、MOUSE5、F1–F12 和 right ctrl。
 hotkey = "{DEFAULT_HOTKEY}"
+# true：录音时在鼠标附近显示半透明提示动画；false：不显示。
+recording_indicator = true
 # hold：按住说话、松开结束；toggle：按一下开始、再按一下结束。
 dictation_mode = "hold"
 # 开关听写模式下，连续静音达到设定时长后自动结束；默认关闭。
@@ -127,7 +129,7 @@ def save_hotkey(path, key, field="hotkey"):
 
 
 def save_boolean_setting(path, key, value):
-    if key != "join_spaced_uppercase" or not isinstance(value, bool):
+    if key not in {"join_spaced_uppercase", "recording_indicator"} or not isinstance(value, bool):
         raise ValueError("不支持的布尔设置")
     if uses_json(path):
         document = read_settings(path)

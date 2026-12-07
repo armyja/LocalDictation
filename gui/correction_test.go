@@ -214,9 +214,10 @@ func TestRenderCorrectionScreenshotsIfRequested(t *testing.T) {
 		ReplaceMode: "sendinput",
 	}, nil)
 	lw, lh := longBar.desiredSize()
-	img3 := ui.Render(func(c *ui.Context) {
+	img3 := ui.Render(func() {
+		c := ui.Current()
 		c.SetTheme(ui.DarkTheme())
-		longBar.render(c)
+		longBar.render()
 	}, lw, lh, 2)
 	f3, err := os.Create(filepath.Join(outDir, "correction-bar-dark-5.png"))
 	if err != nil {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -39,34 +40,42 @@ type correctionUpdate struct {
 }
 
 type correctionBar struct {
-	wrong         string
-	right         string
-	candidates    []string
-	personalTerms []string
-	notice        string
-	replaceMode   string
-	titlePrefix   string
-	hideExpand    bool
-	autoDismissMs int
-	interacted    bool
-	remember      bool
-	expanded      bool
-	busy          bool
-	message       string
-	rect          [4]int
-	hasRect       bool
-	send          func(correctionRequest)
-	onLayout      func(expanded bool)
-	onClose       func()
+	wrong            string
+	right            string
+	candidates       []string
+	personalTerms    []string
+	notice           string
+	replaceMode      string
+	titlePrefix      string
+	hideExpand       bool
+	autoDismissMs    int
+	interacted       bool
+	remember         bool
+	expanded         bool
+	busy             bool
+	message          string
+	rect             [4]int
+	hasRect          bool
+	send             func(correctionRequest)
+	onLayout         func(expanded bool)
+	onClose          func()
+	wrongState       *ui.Signal[string]
+	rightState       *ui.Signal[string]
+	rememberState    *ui.Signal[bool]
+	expandedState    *ui.Signal[bool]
+	busyState        *ui.Signal[bool]
+	candidateRev     *ui.Signal[uint64]
+	messageRev       *ui.Signal[uint64]
+	suggestionsState *ui.Signal[[]string]
 }
 
 const (
-	barGapDIP      = 8
-	barMinWidth    = 360
-	barMaxWidth    = 620
-	barHeight      = 96
-	formWidth      = 430
-	formHeight     = 264
+	barGapDIP   = 8
+	barMinWidth = 360
+	barMaxWidth = 620
+	barHeight   = 96
+	formWidth   = 430
+	formHeight  = 264
 )
 
 func newCorrectionBar(initial correctionUpdate, send func(correctionRequest)) *correctionBar {
@@ -92,7 +101,24 @@ func newCorrectionBar(initial correctionUpdate, send func(correctionRequest)) *c
 	if bar.right == "" && len(bar.candidates) > 0 && bar.expanded {
 		bar.right = bar.candidates[0]
 	}
+	bar.wrongState = ui.NewSignal(bar.wrong)
+	bar.rightState = ui.NewSignal(bar.right)
+	bar.rememberState = ui.NewSignal(false)
+	bar.expandedState = ui.NewSignal(bar.expanded)
+	bar.busyState = ui.NewSignal(false)
+	bar.candidateRev = ui.NewSignal(uint64(0))
+	bar.messageRev = ui.NewSignal(uint64(0))
+	bar.suggestionsState = ui.NewSignalFunc(bar.suggestions(), nil)
 	return bar
+}
+
+func (v *correctionBar) refreshCandidates() {
+	v.suggestionsState.Set(v.suggestions())
+	v.candidateRev.Set(v.candidateRev.Peek() + 1)
+}
+
+func (v *correctionBar) refreshMessage() {
+	v.messageRev.Set(v.messageRev.Peek() + 1)
 }
 
 func compactStrings(items []string, limit int) []string {
@@ -167,7 +193,9 @@ func (v *correctionBar) emit(req correctionRequest) {
 		return
 	}
 	v.busy = true
+	v.busyState.Set(true)
 	v.message = ""
+	v.refreshMessage()
 	if v.send != nil {
 		v.send(req)
 	}
@@ -191,18 +219,19 @@ func (v *correctionBar) applyCandidate(index int) {
 	}
 	v.emit(correctionRequest{
 		Action:    "apply",
-		Wrong:     strings.TrimSpace(v.wrong),
+		Wrong:     strings.TrimSpace(v.wrongState.Peek()),
 		Right:     right,
-		Remember:  v.remember,
+		Remember:  v.rememberState.Peek(),
 		Activated: v.expanded,
 	})
 }
 
 func (v *correctionBar) submitForm(remember, apply bool) {
-	wrong := strings.TrimSpace(v.wrong)
-	right := strings.TrimSpace(v.right)
+	wrong := strings.TrimSpace(v.wrongState.Peek())
+	right := strings.TrimSpace(v.rightState.Peek())
 	if wrong == "" || right == "" || wrong == right {
 		v.message = "原词和正确词都要填写，且内容不能相同。"
+		v.refreshMessage()
 		return
 	}
 	if apply {
@@ -239,9 +268,12 @@ func (v *correctionBar) setExpanded(expanded bool) {
 	}
 	v.interacted = true
 	v.expanded = expanded
+	v.expandedState.Set(expanded)
 	v.message = ""
+	v.refreshMessage()
 	if expanded && v.right == "" && len(v.candidates) > 0 {
 		v.right = v.candidates[0]
+		v.rightState.Set(v.right)
 	}
 	if expanded && v.send != nil {
 		v.send(correctionRequest{Action: "expand"})
@@ -253,11 +285,14 @@ func (v *correctionBar) setExpanded(expanded bool) {
 
 func (v *correctionBar) receive(update correctionUpdate) {
 	v.busy = false
+	v.busyState.Set(false)
 	if update.Error != "" {
 		v.message = update.Error
 	}
 	if update.Action == "suggest_reply" {
 		v.candidates = compactStrings(update.Candidates, 5)
+		v.refreshCandidates()
+		v.refreshMessage()
 		return
 	}
 	if update.Action == "select_digit" && !v.expanded {
@@ -269,26 +304,27 @@ func (v *correctionBar) receive(update correctionUpdate) {
 			v.onClose()
 		}
 	}
+	v.refreshMessage()
 }
 
-func (v *correctionBar) render(c *ui.Context) {
+func (v *correctionBar) render() {
+	c := ui.Current()
 	theme := c.Theme()
-	c.OnShortcut(0, ui.KeyEscape, func() {
-		v.cancel()
-	})
-	if v.expanded {
-		c.OnShortcut(0, ui.KeyEnter, func() {
-			v.submitForm(true, v.replaceMode == "native")
+	surface := s.Palette.Background
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(10, 12), s.Gap(8), s.Background(surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(10)).Children(func() {
+		ui.Shortcut(0, ui.KeyEscape, func() { v.cancel() })
+		ui.Shortcut(0, ui.KeyEnter, func() {
+			if v.expanded {
+				v.submitForm(true, v.replaceMode == "native")
+			}
 		})
-	}
-
-	surface := theme.Background
-	ui.Column(c).Fill().Padding(10, 12).Gap(8).Background(surface).Border(1, theme.Border).Radius(10).Children(func() {
-		if !v.expanded {
-			v.renderCompactBar(c, theme)
-		} else {
-			v.renderExpandedForm(c, theme)
-		}
+		ui.DynamicOn(v.expandedState.Get, func(expanded bool) {
+			if expanded {
+				v.renderExpandedForm(theme)
+			} else {
+				v.renderCompactBar(theme)
+			}
+		})
 	})
 }
 
@@ -296,112 +332,130 @@ func (v *correctionBar) shouldAutoDismiss() bool {
 	return v.autoDismissMs > 0 && !v.interacted && !v.expanded && !v.busy
 }
 
-func (v *correctionBar) renderCompactBar(c *ui.Context, theme *ui.Theme) {
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+func (v *correctionBar) renderCompactBar(theme *ui.Theme) {
+	ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 		label := "「" + shortText(v.wrong, 16) + "」"
 		if v.titlePrefix != "" {
 			label = v.titlePrefix + " " + label
 		}
-		ui.Text(c, label).FontSize(13).TextColor(theme.TextMuted).DragWindow()
+		ui.Text(label).Style(s.FontSize(13), s.TextColor(theme.TextMuted)).DragWindow()
 		modeText := "直接替换"
 		if v.replaceMode == "none" {
 			modeText = "仅记词库"
 		}
-		ui.Badge(c, modeText)
-		ui.Spacer(c)
-		if ui.Checkbox(c, &v.remember, "记住").Disabled(v.busy).Changed() {
+		ui.Badge(modeText)
+		ui.Spacer()
+		ui.Checkbox(v.rememberState, "记住").Disabled(v.busyState).OnChange(func() {
+			v.remember = v.rememberState.Peek()
 			v.interacted = true
+		})
+		if !v.hideExpand {
+			ui.Button("手动改").Key("expand").Disabled(v.busyState).OnClick(func() {
+				v.setExpanded(true)
+			})
 		}
-		if !v.hideExpand && ui.Button(c.Key("expand"), "手动改").Disabled(v.busy).Clicked() {
-			v.setExpanded(true)
-		}
-		if ui.Button(c.Key("close"), "×").Clicked() {
+		ui.Button("×").Key("close").OnClick(func() {
 			v.cancel()
-		}
+		})
 	})
 
-	ui.Row(c).Gap(6).Wrap().Children(func() {
-		for i, cand := range v.candidates {
-			label := fmt.Sprintf("%d %s", i+1, shortText(cand, 18))
-			if i == 0 {
-				if ui.PrimaryButton(c.Key(fmt.Sprintf("cand-%d", i)), label).Disabled(v.busy).Clicked() {
-					v.applyCandidate(i)
-				}
-			} else {
-				if ui.Button(c.Key(fmt.Sprintf("cand-%d", i)), label).Disabled(v.busy).Clicked() {
-					v.applyCandidate(i)
+	ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
+		ui.Dynamic(func() {
+			v.candidateRev.Get()
+			for i, cand := range v.candidates {
+				label := fmt.Sprintf("%d %s", i+1, shortText(cand, 18))
+				if i == 0 {
+					ui.PrimaryButton(label).Key(fmt.Sprintf("cand-%d", i)).Disabled(v.busyState).OnClick(func() {
+						v.applyCandidate(i)
+					})
+				} else {
+					ui.Button(label).Key(fmt.Sprintf("cand-%d", i)).Disabled(v.busyState).OnClick(func() {
+						v.applyCandidate(i)
+					})
 				}
 			}
-		}
+		})
 	})
 
-	if v.message != "" {
-		ui.Text(c, shortText(v.message, 60)).FontSize(12).TextColor(theme.Danger)
-	}
+	ui.Dynamic(func() {
+		v.messageRev.Get()
+		if v.message != "" {
+			ui.Text(shortText(v.message, 60)).Style(s.FontSize(12), s.TextColor(theme.Danger))
+		}
+	})
 }
 
-func (v *correctionBar) renderExpandedForm(c *ui.Context, theme *ui.Theme) {
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "添加纠错").FontSize(16).Bold().DragWindow()
-		ui.Spacer(c)
-		if len(v.candidates) > 0 && ui.Button(c.Key("collapse"), "候选条").Disabled(v.busy).Clicked() {
-			v.setExpanded(false)
+func (v *correctionBar) renderExpandedForm(theme *ui.Theme) {
+	ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+		ui.Text("添加纠错").Style(s.FontSize(16), s.FontWeight(s.Bold)).DragWindow()
+		ui.Spacer()
+		if len(v.candidates) > 0 {
+			ui.Button("候选条").Key("collapse").Disabled(v.busyState).OnClick(func() {
+				v.setExpanded(false)
+			})
 		}
-		if ui.Button(c.Key("close-form"), "关闭").Clicked() {
+		ui.Button("关闭").Key("close-form").OnClick(func() {
 			v.cancel()
-		}
+		})
 	})
 
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "原词").Width(52).TextColor(theme.TextMuted)
-		if ui.TextInput(c.Key("wrong"), &v.wrong).FillWidth().Placeholder("输入识别错的词").Disabled(v.busy).OnChange(func() {
+	ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+		ui.Text("原词").Style(s.Width(52), s.TextColor(theme.TextMuted))
+		ui.TextInput(v.wrongState).Placeholder("输入识别错的词").Key("wrong").Style(s.Width(s.Fill)).Disabled(v.busyState).OnChange(func() {
+			v.wrong = v.wrongState.Peek()
+			v.message = ""
+			v.refreshMessage()
 			trimmed := strings.TrimSpace(v.wrong)
 			if trimmed != "" && v.send != nil {
 				v.send(correctionRequest{Action: "suggest", Wrong: trimmed})
 			}
-		}).Changed() {
-			v.message = ""
+		})
+	})
+
+	ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+		ui.Text("正确词").Style(s.Width(52), s.TextColor(theme.TextMuted))
+		ui.Autocomplete(v.rightState, v.suggestionsState).Placeholder("选择或输入正确写法").Key("right").Style(s.Width(s.Fill)).Disabled(v.busyState).OnChange(func() {
+			v.right = v.rightState.Peek()
+		})
+	})
+
+	ui.Dynamic(func() {
+		v.messageRev.Get()
+		v.wrongState.Get()
+		feedback := v.message
+		feedbackColor := theme.Danger
+		if feedback == "" {
+			feedback = v.notice
+			feedbackColor = theme.TextMuted
+		}
+		if feedback == "" && strings.TrimSpace(v.wrongState.Peek()) == "" {
+			feedback = "没有读到选区，可手动填写原词。"
+		} else if feedback == "" && v.replaceMode == "sendinput" {
+			feedback = "手动编辑会切走原窗口焦点，仅可记住供以后使用。"
+		}
+		if feedback != "" {
+			ui.Text(shortText(feedback, 64)).Style(s.FontSize(12), s.TextColor(feedbackColor))
 		}
 	})
 
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "正确词").Width(52).TextColor(theme.TextMuted)
-		ui.Autocomplete(c.Key("right"), &v.right, v.suggestions()).FillWidth().Placeholder("选择或输入正确写法").Disabled(v.busy)
-	})
-
-	feedback := v.message
-	feedbackColor := theme.Danger
-	if feedback == "" {
-		feedback = v.notice
-		feedbackColor = theme.TextMuted
-	}
-	if feedback == "" && strings.TrimSpace(v.wrong) == "" {
-		feedback = "没有读到选区，可手动填写原词。"
-	} else if feedback == "" && v.replaceMode == "sendinput" {
-		feedback = "手动编辑会切走原窗口焦点，仅可记住供以后使用。"
-	}
-	if feedback != "" {
-		ui.Text(c, shortText(feedback, 64)).FontSize(12).TextColor(feedbackColor)
-	}
-
-	ui.Spacer(c)
-	ui.Row(c).Gap(8).Children(func() {
+	ui.Spacer()
+	ui.Row().Style(s.Gap(8)).Children(func() {
 		if v.replaceMode == "native" {
-			if ui.Button(c.Key("apply-once"), "仅改这次").Disabled(v.busy).Clicked() {
+			ui.Button("仅改这次").Key("apply-once").Disabled(v.busyState).OnClick(func() {
 				v.submitForm(false, true)
-			}
-			if ui.PrimaryButton(c.Key("apply-remember"), "改这次并记住").Disabled(v.busy).Clicked() {
+			})
+			ui.PrimaryButton("改这次并记住").Key("apply-remember").Disabled(v.busyState).OnClick(func() {
 				v.submitForm(true, true)
-			}
+			})
 		} else {
-			if ui.PrimaryButton(c.Key("remember-only"), "记住供以后使用").Disabled(v.busy).Clicked() {
+			ui.PrimaryButton("记住供以后使用").Key("remember-only").Disabled(v.busyState).OnClick(func() {
 				v.submitForm(true, false)
-			}
+			})
 		}
-		ui.Spacer(c)
-		if ui.Button(c.Key("cancel"), "取消").Clicked() {
+		ui.Spacer()
+		ui.Button("取消").Key("cancel").OnClick(func() {
 			v.cancel()
-		}
+		})
 	})
 }
 

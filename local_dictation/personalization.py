@@ -31,6 +31,9 @@ class Personalization:
         if not isinstance(self.data, dict):
             raise ValueError("配置文件必须包含键值设置")
         self.hotkey = self._key("hotkey", DEFAULT_HOTKEY)
+        self.recording_indicator = self.data.get("recording_indicator", True)
+        if not isinstance(self.recording_indicator, bool):
+            raise ValueError("'recording_indicator' 必须是布尔值")
         self.dictation_mode = self.data.get("dictation_mode", "hold")
         if self.dictation_mode not in ("hold", "toggle"):
             raise ValueError("'dictation_mode' 只能是 hold 或 toggle")

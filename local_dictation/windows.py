@@ -30,9 +30,11 @@ from .finalize import finalize_text
 from .stability import StablePreview
 from .tail import BYTES_PER_MS, SilenceAutoStopGate, SpeechActivityGate, TailGate
 from .tray import TrayIcon
+from .tray_visual import tray_is_listening
 from .typing_delta import typing_delta
 from .win32 import (NativeEditGuard, cursor_pos, focused_target, foreground_process_id,
                     foreground_process_name, install_hotkey, root_window, send_typing_delta)
+from .recording_indicator import RecordingIndicator
 
 
 @dataclass
@@ -216,6 +218,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
     root = tk.Tk()
     root.withdraw()
     status = tk.StringVar()
+    recording_indicator = RecordingIndicator(root, enabled=personalization.recording_indicator)
 
     events: queue.SimpleQueue = queue.SimpleQueue()
     reload_results: queue.SimpleQueue = queue.SimpleQueue()
@@ -264,6 +267,10 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
             status.set(f"待命 · 按 {binding[0].upper()} 开始/停止")
         else:
             status.set(f"待命 · 按住 {binding[0].upper()} 说话")
+
+    def sync_recording_indicator(*_):
+        recording_indicator.set_enabled(personalization.recording_indicator)
+        recording_indicator.set_recording(tray_is_listening(status.get()))
 
     def publish(event):
         if event == "learndown":
@@ -560,6 +567,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
             initial = {
                 "selected": binding[0],
                 "page": page,
+                "recording_indicator": personalization.recording_indicator,
                 "dictation_mode": personalization.dictation_mode,
                 "toggle_silence_auto_stop": personalization.toggle_silence_auto_stop,
                 "toggle_silence_ms": personalization.toggle_silence_ms,
@@ -674,16 +682,22 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
         if action == "save_option":
             key = request.get("key")
             enabled = request.get("enabled")
-            if key != "join_spaced_uppercase" or not isinstance(enabled, bool):
-                return {"error": "无效的后处理选项", "join_spaced_uppercase": personalization.join_spaced_uppercase}
+            if key not in {"join_spaced_uppercase", "recording_indicator"} or not isinstance(enabled, bool):
+                return {"error": "无效的设置选项"}
             try:
                 save_boolean_setting(personalization.path, key, enabled)
                 updated = Personalization(personalization.path)
                 apply_settings(updated, engine)
                 watcher.previous = watcher.signature()
+                sync_recording_indicator()
+                if key == "recording_indicator":
+                    return {"recording_indicator": updated.recording_indicator,
+                            "message": "鼠标录音提示已保存并生效"}
                 return {"join_spaced_uppercase": updated.join_spaced_uppercase,
                         "message": "字母合并选项已保存并生效"}
             except (OSError, ValueError) as error:
+                if key == "recording_indicator":
+                    return {"error": str(error), "recording_indicator": personalization.recording_indicator}
                 return {"error": str(error), "join_spaced_uppercase": personalization.join_spaced_uppercase}
         if action == "save_dictation_mode":
             value = request.get("mode")
@@ -1149,7 +1163,12 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
 
     try:
         tray = TrayIcon(events.put)
-        status.trace_add("write", lambda *_: tray.status(status.get()))
+        def status_changed(*_):
+            tray.status(status.get())
+            sync_recording_indicator()
+
+        status.trace_add("write", status_changed)
+        sync_recording_indicator()
         apply_settings(personalization, engine)
         maybe_prune_stale_hotwords(personalization)
         ready()
@@ -1162,6 +1181,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
             root.after_cancel(poll_timer)
         if unhook is not None:
             unhook()
+        recording_indicator.close()
         if settings_process is not None:
             with suppress(OSError):
                 settings_process.stdin.close()

@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -38,6 +39,7 @@ type settingsUpdate struct {
 	Message               string                `json:"message"`
 	Error                 string                `json:"error"`
 	Dictionary            *lexiconReply         `json:"dictionary"`
+	RecordingIndicator    *bool                 `json:"recording_indicator"`
 	JoinSpacedUppercase   *bool                 `json:"join_spaced_uppercase"`
 	DictationMode         string                `json:"dictation_mode"`
 	ToggleSilenceAutoStop *bool                 `json:"toggle_silence_auto_stop"`
@@ -51,14 +53,9 @@ type settingsUpdate struct {
 type settingsWindow struct {
 	page                  string
 	selected              string
-	joinSpacedUppercase   bool
 	dictationMode         string
-	toggleSilenceAutoStop bool
-	toggleSilenceMs       float64
 	snippets              map[string]string
 	snippetHotkey         string
-	snippetTrigger        string
-	snippetText           string
 	detectingTarget       string
 	detectingHotkey       bool
 	message               string
@@ -66,6 +63,13 @@ type settingsWindow struct {
 	confirmUndo           bool
 	candidate             *correctionSuggestion
 	dictionary            lexiconWindow
+	revision              *ui.Signal[uint64]
+	joinSpacedSignal      *ui.Signal[bool]
+	recordingIndicator    *ui.Signal[bool]
+	toggleSilenceSignal   *ui.Signal[bool]
+	toggleSilenceMsSignal *ui.Signal[float64]
+	snippetTriggerSignal  *ui.Signal[string]
+	snippetTextSignal     *ui.Signal[string]
 }
 
 func runSettings() error {
@@ -80,10 +84,14 @@ func runSettings() error {
 	}
 	view := &settingsWindow{
 		page: initial.Page, selected: initial.Selected, candidate: initial.Candidate,
-		joinSpacedUppercase:   initial.JoinSpacedUppercase != nil && *initial.JoinSpacedUppercase,
+		joinSpacedSignal:      ui.NewSignal(initial.JoinSpacedUppercase != nil && *initial.JoinSpacedUppercase),
+		recordingIndicator:    ui.NewSignal(initial.RecordingIndicator == nil || *initial.RecordingIndicator),
 		dictationMode:         initial.DictationMode,
-		toggleSilenceAutoStop: initial.ToggleSilenceAutoStop != nil && *initial.ToggleSilenceAutoStop,
-		toggleSilenceMs:       1200,
+		toggleSilenceSignal:   ui.NewSignal(initial.ToggleSilenceAutoStop != nil && *initial.ToggleSilenceAutoStop),
+		toggleSilenceMsSignal: ui.NewSignal(float64(1200)),
+		snippetTriggerSignal:  ui.NewSignal(""),
+		snippetTextSignal:     ui.NewSignal(""),
+		revision:              ui.NewSignal(uint64(0)),
 		snippets:              initial.Snippets,
 		snippetHotkey:         initial.SnippetHotkey,
 		dictionary:            lexiconWindow{groups: valueOrEmpty(initial.Groups), message: initial.Error},
@@ -95,7 +103,7 @@ func runSettings() error {
 		view.dictationMode = "hold"
 	}
 	if initial.ToggleSilenceMs != nil {
-		view.toggleSilenceMs = float64(*initial.ToggleSilenceMs)
+		view.toggleSilenceMsSignal.Set(float64(*initial.ToggleSilenceMs))
 	}
 	if view.snippets == nil {
 		view.snippets = map[string]string{}
@@ -103,11 +111,17 @@ func runSettings() error {
 	view.dictionary.sendRequest = func(request lexiconRequest) {
 		view.send(settingsRequest{Action: "dictionary", Request: request})
 	}
+	view.dictionary.ensureSignals()
 	mygo.App.WhenReady(func() {
 		window := mygo.NewWindow(mygo.WindowOptions{
 			Title: "LocalDictation · 设置",
 			Width: 980, Height: 700, MinWidth: 920, MinHeight: 640,
-			Content: ui.View(view.render),
+			Content: ui.View(func() {
+				ui.Dynamic(func() {
+					view.revision.Get()
+					view.render()
+				})
+			}),
 		})
 		go func() {
 			for scanner.Scan() {
@@ -146,6 +160,11 @@ func (v *settingsWindow) send(request settingsRequest) {
 		v.busy = false
 		v.message = "无法连接听写程序。"
 	}
+	v.refresh()
+}
+
+func (v *settingsWindow) refresh() {
+	v.revision.Set(v.revision.Peek() + 1)
 }
 
 func (v *settingsWindow) receive(update settingsUpdate) {
@@ -159,6 +178,7 @@ func (v *settingsWindow) receive(update settingsUpdate) {
 		v.detectingTarget = ""
 		v.busy = false
 		v.message = "识别到 " + update.Selected + "，点击保存后生效。"
+		v.refresh()
 		return
 	}
 	v.busy = false
@@ -170,16 +190,19 @@ func (v *settingsWindow) receive(update settingsUpdate) {
 		v.selected = update.Selected
 	}
 	if update.JoinSpacedUppercase != nil {
-		v.joinSpacedUppercase = *update.JoinSpacedUppercase
+		v.joinSpacedSignal.Set(*update.JoinSpacedUppercase)
+	}
+	if update.RecordingIndicator != nil {
+		v.recordingIndicator.Set(*update.RecordingIndicator)
 	}
 	if update.DictationMode != "" {
 		v.dictationMode = update.DictationMode
 	}
 	if update.ToggleSilenceAutoStop != nil {
-		v.toggleSilenceAutoStop = *update.ToggleSilenceAutoStop
+		v.toggleSilenceSignal.Set(*update.ToggleSilenceAutoStop)
 	}
 	if update.ToggleSilenceMs != nil {
-		v.toggleSilenceMs = float64(*update.ToggleSilenceMs)
+		v.toggleSilenceMsSignal.Set(float64(*update.ToggleSilenceMs))
 	}
 	if update.Snippets != nil {
 		v.snippets = update.Snippets
@@ -208,43 +231,43 @@ func (v *settingsWindow) receive(update settingsUpdate) {
 	if update.Dictionary != nil {
 		v.dictionary.receive(*update.Dictionary)
 	}
+	v.refresh()
 }
 
-func (v *settingsWindow) render(c *ui.Context) {
-	ui.Row(c).Gap(0).Children(func() {
-		ui.Column(c.Key("sidebar")).Padding(18).Gap(8).Width(188).Children(func() {
-			ui.Text(c, "LocalDictation").FontSize(20)
-			ui.Text(c, "设置").FontSize(15)
-			v.navButton(c, "keys", "听写键")
-			v.navButton(c, "dictionary", "个人词库")
-			v.navButton(c, "templates", "语音模板")
-			v.navButton(c, "correction", "改字建议")
-			v.navButton(c, "files", "数据管理")
+func (v *settingsWindow) render() {
+	ui.Row().Style(s.Gap(0)).Children(func() {
+		ui.Column().Key("sidebar").Style(s.Padding(18), s.Gap(8), s.Width(188)).Children(func() {
+			ui.Text("LocalDictation").Style(s.FontSize(20))
+			ui.Text("设置").Style(s.FontSize(15))
+			v.navButton("keys", "听写键")
+			v.navButton("templates", "语音模板")
+			v.navButton("correction", "改字建议")
+			v.navButton("files", "数据管理")
 		})
-		ui.Column(c.Key("settings-content")).Padding(24).Gap(12).Children(func() {
+		ui.Column().Key("settings-content").Style(s.Padding(24), s.Gap(12)).Children(func() {
 			switch v.page {
 			case "keys":
-				v.renderKeys(c)
+				v.renderKeys()
 			case "dictionary":
-				v.dictionary.render(c)
+				v.dictionary.render()
 			case "templates":
-				v.renderTemplates(c)
+				v.renderTemplates()
 			case "correction":
-				v.renderCorrection(c)
+				v.renderCorrection()
 			case "files":
-				v.renderFiles(c)
+				v.renderFiles()
 			default:
-				ui.Text(c, "选择左侧设置项目。")
+				ui.Text("选择左侧设置项目。")
 			}
 			if v.message != "" {
-				ui.Text(c, v.message)
+				ui.Text(v.message)
 			}
 		})
 	})
 }
 
-func (v *settingsWindow) navButton(c *ui.Context, page, label string) {
-	if ui.Button(c.Key("nav-"+page), label).Disabled(v.busy).Clicked() {
+func (v *settingsWindow) navButton(page, label string) {
+	ui.Button(label).Key("nav-" + page).Disabled(v.busy).OnClick(func() {
 		v.page = page
 		v.message = ""
 		if page == "correction" {
@@ -253,82 +276,92 @@ func (v *settingsWindow) navButton(c *ui.Context, page, label string) {
 		if page == "dictionary" {
 			v.dictionary.send(lexiconRequest{Action: "reload"})
 		}
-	}
+		v.refresh()
+	})
 }
 
-func (v *settingsWindow) renderKeys(c *ui.Context) {
-	ui.Text(c, "听写键").FontSize(24)
-	ui.Text(c, "选择听写键的触发方式，保存后立即生效。")
-	ui.Text(c, "当前听写键  "+v.selected).FontSize(16)
-	if ui.Button(c.Key("detect-hotkey"), map[bool]string{true: "取消按键识别", false: "点击后按下要绑定的按键"}[v.detectingHotkey]).Disabled(v.busy).Clicked() {
+func (v *settingsWindow) renderKeys() {
+	ui.Text("听写键").Style(s.FontSize(24))
+	ui.Text("选择听写键的触发方式，保存后立即生效。")
+	ui.Text("当前听写键  " + v.selected).Style(s.FontSize(16))
+	ui.Button(map[bool]string{true: "取消按键识别", false: "点击后按下要绑定的按键"}[v.detectingHotkey]).Key("detect-hotkey").Disabled(v.busy).OnClick(func() {
 		v.send(settingsRequest{Action: "detect_hotkey", Enabled: !v.detectingHotkey, Target: "dictation"})
-	}
-	ui.Row(c).Gap(8).Children(func() {
-		if ui.Button(c.Key("mode-hold"), map[bool]string{true: "✓ 按住说话（默认）", false: "按住说话（默认）"}[v.dictationMode == "hold"]).Disabled(v.busy || v.dictationMode == "hold").Clicked() {
+	})
+	ui.Row().Style(s.Gap(8)).Children(func() {
+		ui.Button(map[bool]string{true: "✓ 按住说话（默认）", false: "按住说话（默认）"}[v.dictationMode == "hold"]).Key("mode-hold").Disabled(v.busy || v.dictationMode == "hold").OnClick(func() {
 			v.send(settingsRequest{Action: "save_dictation_mode", Mode: "hold"})
-		}
-		if ui.Button(c.Key("mode-toggle"), map[bool]string{true: "✓ 按一下开始，再按一下停止", false: "按一下开始，再按一下停止"}[v.dictationMode == "toggle"]).Disabled(v.busy || v.dictationMode == "toggle").Clicked() {
+		})
+		ui.Button(map[bool]string{true: "✓ 按一下开始，再按一下停止", false: "按一下开始，再按一下停止"}[v.dictationMode == "toggle"]).Key("mode-toggle").Disabled(v.busy || v.dictationMode == "toggle").OnClick(func() {
 			v.send(settingsRequest{Action: "save_dictation_mode", Mode: "toggle"})
-		}
+		})
 	})
-	ui.Text(c, "按住模式松开后定稿；开关模式按一次开始录音、再按一次结束并定稿。")
-	ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-		if ui.Checkbox(c.Key("toggle-silence-auto-stop"), &v.toggleSilenceAutoStop, "静音后自动结束").Disabled(v.busy || v.dictationMode != "toggle").Changed() {
-			v.send(settingsRequest{Action: "save_toggle_silence", Enabled: v.toggleSilenceAutoStop,
-				SilenceMs: int(v.toggleSilenceMs)})
-		}
-		ui.NumberInput(c.Key("toggle-silence-ms"), &v.toggleSilenceMs, 800, 1800, 100).
+	ui.Text("按住模式松开后定稿；开关模式按一次开始录音、再按一次结束并定稿。")
+	ui.Row().Style(s.Gap(12), s.Align(s.Center)).Children(func() {
+		ui.Checkbox(v.toggleSilenceSignal, "静音后自动结束").Key("toggle-silence-auto-stop").
+			Disabled(v.busy || v.dictationMode != "toggle").OnChange(func() {
+			v.send(settingsRequest{Action: "save_toggle_silence", Enabled: v.toggleSilenceSignal.Peek(),
+				SilenceMs: int(v.toggleSilenceMsSignal.Peek())})
+		})
+		ui.NumberInput(v.toggleSilenceMsSignal, 800, 1800, 100).Key("toggle-silence-ms").
 			Label("静音时长（毫秒）").Disabled(v.busy || v.dictationMode != "toggle")
-		if ui.Button(c.Key("save-toggle-silence-ms"), "保存时长").Disabled(v.busy || v.dictationMode != "toggle").Clicked() {
-			v.send(settingsRequest{Action: "save_toggle_silence", Enabled: v.toggleSilenceAutoStop,
-				SilenceMs: int(v.toggleSilenceMs)})
-		}
+		ui.Button("保存时长").Key("save-toggle-silence-ms").Disabled(v.busy || v.dictationMode != "toggle").OnClick(func() {
+			v.send(settingsRequest{Action: "save_toggle_silence", Enabled: v.toggleSilenceSignal.Peek(),
+				SilenceMs: int(v.toggleSilenceMsSignal.Peek())})
+		})
 	})
-	ui.Text(c, "仅开关模式生效：检测到说话后，连续静音达到阈值就自动定稿；默认关闭，阈值可设 800–1800 毫秒。")
-	ui.Text(c, "支持 MOUSE4、MOUSE5、F1–F12 和右 Ctrl。字母、数字、Enter、Esc 等会保留正常输入，不作为全局听写键。")
-	ui.Text(c, "识别和词库处理都在本机完成。")
-	if ui.Checkbox(c, &v.joinSpacedUppercase, "合并空格分开的连续大写字母（X Y Z → XYZ）").Disabled(v.busy).Changed() {
-		v.send(settingsRequest{Action: "save_option", Key: "join_spaced_uppercase", Enabled: v.joinSpacedUppercase})
-	}
-	ui.Text(c, "只合并单独分隔的大写字母；普通单词和小写字母不会改动。")
-	if ui.Button(c.Key("save-hotkey"), "保存听写键").Disabled(v.busy).Clicked() {
+	ui.Text("仅开关模式生效：检测到说话后，连续静音达到阈值就自动定稿；默认关闭，阈值可设 800–1800 毫秒。")
+	ui.Text("支持 MOUSE4、MOUSE5、F1–F12 和右 Ctrl。字母、数字、Enter、Esc 等会保留正常输入，不作为全局听写键。")
+	ui.Text("识别和词库处理都在本机完成。")
+	ui.Checkbox(v.recordingIndicator, "录音时在鼠标附近显示半透明动态图标").Key("recording-indicator").
+		Disabled(v.busy).OnChange(func() {
+		v.send(settingsRequest{Action: "save_option", Key: "recording_indicator",
+			Enabled: v.recordingIndicator.Peek()})
+	})
+	ui.Checkbox(v.joinSpacedSignal, "合并空格分开的连续大写字母（X Y Z → XYZ）").Disabled(v.busy).OnChange(func() {
+		v.send(settingsRequest{Action: "save_option", Key: "join_spaced_uppercase",
+			Enabled: v.joinSpacedSignal.Peek()})
+	})
+	ui.Text("只合并单独分隔的大写字母；普通单词和小写字母不会改动。")
+	ui.Button("保存听写键").Key("save-hotkey").Disabled(v.busy).OnClick(func() {
 		v.send(settingsRequest{Action: "save_hotkey", Key: v.selected})
-	}
+	})
 }
 
-func (v *settingsWindow) renderFiles(c *ui.Context) {
-	ui.Text(c, "数据管理").FontSize(24)
-	ui.Text(c, "词条、热词和自动替换都在“个人词库”管理，日常使用不需要编辑配置文件。")
-	ui.Text(c, "个人词库可以导出后带到离线电脑；数据文件保存在本机。")
-	ui.Row(c).Gap(10).Children(func() {
-		if ui.Button(c.Key("open-folder"), "打开数据文件夹").Disabled(v.busy).Clicked() {
+func (v *settingsWindow) renderFiles() {
+	ui.Text("数据管理").Style(s.FontSize(24))
+	ui.Text("词条、热词和自动替换都在“个人词库”管理，日常使用不需要编辑配置文件。")
+	ui.Text("个人词库可以导出后带到离线电脑；数据文件保存在本机。")
+	ui.Row().Style(s.Gap(10)).Children(func() {
+		ui.Button("打开数据文件夹").Key("open-folder").Disabled(v.busy).OnClick(func() {
 			v.send(settingsRequest{Action: "open_folder"})
-		}
+		})
 	})
-	ui.Row(c).Gap(10).Children(func() {
-		if ui.Button(c.Key("import"), "导入个人词库").Disabled(v.busy).Clicked() {
+	ui.Row().Style(s.Gap(10)).Children(func() {
+		ui.Button("导入个人词库").Key("import").Disabled(v.busy).OnClick(func() {
 			v.send(settingsRequest{Action: "import_lexicon"})
-		}
+		})
 		if !v.confirmUndo {
-			if ui.Button(c.Key("undo-import"), "撤销最近导入").Disabled(v.busy).Clicked() {
+			ui.Button("撤销最近导入").Key("undo-import").Disabled(v.busy).OnClick(func() {
 				v.confirmUndo = true
-			}
+				v.refresh()
+			})
 		} else {
-			ui.Text(c, "确定撤销最近一次词库导入？")
-			if ui.Button(c.Key("confirm-undo-import"), "确认撤销").Disabled(v.busy).Clicked() {
+			ui.Text("确定撤销最近一次词库导入？")
+			ui.Button("确认撤销").Key("confirm-undo-import").Disabled(v.busy).OnClick(func() {
 				v.confirmUndo = false
 				v.send(settingsRequest{Action: "undo_import"})
-			}
-			if ui.Button(c.Key("cancel-undo-import"), "保留词库").Disabled(v.busy).Clicked() {
+			})
+			ui.Button("保留词库").Key("cancel-undo-import").Disabled(v.busy).OnClick(func() {
 				v.confirmUndo = false
-			}
+				v.refresh()
+			})
 		}
 	})
 }
 
-func (v *settingsWindow) renderTemplates(c *ui.Context) {
-	ui.Text(c, "语音模板").FontSize(24)
-	ui.Text(c, "按住模板键说出口令，就会插入对应长文本。口令和内容都可以在这里维护。")
+func (v *settingsWindow) renderTemplates() {
+	ui.Text("语音模板").Style(s.FontSize(24))
+	ui.Text("按住模板键说出口令，就会插入对应长文本。口令和内容都可以在这里维护。")
 	keyLabel := v.snippetHotkey
 	if keyLabel == "" {
 		keyLabel = "未设置"
@@ -336,62 +369,64 @@ func (v *settingsWindow) renderTemplates(c *ui.Context) {
 	if v.detectingHotkey && v.detectingTarget == "snippet" {
 		keyLabel = "正在识别…"
 	}
-	ui.Text(c, "模板快捷键  "+keyLabel)
-	ui.Row(c).Gap(8).Children(func() {
+	ui.Text("模板快捷键  " + keyLabel)
+	ui.Row().Style(s.Gap(8)).Children(func() {
 		label := "识别模板快捷键"
 		if v.detectingHotkey && v.detectingTarget == "snippet" {
 			label = "取消识别"
 		}
-		if ui.Button(c.Key("detect-snippet-hotkey"), label).Disabled(v.busy || (v.detectingHotkey && v.detectingTarget != "snippet")).Clicked() {
+		ui.Button(label).Key("detect-snippet-hotkey").Disabled(v.busy || (v.detectingHotkey && v.detectingTarget != "snippet")).OnClick(func() {
 			v.send(settingsRequest{Action: "detect_hotkey", Enabled: !(v.detectingHotkey && v.detectingTarget == "snippet"), Target: "snippet"})
-		}
-		if ui.Button(c.Key("save-snippet-hotkey"), "保存模板快捷键").Disabled(v.busy || v.snippetHotkey == "").Clicked() {
+		})
+		ui.Button("保存模板快捷键").Key("save-snippet-hotkey").Disabled(v.busy || v.snippetHotkey == "").OnClick(func() {
 			v.send(settingsRequest{Action: "save_snippet_hotkey", Key: v.snippetHotkey})
-		}
-		if ui.Button(c.Key("clear-snippet-hotkey"), "关闭模板快捷键").Disabled(v.busy || v.snippetHotkey == "").Clicked() {
+		})
+		ui.Button("关闭模板快捷键").Key("clear-snippet-hotkey").Disabled(v.busy || v.snippetHotkey == "").OnClick(func() {
 			v.send(settingsRequest{Action: "save_snippet_hotkey", Key: ""})
-		}
+		})
 	})
 	if len(v.snippets) == 0 {
-		ui.Text(c, "还没有模板。")
+		ui.Text("还没有模板。")
 	} else {
 		for trigger, body := range v.snippets {
-			ui.Row(c).Gap(8).Children(func() {
-				ui.Text(c, trigger+" → "+body)
-				if ui.Button(c.Key("edit-snippet-"+trigger), "编辑").Disabled(v.busy).Clicked() {
-					v.snippetTrigger, v.snippetText = trigger, body
-				}
-				if ui.Button(c.Key("remove-snippet-"+trigger), "删除").Disabled(v.busy).Clicked() {
+			ui.Row().Style(s.Gap(8)).Children(func() {
+				ui.Text(trigger + " → " + body)
+				ui.Button("编辑").Key("edit-snippet-" + trigger).Disabled(v.busy).OnClick(func() {
+					v.snippetTriggerSignal.Set(trigger)
+					v.snippetTextSignal.Set(body)
+					v.refresh()
+				})
+				ui.Button("删除").Key("remove-snippet-" + trigger).Disabled(v.busy).OnClick(func() {
 					v.send(settingsRequest{Action: "save_snippet", Trigger: trigger})
-				}
+				})
 			})
 		}
 	}
-	ui.TextInput(c.Key("snippet-trigger"), &v.snippetTrigger).Width(450).Placeholder("口令，例如：插入日报模板").Disabled(v.busy)
-	ui.TextArea(c.Key("snippet-text"), &v.snippetText).Width(600).Height(100).Placeholder("要展开的文字，可包含换行").Disabled(v.busy)
-	if ui.Button(c.Key("save-snippet"), "保存语音模板").Disabled(v.busy).Clicked() {
-		v.send(settingsRequest{Action: "save_snippet", Trigger: v.snippetTrigger, Text: v.snippetText})
-	}
+	ui.TextInput(v.snippetTriggerSignal).Placeholder("口令，例如：插入日报模板").Key("snippet-trigger").Style(s.Width(450)).Disabled(v.busy)
+	ui.TextArea(v.snippetTextSignal).Placeholder("要展开的文字，可包含换行").Key("snippet-text").Style(s.Width(600), s.Height(100)).Disabled(v.busy)
+	ui.Button("保存语音模板").Key("save-snippet").Disabled(v.busy).OnClick(func() {
+		v.send(settingsRequest{Action: "save_snippet", Trigger: v.snippetTriggerSignal.Peek(), Text: v.snippetTextSignal.Peek()})
+	})
 }
 
-func (v *settingsWindow) renderCorrection(c *ui.Context) {
-	ui.Text(c, "改字建议").FontSize(24)
+func (v *settingsWindow) renderCorrection() {
+	ui.Text("改字建议").Style(s.FontSize(24))
 	if v.candidate == nil {
-		ui.Text(c, "最近没有待确认的改字建议。")
-		if ui.Button(c.Key("refresh-candidate"), "重新检查").Disabled(v.busy).Clicked() {
+		ui.Text("最近没有待确认的改字建议。")
+		ui.Button("重新检查").Key("refresh-candidate").Disabled(v.busy).OnClick(func() {
 			v.send(settingsRequest{Action: "candidate_refresh"})
-		}
+		})
 		return
 	}
-	ui.Text(c, "识别文字  "+shortText(v.candidate.Wrong, 64))
-	ui.Text(c, "改成了  "+shortText(v.candidate.Right, 64))
-	ui.Text(c, "确认后会把这条规则加入个人词库。")
-	ui.Row(c).Gap(10).Children(func() {
-		if ui.Button(c.Key("learn-candidate"), "记住这次改字").Disabled(v.busy).Clicked() {
+	ui.Text("识别文字  " + shortText(v.candidate.Wrong, 64))
+	ui.Text("改成了  " + shortText(v.candidate.Right, 64))
+	ui.Text("确认后会把这条规则加入个人词库。")
+	ui.Row().Style(s.Gap(10)).Children(func() {
+		ui.Button("记住这次改字").Key("learn-candidate").Disabled(v.busy).OnClick(func() {
 			v.send(settingsRequest{Action: "candidate_learn"})
-		}
-		if ui.Button(c.Key("ignore-candidate"), "忽略").Disabled(v.busy).Clicked() {
+		})
+		ui.Button("忽略").Key("ignore-candidate").Disabled(v.busy).OnClick(func() {
 			v.send(settingsRequest{Action: "candidate_ignore"})
-		}
+		})
 	})
 }
