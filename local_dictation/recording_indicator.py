@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 from pathlib import Path
 import struct
 import sys
@@ -23,6 +24,7 @@ _TICK_MS = 60
 _FRAME_MS = 120
 _FRAME_COUNT = 6
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_LOGGER = logging.getLogger(__name__)
 
 
 def _decode_rgba_png(path: Path) -> tuple[int, int, bytes]:
@@ -112,6 +114,16 @@ def _premultiplied_bgra(rgba: bytes, opacity: float) -> bytes:
         bgra[index + 2] = (rgba[index] * alpha + 127) // 255
         bgra[index + 3] = alpha
     return bytes(bgra)
+
+
+def _top_level_hwnd(tk_client_hwnd: int) -> int:
+    """Resolve Tk's client-area HWND to the Toplevel wrapper used by layered windows."""
+    from .win32 import root_window
+
+    hwnd = root_window(tk_client_hwnd)
+    if not hwnd:
+        raise OSError("Could not resolve the Tk Toplevel wrapper window handle")
+    return int(hwnd)
 
 
 class _Point(ctypes.Structure):
@@ -274,6 +286,7 @@ class RecordingIndicator:
             try:
                 self._present_current_frame()
             except (OSError, tk.TclError):
+                _LOGGER.warning("Could not redraw the recording indicator", exc_info=True)
                 self._hide()
 
     def set_enabled(self, enabled: bool) -> None:
@@ -311,13 +324,14 @@ class RecordingIndicator:
             window.attributes("-topmost", True)
             window.geometry(f"{_WIDTH}x{_HEIGHT}+0+0")
             window.update_idletasks()
-            hwnd = window.winfo_id()
+            hwnd = _top_level_hwnd(window.winfo_id())
             self._make_clickthrough(hwnd)
             surface = _LayeredSurface(hwnd, _WIDTH, _HEIGHT)
             self.window, self.hwnd, self.surface = window, hwnd, surface
             self.frames = frames
             self.presented_frames = [_premultiplied_bgra(frame, self.opacity) for frame in frames]
-        except (OSError, ValueError, tk.TclError, AttributeError):
+        except (OSError, ValueError, tk.TclError, AttributeError) as error:
+            _LOGGER.warning("Could not initialize the recording indicator: %s", error, exc_info=True)
             if surface is not None:
                 surface.close()
             if window is not None:
@@ -426,6 +440,7 @@ class RecordingIndicator:
             self._present_current_frame()
             self.timer = self.root.after(_TICK_MS, self._tick)
         except (OSError, tk.TclError):
+            _LOGGER.warning("Could not present a recording indicator frame", exc_info=True)
             self._hide()
 
     def close(self) -> None:

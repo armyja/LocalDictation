@@ -1,7 +1,16 @@
 import unittest
+import sys
+import tkinter as tk
+from types import ModuleType
 from pathlib import Path
+from unittest.mock import Mock, patch
 
-from local_dictation.recording_indicator import _decode_rgba_png, _premultiplied_bgra
+from local_dictation.recording_indicator import (
+    RecordingIndicator,
+    _decode_rgba_png,
+    _premultiplied_bgra,
+    _top_level_hwnd,
+)
 
 
 class RecordingIndicatorImageTests(unittest.TestCase):
@@ -37,6 +46,84 @@ class RecordingIndicatorImageTests(unittest.TestCase):
         self.assertEqual(_premultiplied_bgra(rgba, 0.30), bytes((15, 30, 60, 60)))
         self.assertEqual(_premultiplied_bgra(rgba, 0.70), bytes((35, 70, 140, 140)))
         self.assertEqual(_premultiplied_bgra(rgba, 1.00), bytes((50, 100, 200, 200)))
+
+
+class RecordingIndicatorWindowTests(unittest.TestCase):
+    def test_tk_client_handle_resolves_to_root_window(self):
+        win32 = ModuleType("local_dictation.win32")
+        win32.root_window = Mock(return_value=0x2345)
+
+        with patch.dict(sys.modules, {"local_dictation.win32": win32}):
+            self.assertEqual(_top_level_hwnd(0x1234), 0x2345)
+
+        win32.root_window.assert_called_once_with(0x1234)
+
+    def test_layered_window_and_clickthrough_use_toplevel_wrapper_handle(self):
+        client_hwnd = 0x1234
+        root_hwnd = 0x2345
+        win32 = ModuleType("local_dictation.win32")
+        win32.root_window = Mock(return_value=root_hwnd)
+        window = Mock()
+        window.winfo_id.return_value = client_hwnd
+        surface = Mock()
+        indicator = RecordingIndicator(root=Mock())
+
+        with (
+            patch.dict(sys.modules, {"local_dictation.win32": win32}),
+            patch("local_dictation.recording_indicator.tk.Toplevel", return_value=window),
+            patch.object(RecordingIndicator, "_make_clickthrough") as clickthrough,
+            patch("local_dictation.recording_indicator._LayeredSurface", return_value=surface) as layered,
+        ):
+            indicator._create_window()
+
+        self.assertEqual(indicator.hwnd, root_hwnd)
+        win32.root_window.assert_called_once_with(client_hwnd)
+        clickthrough.assert_called_once_with(root_hwnd)
+        layered.assert_called_once_with(root_hwnd, 72, 72)
+
+    def test_missing_root_handle_fails_closed(self):
+        win32 = ModuleType("local_dictation.win32")
+        win32.root_window = Mock(return_value=None)
+
+        with patch.dict(sys.modules, {"local_dictation.win32": win32}):
+            with self.assertRaisesRegex(OSError, "Toplevel wrapper"):
+                _top_level_hwnd(0x1234)
+
+    def test_window_creation_logs_and_closes_if_root_handle_is_missing(self):
+        win32 = ModuleType("local_dictation.win32")
+        win32.root_window = Mock(return_value=None)
+        window = Mock()
+        window.winfo_id.return_value = 0x1234
+        indicator = RecordingIndicator(root=Mock())
+
+        with (
+            patch.dict(sys.modules, {"local_dictation.win32": win32}),
+            patch("local_dictation.recording_indicator.tk.Toplevel", return_value=window),
+            patch("local_dictation.recording_indicator._LayeredSurface") as layered,
+            self.assertLogs("local_dictation.recording_indicator", level="WARNING") as logs,
+        ):
+            indicator._create_window()
+
+        self.assertIsNone(indicator.hwnd)
+        window.destroy.assert_called_once()
+        layered.assert_not_called()
+        self.assertIn("Could not initialize the recording indicator", logs.output[0])
+
+    @unittest.skipUnless(sys.platform == "win32", "Requires native Windows HWNDs")
+    def test_native_tk_client_handle_resolves_to_distinct_toplevel_wrapper(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        window = tk.Toplevel(root)
+        window.withdraw()
+        window.update_idletasks()
+
+        client_hwnd = window.winfo_id()
+        root_hwnd = _top_level_hwnd(client_hwnd)
+
+        self.assertTrue(client_hwnd)
+        self.assertTrue(root_hwnd)
+        self.assertNotEqual(client_hwnd, root_hwnd)
 
 
 if __name__ == "__main__":
