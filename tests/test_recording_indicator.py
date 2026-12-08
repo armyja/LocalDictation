@@ -1,9 +1,10 @@
-import unittest
 import sys
 import tkinter as tk
+import unittest
 from types import ModuleType
 from pathlib import Path
 from unittest.mock import Mock, patch
+from xml.etree import ElementTree as ET
 
 from local_dictation.recording_indicator import (
     RecordingIndicator,
@@ -27,6 +28,27 @@ class RecordingIndicatorImageTests(unittest.TestCase):
                 self.assertIn(0, alphas)
                 self.assertIn(255, alphas)
                 self.assertTrue(any(0 < alpha < 255 for alpha in alphas))
+                visible_colors = {
+                    rgba[offset:offset + 3]
+                    for offset in range(0, len(rgba), 4)
+                    if rgba[offset + 3]
+                }
+                self.assertEqual(visible_colors, {bytes((255, 153, 104))})
+
+    def test_svg_uses_one_color_without_per_shape_opacity(self):
+        svg_path = (Path(__file__).resolve().parents[1] / "local_dictation" / "assets" /
+                    "recording_indicator" / "recording_indicator.svg")
+        root = ET.parse(svg_path).getroot()
+        colors = set()
+        for element in root.iter():
+            for attribute in ("fill", "stroke"):
+                color = element.attrib.get(attribute, "none").upper()
+                if color != "NONE":
+                    colors.add(color)
+            self.assertNotIn("opacity", element.attrib)
+            self.assertNotIn("fill-opacity", element.attrib)
+            self.assertNotIn("stroke-opacity", element.attrib)
+        self.assertEqual(colors, {"#FF9968"})
 
     def test_opacity_is_combined_with_antialiased_alpha_and_premultiplied(self):
         rgba = bytes((200, 100, 50, 128, 40, 80, 120, 0, 10, 20, 30, 255))
