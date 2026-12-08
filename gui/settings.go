@@ -240,6 +240,7 @@ func (v *settingsWindow) render() {
 			ui.Text("LocalDictation").Style(s.FontSize(20))
 			ui.Text("设置").Style(s.FontSize(15))
 			v.navButton("keys", "听写键")
+			v.navButton("dictionary", "个人词库")
 			v.navButton("templates", "语音模板")
 			v.navButton("correction", "改字建议")
 			v.navButton("files", "数据管理")
