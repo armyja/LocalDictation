@@ -324,6 +324,9 @@ class WindowsTests(unittest.TestCase):
         root = tk.Tk()
         actions, offered, confirmed = [], [], []
         notices = []
+        started = False
+        edit_scheduled = False
+        tray_scheduled = False
 
         def bind(_name, publish, *_args, **_kwargs):
             actions.append(publish)
@@ -340,6 +343,8 @@ class WindowsTests(unittest.TestCase):
 
         def tray_menu(_status, **visibility):
             offered.append((visibility, profile.lexicon_path.exists()))
+            root.after_cancel(timeout)
+            root.quit()
             return 7
 
         def confirm(_root, selection, settings):
@@ -348,6 +353,19 @@ class WindowsTests(unittest.TestCase):
             root.after_cancel(timeout)
             root.quit()
             return type("DialogResult", (), {"result": True})()
+
+        def report(status):
+            nonlocal started, edit_scheduled, tray_scheduled
+            notices.append(status)
+            if status.startswith("待命") and not started:
+                started = True
+                root.after_idle(lambda: actions[0]("down"))
+            elif status == "已在输入框定稿" and not edit_scheduled:
+                edit_scheduled = True
+                root.after_idle(manually_edit)
+            elif status.startswith("已记入候选：") and not tray_scheduled:
+                tray_scheduled = True
+                root.after_idle(lambda: actions[0]("traymenu"))
 
         with patch.object(windows.tk, "Tk", return_value=root), \
              patch.object(windows, "install_hotkey", side_effect=bind), \
@@ -358,11 +376,8 @@ class WindowsTests(unittest.TestCase):
              patch.object(windows, "TrayIcon") as tray, \
              patch.object(windows, "CorrectionDialog", side_effect=confirm):
             tray.return_value.menu.side_effect = tray_menu
-            tray.return_value.status.side_effect = notices.append
-            root.after(120, lambda: actions[0]("down"))
-            root.after(400, manually_edit)
-            root.after(1100, lambda: actions[0]("traymenu"))
-            timeout = root.after(3000, root.quit)
+            tray.return_value.status.side_effect = report
+            timeout = root.after(10000, root.quit)
             windows.run(object(), profile, lambda _: object(), (None, None, None))
         self.assertEqual(offered, [({}, True)], notices)
         self.assertEqual(confirmed, [])
