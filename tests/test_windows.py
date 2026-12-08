@@ -360,17 +360,26 @@ class WindowsTests(unittest.TestCase):
             if status.startswith("待命") and not started:
                 started = True
                 root.after_idle(lambda: actions[0]("down"))
-            elif status == "已在输入框定稿" and not edit_scheduled:
-                edit_scheduled = True
-                root.after_idle(manually_edit)
             elif status.startswith("已记入候选：") and not tray_scheduled:
                 tray_scheduled = True
                 root.after_idle(lambda: actions[0]("traymenu"))
+
+        original_matches = win32.NativeEditGuard.matches
+
+        def edit_after_verified_snapshot(guard, text):
+            nonlocal edit_scheduled
+            matched = original_matches(guard, text)
+            if (matched and not edit_scheduled and notices and
+                    notices[-1] == "已在输入框定稿"):
+                edit_scheduled = True
+                root.after_idle(manually_edit)
+            return matched
 
         with patch.object(windows.tk, "Tk", return_value=root), \
              patch.object(windows, "install_hotkey", side_effect=bind), \
              patch.object(windows, "focused_target", return_value=(hwnd, hwnd)), \
              patch.object(windows, "send_typing_delta", side_effect=insert), \
+             patch.object(windows.NativeEditGuard, "matches", new=edit_after_verified_snapshot), \
              patch.object(windows, "_listen", side_effect=lambda _, __, ___, publish, ____, **_kwargs:
                           publish(Transcript("用瑞迪斯缓存", True))), \
              patch.object(windows, "TrayIcon") as tray, \

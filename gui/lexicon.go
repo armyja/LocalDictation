@@ -326,6 +326,17 @@ func (v *lexiconWindow) renderVisibleGroups(search string) {
 }
 
 func (v *lexiconWindow) renderEditor() {
+	title := "新增词条"
+	if v.draft.Previous != nil {
+		title = "编辑词条"
+	}
+	if v.abbreviations {
+		title = strings.Replace(title, "词条", "缩写", 1)
+	}
+	if term := strings.TrimSpace(v.termSignal.Peek()); term != "" {
+		title += " · " + shortText(term, 36)
+	}
+	ui.Text(title).Style(s.FontSize(22))
 	if len(v.conflicts) > 0 {
 		for _, pair := range v.conflicts[:min(4, len(v.conflicts))] {
 			ui.Text(shortText(fmt.Sprintf("「%s」目前属于「%s」", pair[0], pair[1]), 64))

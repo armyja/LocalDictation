@@ -260,7 +260,13 @@ func (v *settingsWindow) render() {
 			case "keys":
 				v.renderKeys()
 			case "dictionary":
-				v.dictionary.render()
+				// The dictionary editor has its own state signal. Keep its subtree
+				// subscribed while embedded in Settings, just as runLexicon does.
+				v.dictionary.ensureSignals()
+				ui.Dynamic(func() {
+					v.dictionary.revision.Get()
+					v.dictionary.render()
+				})
 			case "templates":
 				v.renderTemplates()
 			case "correction":
