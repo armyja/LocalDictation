@@ -8,6 +8,9 @@ import tomllib
 
 
 DEFAULT_HOTKEY = "MOUSE5"
+DEFAULT_RECORDING_INDICATOR_OPACITY = 0.70
+MIN_RECORDING_INDICATOR_OPACITY = 0.30
+MAX_RECORDING_INDICATOR_OPACITY = 1.00
 DEFAULTS = f'''# LocalDictation 本地设置。用 UTF-8 保存，修改在空闲时自动加载。
 # 字符串放在双引号内；行首的 # 是注释。示例行去掉 # 后才会生效。
 
@@ -15,6 +18,8 @@ DEFAULTS = f'''# LocalDictation 本地设置。用 UTF-8 保存，修改在空�
 hotkey = "{DEFAULT_HOTKEY}"
 # true：录音时在鼠标附近显示半透明提示动画；false：不显示。
 recording_indicator = true
+# 录音提示图标的不透明度，范围 0.30–1.00；默认 0.70（即 30% 透明）。
+recording_indicator_opacity = {DEFAULT_RECORDING_INDICATOR_OPACITY:.2f}
 # hold：按住说话、松开结束；toggle：按一下开始、再按一下结束。
 dictation_mode = "hold"
 # 开关听写模式下，连续静音达到设定时长后自动结束；默认关闭。
@@ -141,6 +146,25 @@ def save_boolean_setting(path, key, value):
         initialize_settings(path)
         document = tomlkit.parse(path.read_text(encoding="utf-8-sig"))
         document[key] = value
+        text = tomlkit.dumps(document)
+    _replace_settings(path, text)
+
+
+def save_recording_indicator_opacity(path, opacity):
+    if (type(opacity) not in (int, float) or
+            not MIN_RECORDING_INDICATOR_OPACITY <= opacity <= MAX_RECORDING_INDICATOR_OPACITY):
+        raise ValueError("录音提示图标不透明度必须在 30% 到 100% 之间")
+    opacity = round(float(opacity), 2)
+    if uses_json(path):
+        document = read_settings(path)
+        document["recording_indicator_opacity"] = opacity
+        text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    else:
+        import tomlkit
+
+        initialize_settings(path)
+        document = tomlkit.parse(path.read_text(encoding="utf-8-sig"))
+        document["recording_indicator_opacity"] = opacity
         text = tomlkit.dumps(document)
     _replace_settings(path, text)
 

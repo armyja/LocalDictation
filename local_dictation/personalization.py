@@ -5,7 +5,13 @@ import re
 from unicodedata import category, normalize
 
 from . import letters, lexicon, numbers
-from .settings import DEFAULT_HOTKEY, read_settings
+from .settings import (
+    DEFAULT_HOTKEY,
+    DEFAULT_RECORDING_INDICATOR_OPACITY,
+    MAX_RECORDING_INDICATOR_OPACITY,
+    MIN_RECORDING_INDICATOR_OPACITY,
+    read_settings,
+)
 
 
 _cjk = r"[\u3400-\u9fff]"
@@ -34,6 +40,12 @@ class Personalization:
         self.recording_indicator = self.data.get("recording_indicator", True)
         if not isinstance(self.recording_indicator, bool):
             raise ValueError("'recording_indicator' 必须是布尔值")
+        self.recording_indicator_opacity = self.data.get(
+            "recording_indicator_opacity", DEFAULT_RECORDING_INDICATOR_OPACITY
+        )
+        if (type(self.recording_indicator_opacity) not in (int, float) or not
+                MIN_RECORDING_INDICATOR_OPACITY <= self.recording_indicator_opacity <= MAX_RECORDING_INDICATOR_OPACITY):
+            raise ValueError("'recording_indicator_opacity' 必须在 0.30 到 1.00 之间")
         self.dictation_mode = self.data.get("dictation_mode", "hold")
         if self.dictation_mode not in ("hold", "toggle"):
             raise ValueError("'dictation_mode' 只能是 hold 或 toggle")

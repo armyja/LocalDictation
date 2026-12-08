@@ -8,6 +8,7 @@ from local_dictation.settings import (
     SettingsWatcher,
     initialize_settings,
     save_hotkey,
+    save_recording_indicator_opacity,
     save_toggle_silence,
 )
 
@@ -24,6 +25,7 @@ class SettingsTests(unittest.TestCase):
             file.write("# 我的注释\n")
         profile = Personalization(self.path)
         self.assertEqual(profile.hotkey, "MOUSE5")
+        self.assertEqual(profile.recording_indicator_opacity, 0.7)
         self.assertEqual(profile.correct_hotkey, "")
         original = self.path.read_bytes()
         watcher = SettingsWatcher(self.path, profile.lexicon_path)
@@ -81,3 +83,18 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             save_toggle_silence(self.path, True, 799)
         self.assertEqual(Personalization(self.path).toggle_silence_ms, 1600)
+
+    def test_recording_indicator_opacity_is_validated_saved_and_reloaded(self):
+        initialize_settings(self.path)
+        save_recording_indicator_opacity(self.path, 0.85)
+        self.assertEqual(Personalization(self.path).recording_indicator_opacity, 0.85)
+        self.assertIn("recording_indicator_opacity = 0.85", self.path.read_text(encoding="utf-8"))
+
+        for opacity in (0.29, 1.01, True):
+            with self.subTest(opacity=opacity), self.assertRaises(ValueError):
+                save_recording_indicator_opacity(self.path, opacity)
+
+    def test_personalization_rejects_invalid_indicator_opacity(self):
+        self.path.write_text("recording_indicator_opacity = 0.2\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            Personalization(self.path)

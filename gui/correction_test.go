@@ -27,7 +27,7 @@ func TestCompactBarAppliesCandidateWithAndWithoutRemember(t *testing.T) {
 	}
 
 	w, h := bar.desiredSize()
-	tester := ui.NewTester(bar.render, w, h)
+	tester := ui.NewTester(bar.render, float32(w), float32(h))
 	if !tester.HasText("1 Redis") || !tester.HasText("2 瑞地斯") {
 		t.Fatalf("expected candidate buttons in bar, got texts %v", tester.Texts())
 	}
@@ -75,7 +75,7 @@ func TestCompactBarExpandsToManualFormAndCollapsesBack(t *testing.T) {
 	})
 
 	w, h := bar.desiredSize()
-	tester := ui.NewTester(bar.render, w, h)
+	tester := ui.NewTester(bar.render, float32(w), float32(h))
 	if err := tester.Click("手动改"); err != nil {
 		t.Fatalf("click expand: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestCompactBarExpandsToManualFormAndCollapsesBack(t *testing.T) {
 	}
 
 	fw, fh := bar.desiredSize()
-	tester.SetSize(fw, fh)
+	tester.Resize(float32(fw), float32(fh))
 	tester.Frame()
 	if !tester.HasText("改这次并记住") || !tester.HasText("仅改这次") {
 		t.Fatalf("expected native apply buttons in expanded form, got %v", tester.Texts())
@@ -123,7 +123,7 @@ func TestEmptyCandidatesStartsInManualFormWithRememberOnlyInNonNativeApp(t *test
 		t.Fatalf("expected manual form when no candidates exist")
 	}
 	w, h := bar.desiredSize()
-	tester := ui.NewTester(bar.render, w, h)
+	tester := ui.NewTester(bar.render, float32(w), float32(h))
 	if tester.HasText("仅改这次") || !tester.HasText("记住供以后使用") {
 		t.Fatalf("expected non-native manual form to offer remember-only, got %v", tester.Texts())
 	}
@@ -135,6 +135,7 @@ func TestEmptyCandidatesStartsInManualFormWithRememberOnlyInNonNativeApp(t *test
 		t.Fatalf("expected validation error when right text is empty")
 	}
 	bar.right = "OpenCode"
+	bar.rightState.Set("OpenCode")
 	tester.Frame()
 	if err := tester.Click("记住供以后使用"); err != nil {
 		t.Fatalf("click remember-only with right text: %v", err)
@@ -242,7 +243,7 @@ func TestAutoDismissAndHideExpandForPostFinalBar(t *testing.T) {
 		t.Fatalf("expected fresh post-final bar to allow auto-dismiss")
 	}
 	w, h := bar.desiredSize()
-	tester := ui.NewTester(bar.render, w, h)
+	tester := ui.NewTester(bar.render, float32(w), float32(h))
 	if !tester.HasText("刚才 「事物」") || tester.HasText("手动改") {
 		t.Fatalf("expected post-final prefix and hidden expand button, got %v", tester.Texts())
 	}

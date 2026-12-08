@@ -8,6 +8,11 @@ import sys
 import tkinter as tk
 from time import monotonic
 
+from .settings import (
+    DEFAULT_RECORDING_INDICATOR_OPACITY,
+    MAX_RECORDING_INDICATOR_OPACITY,
+    MIN_RECORDING_INDICATOR_OPACITY,
+)
 from .win32 import cursor_pos
 
 
@@ -20,9 +25,11 @@ _FRAME_COUNT = 6
 
 
 class RecordingIndicator:
-    def __init__(self, root: tk.Tk, *, enabled: bool = True):
+    def __init__(self, root: tk.Tk, *, enabled: bool = True,
+                 opacity: float = DEFAULT_RECORDING_INDICATOR_OPACITY):
         self.root = root
         self.enabled = enabled
+        self.opacity = self._bounded_opacity(opacity)
         self.recording = False
         self.window: tk.Toplevel | None = None
         self.image_label: tk.Label | None = None
@@ -30,6 +37,19 @@ class RecordingIndicator:
         self.frame_index = -1
         self.timer: str | None = None
         self.started_at = 0.0
+
+    @staticmethod
+    def _bounded_opacity(opacity: float) -> float:
+        return max(MIN_RECORDING_INDICATOR_OPACITY,
+                   min(MAX_RECORDING_INDICATOR_OPACITY, float(opacity)))
+
+    def set_opacity(self, opacity: float) -> None:
+        self.opacity = self._bounded_opacity(opacity)
+        if self.window is not None:
+            try:
+                self.window.attributes("-alpha", self.opacity)
+            except tk.TclError:
+                pass
 
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = bool(enabled)
@@ -54,7 +74,7 @@ class RecordingIndicator:
             window.withdraw()
             window.overrideredirect(True)
             window.attributes("-topmost", True)
-            window.attributes("-alpha", 0.92)
+            window.attributes("-alpha", self.opacity)
             window.configure(background=_KEY)
             try:
                 window.attributes("-transparentcolor", _KEY)

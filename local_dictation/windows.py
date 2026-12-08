@@ -24,7 +24,7 @@ from .lexicon_editor import LexiconEditor
 from .personalization import Personalization
 from .selection import Selection, read_selection
 from .settings import (SettingsWatcher, initialize_settings, save_boolean_setting,
-                       save_dictation_mode, save_hotkey, save_snippets,
+                       save_dictation_mode, save_hotkey, save_recording_indicator_opacity, save_snippets,
                        save_toggle_silence)
 from .finalize import finalize_text
 from .stability import StablePreview
@@ -233,7 +233,10 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
     root = tk.Tk()
     root.withdraw()
     status = tk.StringVar()
-    recording_indicator = RecordingIndicator(root, enabled=personalization.recording_indicator)
+    recording_indicator = RecordingIndicator(
+        root, enabled=personalization.recording_indicator,
+        opacity=personalization.recording_indicator_opacity,
+    )
 
     events: queue.SimpleQueue = queue.SimpleQueue()
     reload_results: queue.SimpleQueue = queue.SimpleQueue()
@@ -284,6 +287,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
             status.set(f"待命 · 按住 {binding[0].upper()} 说话")
 
     def sync_recording_indicator(*_):
+        recording_indicator.set_opacity(personalization.recording_indicator_opacity)
         recording_indicator.set_enabled(personalization.recording_indicator)
         recording_indicator.set_recording(tray_is_listening(status.get()))
 
@@ -583,6 +587,7 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
                 "selected": binding[0],
                 "page": page,
                 "recording_indicator": personalization.recording_indicator,
+                "recording_indicator_opacity": round(personalization.recording_indicator_opacity * 100),
                 "dictation_mode": personalization.dictation_mode,
                 "toggle_silence_auto_stop": personalization.toggle_silence_auto_stop,
                 "toggle_silence_ms": personalization.toggle_silence_ms,
@@ -714,6 +719,22 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
                 if key == "recording_indicator":
                     return {"error": str(error), "recording_indicator": personalization.recording_indicator}
                 return {"error": str(error), "join_spaced_uppercase": personalization.join_spaced_uppercase}
+        if action == "save_indicator_opacity":
+            percent = request.get("opacity")
+            if type(percent) is not int or not 30 <= percent <= 100:
+                return {"error": "录音提示图标不透明度必须在 30% 到 100% 之间",
+                        "recording_indicator_opacity": round(personalization.recording_indicator_opacity * 100)}
+            try:
+                save_recording_indicator_opacity(personalization.path, percent / 100)
+                updated = Personalization(personalization.path)
+                apply_settings(updated, engine)
+                watcher.previous = watcher.signature()
+                sync_recording_indicator()
+                return {"recording_indicator_opacity": round(updated.recording_indicator_opacity * 100),
+                        "message": "录音提示图标不透明度已保存并生效"}
+            except (OSError, ValueError) as error:
+                return {"error": str(error),
+                        "recording_indicator_opacity": round(personalization.recording_indicator_opacity * 100)}
         if action == "save_dictation_mode":
             value = request.get("mode")
             if value not in {"hold", "toggle"}:

@@ -20,6 +20,7 @@ type settingsRequest struct {
 	Text      string         `json:"text,omitempty"`
 	Target    string         `json:"target,omitempty"`
 	Enabled   bool           `json:"enabled"`
+	Opacity   int            `json:"opacity,omitempty"`
 	SilenceMs int            `json:"silence_ms,omitempty"`
 	Operation string         `json:"operation,omitempty"`
 	Request   lexiconRequest `json:"request,omitempty"`
@@ -31,45 +32,47 @@ type correctionSuggestion struct {
 }
 
 type settingsUpdate struct {
-	Action                string                `json:"action"`
-	Selected              string                `json:"selected"`
-	Page                  string                `json:"page"`
-	Groups                *[]wordGroup          `json:"groups"`
-	Candidate             *correctionSuggestion `json:"candidate"`
-	Message               string                `json:"message"`
-	Error                 string                `json:"error"`
-	Dictionary            *lexiconReply         `json:"dictionary"`
-	RecordingIndicator    *bool                 `json:"recording_indicator"`
-	JoinSpacedUppercase   *bool                 `json:"join_spaced_uppercase"`
-	DictationMode         string                `json:"dictation_mode"`
-	ToggleSilenceAutoStop *bool                 `json:"toggle_silence_auto_stop"`
-	ToggleSilenceMs       *int                  `json:"toggle_silence_ms"`
-	Snippets              map[string]string     `json:"snippets"`
-	SnippetHotkey         string                `json:"snippet_hotkey"`
-	DetectingHotkey       *bool                 `json:"detecting_hotkey"`
-	DetectingTarget       string                `json:"detecting_target"`
+	Action                    string                `json:"action"`
+	Selected                  string                `json:"selected"`
+	Page                      string                `json:"page"`
+	Groups                    *[]wordGroup          `json:"groups"`
+	Candidate                 *correctionSuggestion `json:"candidate"`
+	Message                   string                `json:"message"`
+	Error                     string                `json:"error"`
+	Dictionary                *lexiconReply         `json:"dictionary"`
+	RecordingIndicator        *bool                 `json:"recording_indicator"`
+	RecordingIndicatorOpacity *int                  `json:"recording_indicator_opacity"`
+	JoinSpacedUppercase       *bool                 `json:"join_spaced_uppercase"`
+	DictationMode             string                `json:"dictation_mode"`
+	ToggleSilenceAutoStop     *bool                 `json:"toggle_silence_auto_stop"`
+	ToggleSilenceMs           *int                  `json:"toggle_silence_ms"`
+	Snippets                  map[string]string     `json:"snippets"`
+	SnippetHotkey             string                `json:"snippet_hotkey"`
+	DetectingHotkey           *bool                 `json:"detecting_hotkey"`
+	DetectingTarget           string                `json:"detecting_target"`
 }
 
 type settingsWindow struct {
-	page                  string
-	selected              string
-	dictationMode         string
-	snippets              map[string]string
-	snippetHotkey         string
-	detectingTarget       string
-	detectingHotkey       bool
-	message               string
-	busy                  bool
-	confirmUndo           bool
-	candidate             *correctionSuggestion
-	dictionary            lexiconWindow
-	revision              *ui.Signal[uint64]
-	joinSpacedSignal      *ui.Signal[bool]
-	recordingIndicator    *ui.Signal[bool]
-	toggleSilenceSignal   *ui.Signal[bool]
-	toggleSilenceMsSignal *ui.Signal[float64]
-	snippetTriggerSignal  *ui.Signal[string]
-	snippetTextSignal     *ui.Signal[string]
+	page                            string
+	selected                        string
+	dictationMode                   string
+	snippets                        map[string]string
+	snippetHotkey                   string
+	detectingTarget                 string
+	detectingHotkey                 bool
+	message                         string
+	busy                            bool
+	confirmUndo                     bool
+	candidate                       *correctionSuggestion
+	dictionary                      lexiconWindow
+	revision                        *ui.Signal[uint64]
+	joinSpacedSignal                *ui.Signal[bool]
+	recordingIndicator              *ui.Signal[bool]
+	recordingIndicatorOpacitySignal *ui.Signal[float64]
+	toggleSilenceSignal             *ui.Signal[bool]
+	toggleSilenceMsSignal           *ui.Signal[float64]
+	snippetTriggerSignal            *ui.Signal[string]
+	snippetTextSignal               *ui.Signal[string]
 }
 
 func runSettings() error {
@@ -84,17 +87,18 @@ func runSettings() error {
 	}
 	view := &settingsWindow{
 		page: initial.Page, selected: initial.Selected, candidate: initial.Candidate,
-		joinSpacedSignal:      ui.NewSignal(initial.JoinSpacedUppercase != nil && *initial.JoinSpacedUppercase),
-		recordingIndicator:    ui.NewSignal(initial.RecordingIndicator == nil || *initial.RecordingIndicator),
-		dictationMode:         initial.DictationMode,
-		toggleSilenceSignal:   ui.NewSignal(initial.ToggleSilenceAutoStop != nil && *initial.ToggleSilenceAutoStop),
-		toggleSilenceMsSignal: ui.NewSignal(float64(1200)),
-		snippetTriggerSignal:  ui.NewSignal(""),
-		snippetTextSignal:     ui.NewSignal(""),
-		revision:              ui.NewSignal(uint64(0)),
-		snippets:              initial.Snippets,
-		snippetHotkey:         initial.SnippetHotkey,
-		dictionary:            lexiconWindow{groups: valueOrEmpty(initial.Groups), message: initial.Error},
+		joinSpacedSignal:                ui.NewSignal(initial.JoinSpacedUppercase != nil && *initial.JoinSpacedUppercase),
+		recordingIndicator:              ui.NewSignal(initial.RecordingIndicator == nil || *initial.RecordingIndicator),
+		recordingIndicatorOpacitySignal: ui.NewSignal(float64(70)),
+		dictationMode:                   initial.DictationMode,
+		toggleSilenceSignal:             ui.NewSignal(initial.ToggleSilenceAutoStop != nil && *initial.ToggleSilenceAutoStop),
+		toggleSilenceMsSignal:           ui.NewSignal(float64(1200)),
+		snippetTriggerSignal:            ui.NewSignal(""),
+		snippetTextSignal:               ui.NewSignal(""),
+		revision:                        ui.NewSignal(uint64(0)),
+		snippets:                        initial.Snippets,
+		snippetHotkey:                   initial.SnippetHotkey,
+		dictionary:                      lexiconWindow{groups: valueOrEmpty(initial.Groups), message: initial.Error},
 	}
 	if view.page == "" {
 		view.page = "keys"
@@ -104,6 +108,9 @@ func runSettings() error {
 	}
 	if initial.ToggleSilenceMs != nil {
 		view.toggleSilenceMsSignal.Set(float64(*initial.ToggleSilenceMs))
+	}
+	if initial.RecordingIndicatorOpacity != nil {
+		view.recordingIndicatorOpacitySignal.Set(float64(*initial.RecordingIndicatorOpacity))
 	}
 	if view.snippets == nil {
 		view.snippets = map[string]string{}
@@ -194,6 +201,9 @@ func (v *settingsWindow) receive(update settingsUpdate) {
 	}
 	if update.RecordingIndicator != nil {
 		v.recordingIndicator.Set(*update.RecordingIndicator)
+	}
+	if update.RecordingIndicatorOpacity != nil {
+		v.recordingIndicatorOpacitySignal.Set(float64(*update.RecordingIndicatorOpacity))
 	}
 	if update.DictationMode != "" {
 		v.dictationMode = update.DictationMode
@@ -313,11 +323,23 @@ func (v *settingsWindow) renderKeys() {
 	ui.Text("仅开关模式生效：检测到说话后，连续静音达到阈值就自动定稿；默认关闭，阈值可设 800–1800 毫秒。")
 	ui.Text("支持 MOUSE4、MOUSE5、F1–F12 和右 Ctrl。字母、数字、Enter、Esc 等会保留正常输入，不作为全局听写键。")
 	ui.Text("识别和词库处理都在本机完成。")
-	ui.Checkbox(v.recordingIndicator, "录音时在鼠标附近显示半透明动态图标").Key("recording-indicator").
+	ui.Checkbox(v.recordingIndicator, "录音时在鼠标附近显示透明背景动态图标").Key("recording-indicator").
 		Disabled(v.busy).OnChange(func() {
 		v.send(settingsRequest{Action: "save_option", Key: "recording_indicator",
 			Enabled: v.recordingIndicator.Peek()})
 	})
+	ui.Row().Style(s.Gap(12), s.Align(s.Center)).Children(func() {
+		ui.StepSlider(v.recordingIndicatorOpacitySignal, 30, 100, 5).
+			Key("recording-indicator-opacity").Label("图标不透明度").Disabled(v.busy)
+		ui.Dynamic(func() {
+			ui.Text(fmt.Sprintf("%.0f%%", v.recordingIndicatorOpacitySignal.Get())).Style(s.FontSize(16))
+		})
+		ui.Button("保存透明度").Key("save-indicator-opacity").Disabled(v.busy).OnClick(func() {
+			v.send(settingsRequest{Action: "save_indicator_opacity",
+				Opacity: int(v.recordingIndicatorOpacitySignal.Peek())})
+		})
+	})
+	ui.Text("默认 70% 不透明度（30% 透明）；数值越低，图标越透明。保存后立即生效。")
 	ui.Checkbox(v.joinSpacedSignal, "合并空格分开的连续大写字母（X Y Z → XYZ）").Disabled(v.busy).OnChange(func() {
 		v.send(settingsRequest{Action: "save_option", Key: "join_spaced_uppercase",
 			Enabled: v.joinSpacedSignal.Peek()})
