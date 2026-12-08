@@ -31,6 +31,13 @@ class RecordingIndicatorImageTests(unittest.TestCase):
             bytes((25, 50, 100, 128, 0, 0, 0, 0, 30, 20, 10, 255)),
         )
 
+    def test_documented_opacity_levels_preserve_premultiplied_edge_alpha(self):
+        rgba = bytes((255, 128, 64, 200))
+
+        self.assertEqual(_premultiplied_bgra(rgba, 0.30), bytes((15, 30, 60, 60)))
+        self.assertEqual(_premultiplied_bgra(rgba, 0.70), bytes((35, 70, 140, 140)))
+        self.assertEqual(_premultiplied_bgra(rgba, 1.00), bytes((50, 100, 200, 200)))
+
 
 if __name__ == "__main__":
     unittest.main()
