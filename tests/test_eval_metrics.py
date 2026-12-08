@@ -1,3 +1,4 @@
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -69,9 +70,14 @@ class EvalMetricsTests(unittest.TestCase):
         self.assertIsNotNone(paced.first_partial_wall_ms)
         self.assertGreaterEqual(paced.final_after_release_ms, 0.0)
 
-    def test_rss_metric_is_optional_when_resource_module_is_unavailable(self):
+    def test_rss_metric_handles_platform_without_resource_module(self):
         with patch.dict("sys.modules", {"resource": None}):
-            self.assertIsNone(process_max_rss_mb())
+            value = process_max_rss_mb()
+        if sys.platform == "win32":
+            self.assertIsNotNone(value)
+            self.assertGreater(value, 0)
+        else:
+            self.assertIsNone(value)
 
 
 if __name__ == "__main__":

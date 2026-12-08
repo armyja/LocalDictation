@@ -1,6 +1,6 @@
 # LocalDictation：从 Python / MyGo 迁移到 Rust + CPUI
 
-状态：Rust 重写分支已创建；P1 回放基线与 Rust 实现进行中，Windows 尚未完成构建或实测。目标平台：Windows x64，其他平台不阻塞首版。
+状态：Rust 重写分支已创建；Python 基线已在 Windows x64 与 Mac 实测，P1 Rust 回放实现进行中，Windows Rust 构建待验收。目标平台：Windows x64，其他平台不阻塞首版。
 
 阶段输入与可复现基线记录在 [`benchmarks/rust-port/inputs.json`](../benchmarks/rust-port/inputs.json) 和同目录运行结果中。当前 Python 开发环境与 Windows 依赖声明版本不同，结果会分开标注。
 建议仓库路径：`docs/rust-cpui-refactor.md`。

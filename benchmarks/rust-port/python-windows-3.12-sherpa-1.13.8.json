@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "captured_on": "2026-12-08",
+  "platform": "Windows x64 (AMD64)",
+  "python_version": "3.12.10",
+  "sherpa_onnx_version": "1.13.8",
+  "numpy_version": "2.5.3",
+  "python_source_commit": "b01752b23c38857f0cb1669a8e4d14b05ddda3c8",
+  "purpose": "Windows Python acceptance baseline for Rust P1 replay; same four WAV inputs and model hashes are recorded in inputs.json.",
+  "command": "scripts/eval_replay.py --strict --model <model-dir>",
+  "memory_metric": "Win32 PROCESS_MEMORY_COUNTERS_EX PeakWorkingSetSize via GetProcessMemoryInfo",
+  "report": {
+    "text_regression": {
+      "baseline_untrained": {
+        "total": 18,
+        "top1": 0.5556,
+        "top3": 0.5556,
+        "top5": 0.5556,
+        "contextual_recall": 0.0,
+        "p50_ms": 1.45,
+        "p95_ms": 2.12
+      },
+      "personal_learned": {
+        "total": 18,
+        "top1": 0.9444,
+        "top3": 1.0,
+        "top5": 1.0,
+        "contextual_recall": 0.4444,
+        "p50_ms": 7.88,
+        "p95_ms": 8.87
+      },
+      "negatives": {
+        "total": 17,
+        "false_replace_count": 0,
+        "false_replace_rate": 0.0,
+        "format_mismatch_count": 0,
+        "failures": []
+      }
+    },
+    "asr_benchmark": {
+      "files": 4,
+      "rtf_p50": 0.089,
+      "decode_p95_ms": 979.2,
+      "first_partial_audio_p50_ms": 1600.0,
+      "max_rss_mb": 401.6,
+      "samples": [
+        {
+          "file": "0.wav",
+          "audio_s": 10.053,
+          "decode_ms": 979.2,
+          "rtf": 0.097
+        },
+        {
+          "file": "1.wav",
+          "audio_s": 5.1,
+          "decode_ms": 449.3,
+          "rtf": 0.088
+        },
+        {
+          "file": "2.wav",
+          "audio_s": 4.69,
+          "decode_ms": 417.8,
+          "rtf": 0.089
+        },
+        {
+          "file": "3.wav",
+          "audio_s": 8.83,
+          "decode_ms": 775.6,
+          "rtf": 0.088
+        }
+      ]
+    }
+  }
+}

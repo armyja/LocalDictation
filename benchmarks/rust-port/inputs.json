@@ -93,7 +93,14 @@
     }
   },
   "runtime_versions": {
-    "windows_requirement": "sherpa-onnx==1.13.8 (requirements-windows.txt; actual Windows environment pending verification)",
-    "mac_development_environment": "sherpa-onnx 2.0.3 (observed in local .venv; supplemental only)"
+    "windows_requirement": "requirements-windows.txt: sherpa-onnx==1.13.8 and numpy==2.5.3; tested with Python 3.12.10 x64",
+    "mac_development_environment": "sherpa-onnx 2.0.3 (observed in local .venv; supplemental only)",
+    "windows_baseline": {
+      "python": "3.12.10",
+      "architecture": "AMD64",
+      "sherpa_onnx": "1.13.8",
+      "numpy": "2.5.3",
+      "captured_on": "2026-12-08"
+    }
   }
 }
