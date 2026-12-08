@@ -154,9 +154,13 @@ class SilenceAutoStopGateTests(unittest.TestCase):
         self.assertTrue(gate.observe(QUIET, 1.71, speech_active=True))
 
     def test_invalid_silence_duration_is_rejected(self):
-        for silence_ms in (799, 1801, True):
+        for silence_ms in (799, 10001, True):
             with self.subTest(silence_ms=silence_ms), self.assertRaises(ValueError):
                 SilenceAutoStopGate(silence_ms)
+
+    def test_silence_duration_upper_boundary_is_accepted(self):
+        gate = SilenceAutoStopGate(10000)
+        self.assertEqual(gate.silence_seconds, 10.0)
 
 
 class TailGateAutomaticReleaseTests(unittest.TestCase):

@@ -24,7 +24,7 @@ recording_indicator_opacity = {DEFAULT_RECORDING_INDICATOR_OPACITY:.2f}
 dictation_mode = "hold"
 # 开关听写模式下，连续静音达到设定时长后自动结束；默认关闭。
 toggle_silence_auto_stop = false
-# 自动结束静音阈值，范围 800–1800 毫秒；默认 1200 毫秒。
+# 自动结束静音阈值，范围 800–10000 毫秒；默认 1200 毫秒。
 toggle_silence_ms = 1200
 # 选中错词后按此键；默认留空关闭，改为定稿候选条与手改自动学候选。可设为如 "F9"。
 correct_hotkey = ""
@@ -189,8 +189,8 @@ def save_dictation_mode(path, value):
 def save_toggle_silence(path, enabled, silence_ms):
     if not isinstance(enabled, bool):
         raise ValueError("静音自动结束开关必须是布尔值")
-    if type(silence_ms) is not int or not 800 <= silence_ms <= 1800:
-        raise ValueError("静音时长必须是 800 到 1800 毫秒之间的整数")
+    if type(silence_ms) is not int or not 800 <= silence_ms <= 10000:
+        raise ValueError("静音时长必须是 800 到 10000 毫秒之间的整数")
     if uses_json(path):
         document = read_settings(path)
         document["toggle_silence_auto_stop"] = enabled

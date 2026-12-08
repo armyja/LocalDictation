@@ -53,8 +53,8 @@ class Personalization:
         self.toggle_silence_ms = self.data.get("toggle_silence_ms", 1200)
         if not isinstance(self.toggle_silence_auto_stop, bool):
             raise ValueError("'toggle_silence_auto_stop' 必须是布尔值")
-        if type(self.toggle_silence_ms) is not int or not 800 <= self.toggle_silence_ms <= 1800:
-            raise ValueError("'toggle_silence_ms' 必须是 800 到 1800 之间的毫秒整数")
+        if type(self.toggle_silence_ms) is not int or not 800 <= self.toggle_silence_ms <= 10000:
+            raise ValueError("'toggle_silence_ms' 必须是 800 到 10000 之间的毫秒整数")
         self.correct_hotkey = self._key("correct_hotkey", "")
         self.snippet_hotkey = self._key("snippet_hotkey", "")
         if not self.hotkey:

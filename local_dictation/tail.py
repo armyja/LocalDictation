@@ -91,8 +91,8 @@ class SilenceAutoStopGate:
     """Stop toggle-mode capture after speech is followed by sustained quiet."""
 
     def __init__(self, silence_ms, quiet_floor=QUIET_FLOOR, quiet_ratio=QUIET_RATIO):
-        if type(silence_ms) is not int or not 800 <= silence_ms <= 1800:
-            raise ValueError("静音时长必须是 800 到 1800 毫秒之间的整数")
+        if type(silence_ms) is not int or not 800 <= silence_ms <= 10000:
+            raise ValueError("静音时长必须是 800 到 10000 毫秒之间的整数")
         self.silence_seconds = silence_ms / 1000
         self.quiet_floor = float(quiet_floor)
         self.quiet_ratio = float(quiet_ratio)

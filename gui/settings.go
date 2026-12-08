@@ -319,14 +319,14 @@ func (v *settingsWindow) renderKeys() {
 			v.send(settingsRequest{Action: "save_toggle_silence", Enabled: v.toggleSilenceSignal.Peek(),
 				SilenceMs: int(v.toggleSilenceMsSignal.Peek())})
 		})
-		ui.NumberInput(v.toggleSilenceMsSignal, 800, 1800, 100).Key("toggle-silence-ms").
+		ui.NumberInput(v.toggleSilenceMsSignal, 800, 10000, 100).Key("toggle-silence-ms").
 			Label("静音时长（毫秒）").Disabled(v.busy || v.dictationMode != "toggle")
 		ui.Button("保存时长").Key("save-toggle-silence-ms").Disabled(v.busy || v.dictationMode != "toggle").OnClick(func() {
 			v.send(settingsRequest{Action: "save_toggle_silence", Enabled: v.toggleSilenceSignal.Peek(),
 				SilenceMs: int(v.toggleSilenceMsSignal.Peek())})
 		})
 	})
-	ui.Text("仅开关模式生效：检测到说话后，连续静音达到阈值就自动定稿；默认关闭，阈值可设 800–1800 毫秒。")
+	ui.Text("仅开关模式生效：检测到说话后，连续静音达到阈值就自动定稿；默认关闭，阈值可设 800–10000 毫秒。")
 	ui.Text("支持 MOUSE4、MOUSE5、F1–F12 和右 Ctrl。字母、数字、Enter、Esc 等会保留正常输入，不作为全局听写键。")
 	ui.Text("识别和词库处理都在本机完成。")
 	ui.Checkbox(v.recordingIndicator, "录音时在鼠标附近显示透明背景动态图标").Key("recording-indicator").

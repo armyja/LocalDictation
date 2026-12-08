@@ -84,6 +84,19 @@ class SettingsTests(unittest.TestCase):
             save_toggle_silence(self.path, True, 799)
         self.assertEqual(Personalization(self.path).toggle_silence_ms, 1600)
 
+    def test_toggle_silence_upper_boundary_saves_loads_and_rejects_above(self):
+        initialize_settings(self.path)
+        save_toggle_silence(self.path, True, 10000)
+        self.assertEqual(Personalization(self.path).toggle_silence_ms, 10000)
+
+        with self.assertRaises(ValueError):
+            save_toggle_silence(self.path, True, 10001)
+        self.assertEqual(Personalization(self.path).toggle_silence_ms, 10000)
+
+        self.path.write_text("toggle_silence_ms = 10001\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            Personalization(self.path)
+
     def test_recording_indicator_opacity_is_validated_saved_and_reloaded(self):
         initialize_settings(self.path)
         save_recording_indicator_opacity(self.path, 0.85)

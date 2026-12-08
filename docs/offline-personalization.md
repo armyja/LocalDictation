@@ -24,7 +24,7 @@ $settings = & $python -m local_dictation config --init
 | `dictation_mode` | 默认 `hold`（按住说话）；`toggle` 为按一下开始、再按一下结束。设置窗口的「听写键」页可切换。 |
 | `recording_indicator` | 默认开启。录音时在鼠标附近显示点击穿透、透明背景的动画图标；设置窗口的「听写键」页可关闭。 |
 | `recording_indicator_opacity` | 鼠标提示图标的不透明度，范围 `0.30–1.00`，默认 `0.70`（30% 透明）；「听写键」页可用滑块调整，保存后立即生效。 |
-| `toggle_silence_auto_stop` / `toggle_silence_ms` | 仅 `toggle` 模式使用。开关默认关闭；开启后检测到说话，再连续静音达到阈值就自动定稿。时长默认 `1200` 毫秒，可设 `800–1800` 毫秒。见 [Windows 听写交互](windows-dictation.md)。 |
+| `toggle_silence_auto_stop` / `toggle_silence_ms` | 仅 `toggle` 模式使用。开关默认关闭；开启后检测到说话，再连续静音达到阈值就自动定稿。时长默认 `1200` 毫秒，可设 `800–10000` 毫秒。见 [Windows 听写交互](windows-dictation.md)。 |
 | `[corrections]` | 旧版原词到正确词映射。Windows 听写端首次启动会迁入 SQLite 个人词库并清空该段；此后在“个人词库”页面统一管理。 |
 | `learning_enabled` | 默认开启。设为 `false` 后暂停纠错学习，听写暂时忽略个人词库，手写规则照常使用。 |
 | `context_hotwords` | 显式开启上下文加权。从原生 Edit 或 Rich Edit 读光标前约 1,536、后约 512 个 UTF-16 单位，再取靠近光标的最后 1,024 个字符选词。每次按下热键时重新计算。 |
