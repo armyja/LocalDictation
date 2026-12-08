@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import ctypes
-import math
+from pathlib import Path
+import sys
 import tkinter as tk
 from time import monotonic
 
@@ -11,9 +12,11 @@ from .win32 import cursor_pos
 
 
 _KEY = "#010203"
-_WIDTH = 58
-_HEIGHT = 58
-_TICK_MS = 55
+_WIDTH = 72
+_HEIGHT = 72
+_TICK_MS = 60
+_FRAME_MS = 120
+_FRAME_COUNT = 6
 
 
 class RecordingIndicator:
@@ -22,7 +25,9 @@ class RecordingIndicator:
         self.enabled = enabled
         self.recording = False
         self.window: tk.Toplevel | None = None
-        self.canvas: tk.Canvas | None = None
+        self.image_label: tk.Label | None = None
+        self.frames: list[tk.PhotoImage] = []
+        self.frame_index = -1
         self.timer: str | None = None
         self.started_at = 0.0
 
@@ -43,25 +48,38 @@ class RecordingIndicator:
     def _create_window(self) -> None:
         if self.window is not None:
             return
+        window = None
         try:
             window = tk.Toplevel(self.root)
             window.withdraw()
             window.overrideredirect(True)
             window.attributes("-topmost", True)
-            window.attributes("-alpha", 0.84)
+            window.attributes("-alpha", 0.92)
             window.configure(background=_KEY)
             try:
                 window.attributes("-transparentcolor", _KEY)
             except tk.TclError:
                 pass
-            canvas = tk.Canvas(
-                window, width=_WIDTH, height=_HEIGHT, bg=_KEY,
-                highlightthickness=0, borderwidth=0,
+            bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+            asset_dir = bundle_root / "local_dictation" / "assets" / "recording_indicator"
+            frames = [
+                tk.PhotoImage(master=window, file=str(asset_dir / f"frame-{index:02d}.png"))
+                for index in range(_FRAME_COUNT)
+            ]
+            image_label = tk.Label(
+                window, image=frames[0], background=_KEY,
+                borderwidth=0, highlightthickness=0, padx=0, pady=0,
             )
-            canvas.pack()
-            self.window, self.canvas = window, canvas
-        except tk.TclError:
-            self.window = self.canvas = None
+            image_label.pack()
+            self.window, self.image_label, self.frames = window, image_label, frames
+        except (OSError, tk.TclError):
+            if window is not None:
+                try:
+                    window.destroy()
+                except tk.TclError:
+                    pass
+            self.window = self.image_label = None
+            self.frames = []
 
     @staticmethod
     def _make_clickthrough(hwnd: int) -> None:
@@ -92,11 +110,12 @@ class RecordingIndicator:
                 pass
             self.timer = None
         self._create_window()
-        if self.window is None or self.canvas is None:
+        if self.window is None or self.image_label is None or not self.frames:
             return
         try:
             if not self.window.winfo_viewable():
                 self.started_at = monotonic()
+                self.frame_index = -1
                 self.window.deiconify()
                 self.window.update_idletasks()
                 self._make_clickthrough(self.window.winfo_id())
@@ -123,7 +142,7 @@ class RecordingIndicator:
         point = cursor_pos()
         if point is None:
             return
-        x, y = point[0] + 22, point[1] + 18
+        x, y = point[0] + 24, point[1] + 20
         virtual_x, virtual_y = self.window.winfo_vrootx(), self.window.winfo_vrooty()
         virtual_w, virtual_h = self.window.winfo_vrootwidth(), self.window.winfo_vrootheight()
         if x + _WIDTH > virtual_x + virtual_w:
@@ -136,27 +155,15 @@ class RecordingIndicator:
 
     def _tick(self) -> None:
         self.timer = None
-        if not (self.enabled and self.recording and self.window is not None and self.canvas is not None):
+        if not (self.enabled and self.recording and self.window is not None and
+                self.image_label is not None and self.frames):
             return
         try:
             self._position()
-            canvas = self.canvas
-            canvas.delete("all")
-            phase = monotonic() - self.started_at
-            pulse = (math.sin(phase * 5.5) + 1) / 2
-            radius = 21 + 5 * pulse
-            cx = cy = _WIDTH / 2
-            canvas.create_oval(cx - radius, cy - radius, cx + radius, cy + radius,
-                               outline="#ffad70", width=2)
-            canvas.create_oval(9, 9, 49, 49, fill="#261a16", outline="#f08a4b", width=1)
-            canvas.create_oval(21, 14, 37, 34, fill="#ff9860", outline="")
-            canvas.create_line(24, 20, 24, 29, fill="#fff0e5", width=2)
-            canvas.create_line(29, 18, 29, 30, fill="#fff0e5", width=2)
-            canvas.create_line(34, 21, 34, 29, fill="#fff0e5", width=2)
-            canvas.create_arc(19, 22, 39, 41, start=200, extent=140,
-                              style=tk.ARC, outline="#ffbd91", width=2)
-            canvas.create_line(29, 39, 29, 44, fill="#ffbd91", width=2)
-            canvas.create_line(23, 45, 35, 45, fill="#ffbd91", width=2)
+            frame_index = int((monotonic() - self.started_at) * 1000 / _FRAME_MS) % len(self.frames)
+            if frame_index != self.frame_index:
+                self.image_label.configure(image=self.frames[frame_index])
+                self.frame_index = frame_index
             self.timer = self.root.after(_TICK_MS, self._tick)
         except tk.TclError:
             self._hide()
@@ -168,4 +175,6 @@ class RecordingIndicator:
                 self.window.destroy()
             except tk.TclError:
                 pass
-        self.window = self.canvas = None
+        self.window = self.image_label = None
+        self.frames = []
+        self.frame_index = -1

@@ -17,6 +17,7 @@ try {
     New-Item -ItemType Directory -Force -Path $Work | Out-Null
     & $Python -m PyInstaller --onedir --noconfirm --noupx --name LocalDictation `
         --paths $Root --workpath $Work --specpath $Work --distpath $Dist `
+        --add-data "$Root\local_dictation\assets;local_dictation\assets" `
         --collect-all sherpa_onnx --collect-binaries _sounddevice_data `
         --collect-all sentencepiece --collect-data pypinyin --collect-data jieba `
         --copy-metadata sounddevice --copy-metadata keyboard `
