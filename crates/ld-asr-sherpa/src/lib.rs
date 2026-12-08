@@ -1,0 +1,606 @@
+//! sherpa-onnx CPU adapter for the X-ASR streaming Transducer.
+//!
+//! Mirrors `local_dictation/sherpa_cpu.py` (XasrEngine / _XasrStream) on the
+//! sherpa-onnx Rust API, pinned to the same engine release as the Windows
+//! Python baseline (`sherpa-onnx==1.13.8` in requirements-windows.txt).
+//!
+//! Decode configuration parity with the Python reference:
+//!
+//! | setting                | Python (sherpa_cpu.py)          | this adapter                  |
+//! |------------------------|---------------------------------|-------------------------------|
+//! | model_type             | `"zipformer2"`                  | same                          |
+//! | provider / threads     | `"cpu"` / caller (default 2)    | same                          |
+//! | sample_rate            | 16000                           | same (ld_core::SAMPLE_RATE)   |
+//! | endpoint detection     | enabled, library default rules  | enabled; C API maps the 0.0   |
+//! |                        | (2.4s / 1.2s / 20s)             | Rust defaults to 2.4/1.2/20   |
+//! | baseline decoding      | `greedy_search`                 | same                          |
+//! | hotword decoding       | `modified_beam_search`,         | same                          |
+//! |                        | `max_active_paths=4`,           |                               |
+//! |                        | `modeling_unit="bpe"`,          |                               |
+//! |                        | `bpe_vocab=<file>`,             |                               |
+//! |                        | `hotwords_score=1.5`            |                               |
+//! | PCM scaling            | `int16 / 32768 -> f32`          | same                          |
+//! | final silence          | 1200 ms of zeros at finish      | same (ld_core constants)      |
+//! | endpoint segment reset | commit + reset on endpoint      | same                          |
+//! | ASCII boundary spacing | `_combine` space insertion      | same                          |
+//!
+//! Known gaps versus the Python reference (documented, not faked):
+//!
+//! 1. **Full SentencePiece pre-validation.** Python encodes every hotword
+//!    with SentencePiece, checks every resulting piece against tokens.txt,
+//!    and drops invalid terms individually. This adapter mirrors CJK
+//!    character splitting and validates each Han character's `▁<char>` token;
+//!    ASCII words are passed through without a Rust SentencePiece encoder.
+//!    Rare non-Han scripts and exact ASCII subword validation remain a gap.
+//!    Invalid Han characters are removed before calling
+//!    `create_stream_with_hotwords` ("/"-separated, the C API's separator),
+//!    so a bad CJK term cannot invalidate otherwise usable terms.
+//!    Baseline (no-hotword) runs are unaffected.
+//! 2. **bpe.vocab generation.** Python rebuilds `bpe.vocab` from `bpe.model`
+//!    with SentencePiece at startup. Here `ld_core::bpe_vocab` parses the
+//!    serialized SentencePiece model directly; output is byte-identical to
+//!    the Python-generated file for the pinned X-ASR model (verified
+//!    2026-12-08 against sentencepiece via the repo venv).
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+// Re-exported so downstream crates (the replay CLI) can report the exact
+// runtime versions without taking their own dependency on sherpa-onnx.
+pub use sherpa_onnx;
+
+use ld_core::{
+    AsrError, EndpointEvent, RecognizerStream, StreamUpdate, FINAL_SILENCE_SAMPLES, SAMPLE_RATE,
+};
+use sherpa_onnx::{OnlineModelConfig, OnlineRecognizer, OnlineRecognizerConfig};
+
+/// Files the streaming Transducer release needs, mirroring sherpa_cpu.py.
+const MODEL_FILES: [&str; 4] = [
+    "tokens.txt",
+    "encoder.int8.onnx",
+    "decoder.onnx",
+    "joiner.int8.onnx",
+];
+
+#[derive(Debug)]
+pub enum EngineError {
+    MissingModelFiles(Vec<PathBuf>),
+    MissingBpeVocab(PathBuf),
+    /// `OnlineRecognizer::create` returned null (invalid config or corrupt model).
+    RecognizerInit,
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EngineError::MissingModelFiles(paths) => {
+                let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                write!(f, "Missing model files: {}", names.join(", "))
+            }
+            EngineError::MissingBpeVocab(path) => {
+                write!(
+                    f,
+                    "Missing bpe.vocab required for hotwords: {}",
+                    path.display()
+                )
+            }
+            EngineError::RecognizerInit => {
+                write!(f, "sherpa-onnx failed to create the online recognizer")
+            }
+            EngineError::Io { path, source } => write!(f, "cannot access {path}: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+/// Engine configuration for one replay run.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// Directory holding tokens.txt / encoder.int8.onnx / decoder.onnx /
+    /// joiner.int8.onnx (and bpe.model when the caller generates the vocab).
+    pub model_dir: PathBuf,
+    /// CPU threads; the Python reference defaults to 2.
+    pub threads: i32,
+    /// Hotword boost score; the reference configuration uses 1.5.
+    pub hotwords_score: f32,
+    /// Path to a bpe.vocab file. Required (and only meaningful) when hotword
+    /// terms will be used; generate it with `ld_core::bpe_vocab::generate`.
+    pub bpe_vocab: Option<PathBuf>,
+}
+
+/// A loaded X-ASR streaming Transducer, ready to open sessions.
+pub struct XasrEngine {
+    recognizer: OnlineRecognizer,
+    hotword_mode: bool,
+    hotword_tokens: Option<HashSet<String>>,
+}
+
+impl std::fmt::Debug for XasrEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XasrEngine")
+            .field("hotword_mode", &self.hotword_mode)
+            .finish_non_exhaustive()
+    }
+}
+
+impl XasrEngine {
+    /// Validate model files and build the recognizer with the reference
+    /// decode configuration.
+    pub fn new(config: &EngineConfig) -> Result<Self, EngineError> {
+        let mut missing = Vec::new();
+        let mut paths = Vec::new();
+        for name in MODEL_FILES {
+            let path = config.model_dir.join(name);
+            if path.is_file() {
+                paths.push(path);
+            } else {
+                missing.push(path);
+            }
+        }
+        if !missing.is_empty() {
+            return Err(EngineError::MissingModelFiles(missing));
+        }
+        let hotword_mode = config.bpe_vocab.is_some();
+        if let Some(vocab) = &config.bpe_vocab {
+            if !vocab.is_file() {
+                return Err(EngineError::MissingBpeVocab(vocab.clone()));
+            }
+        }
+
+        let (tokens, encoder, decoder, joiner) = {
+            let mut it = paths.into_iter();
+            (
+                it.next().expect("checked above"),
+                it.next().expect("checked above"),
+                it.next().expect("checked above"),
+                it.next().expect("checked above"),
+            )
+        };
+
+        let mut model_config = OnlineModelConfig::default();
+        model_config.transducer.encoder = Some(path_string(&encoder));
+        model_config.transducer.decoder = Some(path_string(&decoder));
+        model_config.transducer.joiner = Some(path_string(&joiner));
+        model_config.tokens = Some(path_string(&tokens));
+        model_config.num_threads = config.threads;
+        model_config.provider = Some("cpu".to_string());
+        model_config.debug = false;
+        model_config.model_type = Some("zipformer2".to_string());
+        // Python's from_transducer default is modeling_unit="cjkchar"; the
+        // hotword path overrides it to "bpe" (sherpa_cpu.py).
+        model_config.modeling_unit = Some(if hotword_mode { "bpe" } else { "cjkchar" }.to_string());
+        if let Some(vocab) = &config.bpe_vocab {
+            model_config.bpe_vocab = Some(path_string(vocab));
+        }
+
+        let mut recognizer_config = OnlineRecognizerConfig::default();
+        recognizer_config.feat_config.sample_rate = SAMPLE_RATE;
+        recognizer_config.model_config = model_config;
+        recognizer_config.decoding_method = Some(
+            if hotword_mode {
+                "modified_beam_search"
+            } else {
+                "greedy_search"
+            }
+            .to_string(),
+        );
+        // Python's from_transducer default (and the reference config's
+        // explicit value) is 4; greedy search ignores it, modified beam
+        // search requires it.
+        recognizer_config.max_active_paths = ld_core::MAX_ACTIVE_PATHS;
+        recognizer_config.enable_endpoint = true;
+        // Endpoint rule values stay at the Rust wrapper's 0.0 defaults; the
+        // C API maps those to the library defaults 2.4s / 1.2s / 20s, which
+        // is what Python gets when it only enables endpoint detection.
+        recognizer_config.hotwords_score = config.hotwords_score;
+
+        let recognizer =
+            OnlineRecognizer::create(&recognizer_config).ok_or(EngineError::RecognizerInit)?;
+        let hotword_tokens = if hotword_mode {
+            Some(read_token_set(&tokens)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            recognizer,
+            hotword_mode,
+            hotword_tokens,
+        })
+    }
+
+    /// Open one recognition session. Han terms are split into characters
+    /// and checked against the recognizer's token vocabulary, matching the
+    /// Python adapter's CJK hotword handling.
+    pub fn open(&self, hotwords: &[String]) -> XasrSession<'_> {
+        let prepared = if let Some(tokens) = &self.hotword_tokens {
+            prepare_hotwords(hotwords, tokens)
+        } else {
+            Vec::new()
+        };
+        let hotword_count = prepared.len();
+        let stream = if self.hotword_mode && !prepared.is_empty() {
+            self.recognizer
+                .create_stream_with_hotwords(&prepared.join("/"))
+        } else {
+            self.recognizer.create_stream()
+        };
+        XasrSession {
+            recognizer: &self.recognizer,
+            stream,
+            segments: Vec::new(),
+            fed_samples: 0,
+            hotword_count,
+        }
+    }
+}
+
+fn read_token_set(path: &Path) -> Result<HashSet<String>, EngineError> {
+    let contents = std::fs::read_to_string(path).map_err(|source| EngineError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    Ok(contents
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn tokenize_hotword(term: &str) -> Vec<String> {
+    let chars: Vec<char> = term.chars().collect();
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if chars[i].is_ascii_alphanumeric() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            while i + 1 < chars.len()
+                && matches!(chars[i], '.' | '\'' | '-')
+                && chars[i + 1].is_ascii_alphanumeric()
+            {
+                i += 1;
+                while i < chars.len() && chars[i].is_ascii_alphanumeric() {
+                    i += 1;
+                }
+            }
+            words.push(chars[start..i].iter().collect());
+        } else {
+            words.push(chars[i].to_string());
+            i += 1;
+        }
+    }
+    words
+}
+
+fn prepare_hotwords(hotwords: &[String], tokens: &HashSet<String>) -> Vec<String> {
+    hotwords
+        .iter()
+        .filter_map(|term| {
+            let words = tokenize_hotword(term);
+            if words.is_empty() {
+                return None;
+            }
+            let contains_missing_han = words
+                .iter()
+                .flat_map(|word| word.chars())
+                .any(|ch| is_han(ch) && !tokens.contains(&format!("▁{ch}")));
+            if contains_missing_han {
+                return None;
+            }
+            Some(words.join(" "))
+        })
+        .collect()
+}
+
+fn is_han(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B73F
+            | 0x2B740..=0x2B81F
+            | 0x2B820..=0x2CEAF
+            | 0x2CEB0..=0x2EBEF
+            | 0x2EBF0..=0x2EE5F
+            | 0x2F800..=0x2FA1F
+            | 0x30000..=0x3134F
+            | 0x31350..=0x323AF
+    )
+}
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// One streaming session over the shared recognizer, mirroring
+/// `sherpa_cpu.py::_XasrStream`.
+pub struct XasrSession<'a> {
+    recognizer: &'a OnlineRecognizer,
+    stream: sherpa_onnx::OnlineStream,
+    segments: Vec<String>,
+    fed_samples: usize,
+    hotword_count: usize,
+}
+
+impl<'a> XasrSession<'a> {
+    /// Decode everything currently available and return the trimmed
+    /// hypothesis, mirroring `_XasrStream._decode`.
+    fn decode(&mut self) -> String {
+        while self.recognizer.is_ready(&self.stream) {
+            self.recognizer.decode(&self.stream);
+        }
+        self.recognizer
+            .get_result(&self.stream)
+            .map(|result| result.text.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    fn combine(&self, text: &str) -> String {
+        combine_segments(&self.segments, text)
+    }
+}
+
+impl RecognizerStream for XasrSession<'_> {
+    fn feed(&mut self, pcm: &[i16]) -> Result<StreamUpdate, AsrError> {
+        // Python: np.frombuffer(pcm, "<i2").astype(np.float32) / 32768
+        let samples: Vec<f32> = pcm.iter().map(|sample| *sample as f32 / 32768.0).collect();
+        self.stream.accept_waveform(SAMPLE_RATE, &samples);
+        self.fed_samples += pcm.len();
+
+        let mut text = self.decode();
+        let mut endpoint = None;
+        if self.recognizer.is_endpoint(&self.stream) && !text.is_empty() {
+            // Commit the segment and reset, mirroring _XasrStream.feed.
+            endpoint = Some(EndpointEvent {
+                audio_time_s: self.fed_samples as f64 / SAMPLE_RATE as f64,
+                text: text.clone(),
+            });
+            self.segments.push(text);
+            self.recognizer.reset(&self.stream);
+            text = String::new();
+        }
+        Ok(StreamUpdate {
+            preview: self.combine(&text),
+            endpoint,
+        })
+    }
+
+    fn finish(&mut self) -> Result<String, AsrError> {
+        // 1200 ms of trailing silence gives the model right context for the
+        // last syllable (sherpa_cpu.py::FINAL_SILENCE_MS).
+        self.stream
+            .accept_waveform(SAMPLE_RATE, &vec![0.0f32; FINAL_SILENCE_SAMPLES]);
+        self.stream.input_finished();
+        let text = self.decode();
+        Ok(self.combine(&text))
+    }
+
+    fn hotword_count(&self) -> usize {
+        self.hotword_count
+    }
+}
+
+/// Join committed segments with the trailing text, inserting a space at
+/// ASCII alphanumeric boundaries. Mirrors `sherpa_cpu.py::_XasrStream._combine`.
+pub fn combine_segments(segments: &[String], text: &str) -> String {
+    let mut out = String::new();
+    for part in segments.iter().chain(std::iter::once(&text.to_string())) {
+        if part.is_empty() {
+            continue;
+        }
+        let boundary = match (out.chars().last(), part.chars().next()) {
+            (Some(last), Some(first)) => {
+                last.is_ascii_alphanumeric() && first.is_ascii_alphanumeric()
+            }
+            _ => false,
+        };
+        if boundary {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn combine_inserts_space_at_ascii_boundaries() {
+        let segments = vec!["hello".to_string()];
+        assert_eq!(combine_segments(&segments, "world"), "hello world");
+    }
+
+    #[test]
+    fn combine_keeps_cjk_without_space() {
+        let segments = vec!["你好".to_string()];
+        assert_eq!(combine_segments(&segments, "世界"), "你好世界");
+    }
+
+    #[test]
+    fn combine_skips_empty_parts() {
+        let segments = vec![String::new(), "a".to_string(), String::new()];
+        assert_eq!(combine_segments(&segments, "b"), "a b");
+    }
+
+    #[test]
+    fn hotword_tokenization_splits_han_and_keeps_ascii_words() {
+        assert_eq!(
+            tokenize_hotword("Redis缓存 A-B/中文"),
+            ["Redis", "缓", "存", "A-B", "/", "中", "文"]
+        );
+    }
+
+    #[test]
+    fn hotword_preparation_keeps_valid_han_and_drops_invalid_term_only() {
+        let tokens: HashSet<String> = ["▁豆", "▁包", "▁赵", "▁松", "▁源"]
+            .iter()
+            .map(|token| token.to_string())
+            .collect();
+        let hotwords: Vec<String> = ["豆包", "赵松源", "蒸馏", "Redis", "  "]
+            .iter()
+            .map(|term| term.to_string())
+            .collect();
+
+        assert_eq!(
+            prepare_hotwords(&hotwords, &tokens),
+            ["豆 包", "赵 松 源", "Redis"]
+        );
+    }
+
+    #[test]
+    fn hotword_validation_includes_han_extension_b() {
+        let han_extension_b = '\u{20000}';
+        let term = han_extension_b.to_string();
+        let valid_tokens = HashSet::from([format!("▁{han_extension_b}")]);
+        let missing_tokens = HashSet::new();
+
+        assert_eq!(
+            prepare_hotwords(&[term.clone()], &valid_tokens),
+            [term.clone()]
+        );
+        assert!(prepare_hotwords(&[term], &missing_tokens).is_empty());
+    }
+
+    #[test]
+    fn missing_model_files_are_reported_together() {
+        let err = XasrEngine::new(&EngineConfig {
+            model_dir: PathBuf::from("/nonexistent-model-dir"),
+            threads: 2,
+            hotwords_score: 1.5,
+            bpe_vocab: None,
+        })
+        .unwrap_err();
+        match err {
+            EngineError::MissingModelFiles(paths) => assert_eq!(paths.len(), 4),
+            other => panic!("expected missing files, got {other}"),
+        }
+    }
+
+    /// Model-gated smoke test. Set LD_MODEL_DIR to a directory containing the
+    /// X-ASR release (encoder.int8.onnx, decoder.onnx, joiner.int8.onnx,
+    /// tokens.txt) to enable; skipped otherwise.
+    #[test]
+    fn baseline_replay_produces_text() {
+        let Ok(model_dir) = std::env::var("LD_MODEL_DIR") else {
+            return;
+        };
+        let engine = XasrEngine::new(&EngineConfig {
+            model_dir: PathBuf::from(&model_dir),
+            threads: 2,
+            hotwords_score: 1.5,
+            bpe_vocab: None,
+        })
+        .expect("engine loads");
+        let wav_path = Path::new(&model_dir).join("test_wavs").join("0.wav");
+        if !wav_path.is_file() {
+            return;
+        }
+        let audio = ld_core::load_wav(&wav_path).expect("valid wav");
+        let mut session = engine.open(&[]);
+        let outcome =
+            ld_core::replay::replay_session_default(&mut session, &audio.samples, &mut |_event| {})
+                .expect("replay");
+        assert!(
+            !outcome.final_text.is_empty(),
+            "expected non-empty transcript"
+        );
+    }
+
+    /// Model-gated hotword smoke test: generates bpe.vocab from bpe.model,
+    /// builds the modified-beam-search recognizer, and replays one clip.
+    /// Requires LD_MODEL_DIR with bpe.model and test_wavs.
+    #[test]
+    fn hotword_engine_builds_and_replays() {
+        let Ok(model_dir) = std::env::var("LD_MODEL_DIR") else {
+            return;
+        };
+        let model_dir = PathBuf::from(&model_dir);
+        let bpe_model = model_dir.join("bpe.model");
+        if !bpe_model.is_file() {
+            return;
+        }
+        let vocab = ld_core::bpe_vocab::generate(&fs::read(&bpe_model).expect("read bpe.model"))
+            .expect("generate vocab");
+        let vocab_path =
+            std::env::temp_dir().join(format!("ld-asr-sherpa-test-{}.vocab", std::process::id()));
+        fs::write(&vocab_path, &vocab).expect("write vocab");
+
+        let engine = XasrEngine::new(&EngineConfig {
+            model_dir: model_dir.clone(),
+            threads: 2,
+            hotwords_score: 1.5,
+            bpe_vocab: Some(vocab_path.clone()),
+        })
+        .expect("hotword engine loads");
+        fs::remove_file(&vocab_path).ok();
+
+        let wav_path = model_dir.join("test_wavs").join("0.wav");
+        if !wav_path.is_file() {
+            return;
+        }
+        let audio = ld_core::load_wav(&wav_path).expect("valid wav");
+        let hotwords: Vec<String> = ["Monday", "OpenCode", "Redis"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let session = engine.open(&hotwords);
+        assert_eq!(session.hotword_count(), 3);
+        let outcome = ld_core::replay::replay_session_default(session, &audio.samples, &mut |_| {})
+            .expect("replay");
+        assert!(
+            !outcome.final_text.is_empty(),
+            "expected non-empty transcript"
+        );
+        assert_eq!(outcome.hotword_count, 3);
+    }
+
+    /// Model-gated check against the CJK hotword validation in sherpa_cpu.py.
+    #[test]
+    fn cjk_hotwords_match_python_valid_term_count() {
+        let Ok(model_dir) = std::env::var("LD_MODEL_DIR") else {
+            return;
+        };
+        let model_dir = PathBuf::from(&model_dir);
+        let bpe_model = model_dir.join("bpe.model");
+        if !bpe_model.is_file() {
+            return;
+        }
+        let vocab = ld_core::bpe_vocab::generate(&fs::read(&bpe_model).expect("read bpe.model"))
+            .expect("generate vocab");
+        let vocab_path = std::env::temp_dir().join(format!(
+            "ld-asr-sherpa-cjk-test-{}.vocab",
+            std::process::id()
+        ));
+        fs::write(&vocab_path, &vocab).expect("write vocab");
+        let engine = XasrEngine::new(&EngineConfig {
+            model_dir,
+            threads: 2,
+            hotwords_score: 1.5,
+            bpe_vocab: Some(vocab_path.clone()),
+        })
+        .expect("hotword engine loads");
+        fs::remove_file(&vocab_path).ok();
+
+        let hotwords: Vec<String> = ["豆包", "赵松源", "蒸馏"]
+            .iter()
+            .map(|term| term.to_string())
+            .collect();
+        assert_eq!(engine.open(&hotwords).hotword_count(), 2);
+    }
+}

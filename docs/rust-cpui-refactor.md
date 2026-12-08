@@ -1,6 +1,6 @@
 # LocalDictation：从 Python / MyGo 迁移到 Rust + CPUI
 
-状态：Rust 重写分支已创建；Python 基线已在 Windows x64 与 Mac 实测，P1 Rust 回放实现进行中，Windows Rust 构建待验收。目标平台：Windows x64，其他平台不阻塞首版。
+状态：Rust 重写分支已创建；P1 Rust X-ASR 回放 CLI 已在 Windows x64 构建，并与同版本 Python 基线完成对拍。当前进入 P2 Windows 听写闭环，其他平台不阻塞首版。
 
 阶段输入与可复现基线记录在 [`benchmarks/rust-port/inputs.json`](../benchmarks/rust-port/inputs.json) 和同目录运行结果中。当前 Python 开发环境与 Windows 依赖声明版本不同，结果会分开标注。
 建议仓库路径：`docs/rust-cpui-refactor.md`。
@@ -28,6 +28,16 @@
 4. 比同一批 WAV 的 raw final、partial 事件、热词与延迟。若输出不同，先查模型文件、输入采样、搜索参数和补尾；不要靠事后纠错掩盖 ASR 差异。
 
 **验收**：离线运行、无 Python 进程；固定回归样本 final 无未解释差异；单独记录 Rust 与 Python 的模型加载增量。没过这一关不做 CPUI。
+
+### P1 验收记录（2026-12-08）
+
+- Windows x64 原生 Release 构建、Rust workspace 测试和格式检查均通过；Sherpa-ONNX Rust crate 锁定 `1.13.8`，与 Windows Python 基线相同。BPE 词表生成与 Python SentencePiece 参考的 5,000 项逐字节一致。
+- 使用同一 Windows 模型与 4 条固定 WAV，分别对比无热词、英文热词（`Monday`、`OpenCode`、`Redis`）和中文热词（`豆包`、`赵松源`、无效项 `蒸馏`）三组。输入 SHA-256、raw final、每个 partial 事件及顺序、首个 partial 音频时刻、endpoint 数量/顺序、有效热词数和音频时长全部一致；逐组脱敏记录见 [`benchmarks/rust-port/README.md`](../benchmarks/rust-port/README.md) 与同目录 JSON。
+- 这是 4 条固定样本的功能对拍，不代表更大语料准确率或稳定性能结论。每组的解码中位数只描述这台 Windows 机器本次运行；不同机器或运行时的耗时不可直接比较。当前 Rust 对拍报告没有峰值工作集测量，因此不能据此声称 Rust 内存更低。
+- Windows sherpa-onnx 使用 shared 原生库；发布时需把对应 DLL 放在程序可发现的位置。干净用户环境的便携包、录音设备和完整 UI 尚未验收。
+- Rust 热词过滤现在能逐个丢弃缺少汉字 token 的词条，并保留同批其他有效项；尚未实现 Python SentencePiece 对 ASCII 子词与非汉字书写系统的逐词校验，具体差异会写入 CLI 每次运行输出的 `gaps`。
+
+P1 通过后仍需按 P2 计划实现并验收 WASAPI、MOUSE5、上屏、托盘和取消闭环；本轮不代表 Rust 版已可替代现有 Windows 版本。
 
 ## 4. P2：Windows 听写闭环，不带设置窗口
 
