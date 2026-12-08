@@ -4,7 +4,9 @@ from array import array
 import unittest
 
 from local_dictation.tail import (
+    AudioPreRoll,
     BYTES_PER_MS,
+    START_PREROLL_BLOCKS,
     SilenceAutoStopGate,
     SpeechActivityGate,
     TailGate,
@@ -85,20 +87,45 @@ class TailGateTests(unittest.TestCase):
 
 
 class SpeechActivityGateTests(unittest.TestCase):
-    def test_silence_is_held_back_until_activity_and_onset_preroll_is_preserved(self):
+    def test_every_block_reaches_decoder_while_activity_is_tracked(self):
         gate = SpeechActivityGate()
-        self.assertEqual(gate.feed(QUIET), ())
-        self.assertEqual(gate.feed(LOUD), ())
-        released = gate.feed(LOUD)
-        self.assertTrue(gate.active)
-        self.assertEqual(released, (QUIET, LOUD, LOUD))
         self.assertEqual(gate.feed(QUIET), (QUIET,))
+        self.assertFalse(gate.active)
+        quiet_speech = block(60)
+        self.assertEqual(gate.feed(quiet_speech), (quiet_speech,))
+        self.assertFalse(gate.active)
+        self.assertEqual(gate.feed(quiet_speech), (quiet_speech,))
+        self.assertTrue(gate.active)
+        self.assertEqual(gate.feed(QUIET), (QUIET,))
+
+    def test_quiet_200ms_onset_is_forwarded_before_activity_confirmation(self):
+        gate = SpeechActivityGate()
+        onset = block(60)
+        forwarded = []
+        for _ in range(5):  # 200 ms of low-energy speech
+            forwarded.extend(gate.feed(onset))
+        self.assertEqual(forwarded, [onset] * 5)
+        self.assertTrue(gate.active)
+
+    def test_audio_preroll_keeps_the_latest_400ms_and_clears_when_taken(self):
+        self.assertEqual(START_PREROLL_BLOCKS, 10)
+        preroll = AudioPreRoll(max_blocks=3)
+        blocks = [block(value) for value in (1, 2, 3, 4)]
+        for pcm in blocks:
+            preroll.append(pcm)
+        self.assertEqual(preroll.take(), tuple(blocks[-3:]))
+        self.assertEqual(preroll.take(), ())
+
+    def test_audio_preroll_rejects_invalid_capacity(self):
+        for capacity in (0, -1, True):
+            with self.subTest(capacity=capacity), self.assertRaises(ValueError):
+                AudioPreRoll(max_blocks=capacity)
 
     def test_single_transient_does_not_open_gate(self):
         gate = SpeechActivityGate()
-        self.assertEqual(gate.feed(LOUD), ())
-        self.assertEqual(gate.feed(QUIET), ())
-        self.assertEqual(gate.feed(QUIET), ())
+        self.assertEqual(gate.feed(LOUD), (LOUD,))
+        self.assertEqual(gate.feed(QUIET), (QUIET,))
+        self.assertEqual(gate.feed(QUIET), (QUIET,))
         self.assertFalse(gate.active)
 
     def test_invalid_activity_window_is_rejected(self):

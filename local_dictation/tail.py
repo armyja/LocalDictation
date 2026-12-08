@@ -11,6 +11,9 @@ from collections import deque
 from sys import byteorder
 
 BYTES_PER_MS = 32  # 16 kHz mono signed 16-bit
+CAPTURE_BLOCK_MS = 40
+START_PREROLL_MS = 400
+START_PREROLL_BLOCKS = (START_PREROLL_MS + CAPTURE_BLOCK_MS - 1) // CAPTURE_BLOCK_MS
 
 DRAIN_MS = 160  # collect frames the device had already recorded
 SHORT_HOLD_MS = 1500  # holds below this length get a longer tail window
@@ -18,7 +21,7 @@ GRACE_MAX_MS = 800  # longest extra capture for a short hold
 QUIET_MS = 300  # speech counts as finished after this much quiet
 QUIET_RATIO = 0.08  # quiet is below this share of the loudest block
 QUIET_FLOOR = 120.0  # ... and below this absolute level, whatever the peak
-ACTIVITY_FLOOR = 120.0
+ACTIVITY_FLOOR = 50.0
 ACTIVITY_WINDOW_BLOCKS = 3
 ACTIVITY_REQUIRED_BLOCKS = 2
 
@@ -35,11 +38,11 @@ def level(pcm: bytes) -> float:
 
 
 class SpeechActivityGate:
-    """Hold the first few blocks until low-level audio activity is confirmed.
+    """Track speech activity without dropping any captured audio block.
 
-    This deliberately uses a low RMS floor and a short pre-roll instead of a
-    second model: near-silence never reaches ASR, while quiet speech keeps its
-    onset frames once two of three consecutive blocks contain audio activity.
+    The RMS threshold decides whether a transcript is meaningful; it must not
+    decide which onset frames reach ASR. Two of three quiet blocks can confirm
+    low-level speech, while every non-empty block is forwarded immediately.
     """
 
     def __init__(self, floor=ACTIVITY_FLOOR, window_blocks=ACTIVITY_WINDOW_BLOCKS,
@@ -50,23 +53,38 @@ class SpeechActivityGate:
         self.window_blocks = window_blocks
         self.required_blocks = required_blocks
         self._levels = deque(maxlen=window_blocks)
-        self._pre_roll = deque(maxlen=window_blocks)
         self.active = False
 
     def feed(self, pcm: bytes) -> tuple[bytes, ...]:
-        """Return decoder blocks, including onset pre-roll once activity begins."""
+        """Observe activity and return every captured block for the decoder."""
         if not pcm:
             return ()
-        if self.active:
-            return (pcm,)
-        self._pre_roll.append(pcm)
-        self._levels.append(level(pcm))
-        if sum(value >= self.floor for value in self._levels) < self.required_blocks:
-            return ()
-        self.active = True
-        buffered = tuple(self._pre_roll)
-        self._pre_roll.clear()
-        return buffered
+        if not self.active:
+            self._levels.append(level(pcm))
+            if sum(value >= self.floor for value in self._levels) >= self.required_blocks:
+                self.active = True
+        return (pcm,)
+
+
+class AudioPreRoll:
+    """Keep a short rolling buffer for mic frames captured before turn routing."""
+
+    def __init__(self, max_blocks=START_PREROLL_BLOCKS):
+        if type(max_blocks) is not int or max_blocks < 1:
+            raise ValueError("Pre-roll must keep at least one audio block")
+        self._blocks = deque(maxlen=max_blocks)
+
+    def append(self, pcm: bytes) -> None:
+        if pcm:
+            self._blocks.append(bytes(pcm))
+
+    def take(self) -> tuple[bytes, ...]:
+        blocks = tuple(self._blocks)
+        self._blocks.clear()
+        return blocks
+
+    def clear(self) -> None:
+        self._blocks.clear()
 
 
 class SilenceAutoStopGate:

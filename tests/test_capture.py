@@ -119,6 +119,30 @@ class CaptureTailTests(unittest.TestCase):
         self.assertGreater(int(final[0].text.rsplit(" ", 1)[-1]), 0)
         return clock, events
 
+    def test_microphone_routes_only_the_latest_preroll_blocks_to_new_turn(self):
+        microphone = windows._Microphone()
+        status = types.SimpleNamespace(input_overflow=False)
+        frames = [block(amplitude) for amplitude in range(1, 13)]
+        for pcm in frames:
+            microphone._capture(pcm, 640, None, status)
+
+        turn = windows._CaptureTurn()
+        self.assertTrue(microphone.route(turn))
+        routed = [turn.chunks.get_nowait() for _ in range(10)]
+        self.assertEqual(routed, frames[-10:])
+        self.assertEqual(turn.recorded_bytes, 0)  # pre-roll does not lengthen the key hold
+
+    def test_microphone_clears_preroll_after_idle_overflow(self):
+        microphone = windows._Microphone()
+        microphone._capture(block(100), 640, None, types.SimpleNamespace(input_overflow=False))
+        latest = block(200)
+        microphone._capture(latest, 640, None, types.SimpleNamespace(input_overflow=True))
+
+        turn = windows._CaptureTurn()
+        self.assertTrue(microphone.route(turn))
+        self.assertEqual(turn.chunks.get_nowait(), latest)
+        self.assertTrue(turn.chunks.empty())
+
     def test_short_hold_keeps_recording_after_the_release(self):
         clock, events = self.listen([block(6000)] * 60, release_at=5, short_hold_ms=1500, grace_ms=800)
         self.assertAlmostEqual(clock.elapsed, 0.96, delta=0.12)  # 160 ms held + the 800 ms tail
@@ -143,6 +167,12 @@ class CaptureTailTests(unittest.TestCase):
         clock, events = self.listen([block(6000)] * 60, release_at=5, short_hold_ms=0)
         self.assertAlmostEqual(clock.elapsed, 0.16 + 0.16, delta=0.12)
         self.assertNotIn(("note", "松手太快，正在补录尾音"), events)
+
+    def test_low_energy_first_200ms_are_not_removed_from_asr_input(self):
+        blocks = [block(60)] * 5 + [block(6000)] * 25
+        _, events = self.listen(blocks, release_at=35)
+        final = next(event for event in events if getattr(event, "final", False))
+        self.assertEqual(final.text, f"定稿 {sum(len(pcm) for pcm in blocks)}")
 
 
 if __name__ == "__main__":

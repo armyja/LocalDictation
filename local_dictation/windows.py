@@ -28,7 +28,8 @@ from .settings import (SettingsWatcher, initialize_settings, save_boolean_settin
                        save_toggle_silence)
 from .finalize import finalize_text
 from .stability import StablePreview
-from .tail import BYTES_PER_MS, SilenceAutoStopGate, SpeechActivityGate, TailGate
+from .tail import (AudioPreRoll, BYTES_PER_MS, CAPTURE_BLOCK_MS, SilenceAutoStopGate,
+                   SpeechActivityGate, TailGate)
 from .tray import TrayIcon
 from .tray_visual import tray_is_listening
 from .typing_delta import typing_delta
@@ -74,6 +75,7 @@ class _Microphone:
         self._lock = threading.Lock()
         self._turn = None
         self._stream = None
+        self._pre_roll = AudioPreRoll()
 
     def route(self, turn):
         with self._lock:
@@ -82,6 +84,12 @@ class _Microphone:
                     return False
                 self._turn.cut.set()
             self._turn = turn
+            for pcm in self._pre_roll.take():
+                try:
+                    turn.chunks.put_nowait(pcm)
+                except queue.Full:
+                    turn.dropped.set()
+                    break
             return True
 
     def release(self, turn):
@@ -99,6 +107,9 @@ class _Microphone:
         with self._lock:
             turn = self._turn
             if turn is None:
+                if status.input_overflow:
+                    self._pre_roll.clear()
+                self._pre_roll.append(data)
                 return
             if status.input_overflow:
                 turn.dropped.set()
@@ -113,7 +124,8 @@ class _Microphone:
             import sounddevice as sd
 
             stream = sd.RawInputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16",
-                                       blocksize=640, callback=self._capture)
+                                       blocksize=SAMPLE_RATE * CAPTURE_BLOCK_MS // 1000,
+                                       callback=self._capture)
             try:
                 stream.__enter__()
             except BaseException:
@@ -125,6 +137,8 @@ class _Microphone:
         if self._stream is not None:
             stream, self._stream = self._stream, None
             stream.__exit__(None, None, None)
+        with self._lock:
+            self._pre_roll.clear()
 
 
 def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=monotonic,
@@ -148,7 +162,8 @@ def _listen(engine, hotwords, stop: threading.Event, publish, gate=None, clock=m
 
         def decode(pcm: bytes) -> None:
             if update := session.feed(pcm):
-                publish(update)
+                if activity.active:
+                    publish(update)
 
         microphone.open()
         try:
