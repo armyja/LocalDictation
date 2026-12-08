@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "captured_on": "2026-12-08",
+  "platform": "macOS Apple Silicon",
+  "python_source_commit": "b01752b23c38857f0cb1669a8e4d14b05ddda3c8",
+  "sherpa_onnx_version": "2.0.3",
+  "purpose": "Supplemental development baseline only; Windows x64 remains the migration acceptance platform.",
+  "command": "scripts/eval_replay.py --strict --model <model-dir>",
+  "report": {
+    "text_regression": {
+      "baseline_untrained": {
+        "total": 18,
+        "top1": 0.5556,
+        "top3": 0.5556,
+        "top5": 0.5556,
+        "contextual_recall": 0.0,
+        "p50_ms": 0.7,
+        "p95_ms": 1.04
+      },
+      "personal_learned": {
+        "total": 18,
+        "top1": 0.9444,
+        "top3": 1.0,
+        "top5": 1.0,
+        "contextual_recall": 0.4444,
+        "p50_ms": 3.44,
+        "p95_ms": 6.29
+      },
+      "negatives": {
+        "total": 17,
+        "false_replace_count": 0,
+        "false_replace_rate": 0.0,
+        "format_mismatch_count": 0,
+        "failures": []
+      }
+    },
+    "asr_benchmark": {
+      "files": 4,
+      "rtf_p50": 0.052,
+      "decode_p95_ms": 605.3,
+      "first_partial_audio_p50_ms": 1600.0,
+      "max_rss_mb": 479.0,
+      "samples": [
+        {
+          "file": "0.wav",
+          "audio_s": 10.053,
+          "decode_ms": 605.3,
+          "rtf": 0.06
+        },
+        {
+          "file": "1.wav",
+          "audio_s": 5.1,
+          "decode_ms": 260.4,
+          "rtf": 0.051
+        },
+        {
+          "file": "2.wav",
+          "audio_s": 4.69,
+          "decode_ms": 246.0,
+          "rtf": 0.052
+        },
+        {
+          "file": "3.wav",
+          "audio_s": 8.83,
+          "decode_ms": 452.0,
+          "rtf": 0.051
+        }
+      ]
+    }
+  }
+}

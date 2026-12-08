@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "purpose": "Rust rewrite P1 fixed replay inputs; model/audio remain external and are never committed.",
+  "python_source_commit": "b01752b23c38857f0cb1669a8e4d14b05ddda3c8",
+  "model_id": "sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05",
+  "model_files": [
+    {
+      "path": "encoder.int8.onnx",
+      "sha256": "908596dcc137a73b95be908ca55e88caa1b3dbbe8027c171615f4b0609c5eb1e",
+      "bytes": 155278641
+    },
+    {
+      "path": "decoder.onnx",
+      "sha256": "a1cbc9eac2d5e3fb6617a218c67ad6daaa7f4e0fd225f08b2c22ab0413c8c257",
+      "bytes": 11309084
+    },
+    {
+      "path": "joiner.int8.onnx",
+      "sha256": "aedb7fa697b2ab43f20499826fff7c997eea7d67db77be97769aeeeb726e63b3",
+      "bytes": 2581422
+    },
+    {
+      "path": "tokens.txt",
+      "sha256": "b818a60878b9aae978cbb8ad594acbd403d76d1af2e31ef4197c84e2dbdba27c",
+      "bytes": 58806
+    },
+    {
+      "path": "bpe.model",
+      "sha256": "f87a38025a5fdd1e4e9591f6a44bb81295097ce0b80df6f4ab9f44e52c64ca5f",
+      "bytes": 119265
+    }
+  ],
+  "fixtures": [
+    {
+      "path": "test_wavs/0.wav",
+      "sha256": "7d93384ca14702cc584a7a33fe2fed92e89e708549161cb12ea38c916882103b",
+      "bytes": 321744,
+      "sample_rate_hz": 16000,
+      "channels": 1,
+      "sample_width_bytes": 2,
+      "duration_s": 10.053125
+    },
+    {
+      "path": "test_wavs/1.wav",
+      "sha256": "8bfb42c963e623ebab31b81ff4404867d07d3102507c87ac14577c4c61663b8c",
+      "bytes": 163244,
+      "sample_rate_hz": 16000,
+      "channels": 1,
+      "sample_width_bytes": 2,
+      "duration_s": 5.1
+    },
+    {
+      "path": "test_wavs/2.wav",
+      "sha256": "20805bcc696b9b65f3357a2508a419d4f33b81006d47e1312e219b0fad934d1d",
+      "bytes": 150124,
+      "sample_rate_hz": 16000,
+      "channels": 1,
+      "sample_width_bytes": 2,
+      "duration_s": 4.69
+    },
+    {
+      "path": "test_wavs/3.wav",
+      "sha256": "5851e31f3e8e5f741635da9466e19fccfbabd117ebcdc92db242c92483aee064",
+      "bytes": 282604,
+      "sample_rate_hz": 16000,
+      "channels": 1,
+      "sample_width_bytes": 2,
+      "duration_s": 8.83
+    }
+  ],
+  "decode_config": {
+    "sample_rate_hz": 16000,
+    "channels": 1,
+    "sample_format": "PCM_S16LE",
+    "input_chunk_bytes": 1280,
+    "input_chunk_ms": 40,
+    "cpu_threads": 2,
+    "provider": "cpu",
+    "model_type": "zipformer2",
+    "endpoint_detection": true,
+    "final_silence_ms": 1200,
+    "hotwords": {
+      "enabled_in_hotword_comparison": true,
+      "terms": [
+        "Monday",
+        "OpenCode",
+        "Redis"
+      ],
+      "decoding_method": "modified_beam_search",
+      "max_active_paths": 4,
+      "modeling_unit": "bpe",
+      "score": 1.5
+    }
+  },
+  "runtime_versions": {
+    "windows_requirement": "sherpa-onnx==1.13.8 (requirements-windows.txt; actual Windows environment pending verification)",
+    "mac_development_environment": "sherpa-onnx 2.0.3 (observed in local .venv; supplemental only)"
+  }
+}
