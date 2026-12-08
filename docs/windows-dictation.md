@@ -33,6 +33,12 @@ flowchart TD
 
 在普通原生 Edit 和兼容的 Rich Edit 中，程序还会读回文字和选区。对于网页与自绘控件，程序能检测焦点变化、键盘操作和鼠标点击，但无法普遍读回控件执行了什么操作。如果页面通过代码移动光标、截断输入或重排文本，即使窗口句柄相同，也可能影响后续差分。UIPI 可能阻止给更高权限的应用注入，部分输入框会过滤 Unicode 键盘事件。这些情况由应用和系统决定。
 
+### 管理员窗口与 Windows 权限隔离
+
+普通权限运行的 LocalDictation 无法用 `SendInput` 向“以管理员身份运行”的窗口可靠输入，这是 Windows UIPI 的安全边界。程序会低频检查前台窗口权限，即使管理员窗口没有把听写快捷键交给普通权限进程，也会从托盘给出提示。可在托盘菜单选择“以管理员身份重新启动”；用户确认 UAC 后，新进程以管理员权限启动，并沿用当前模型参数与设置文件路径，旧进程随即退出。默认启动不提权；取消 UAC 时，原进程继续运行。要回到普通模式，退出管理员版后从开始菜单或便携包重新打开。
+
+当前便携包没有 Authenticode 签名，也没有安装到 `Program Files` 等受保护目录，因此不具备 UIAccess 所需条件。UIAccess 是更适合辅助技术软件的长期方案，但需要签名发行版与安装器，不能靠便携包单独加一个 manifest 开关启用。Windows 的 UAC 安全桌面、登录界面等系统级界面仍不可输入。对于普通权限应用，建议继续使用普通模式；使用管理员程序时，按需从托盘切换到管理员模式。
+
 听写键来自配置里的 `hotkey`，默认 `MOUSE5`，保存后立即重新绑定。GUI 可捕获两个鼠标侧键、F1–F12 和右 Ctrl；按键在使用时会被 LocalDictation 接管。听写模式默认 `hold`（按住说话，松开定稿），也可选 `toggle`（按一下开始、再按一下结束）。开关模式可额外启用静音自动结束，默认关闭；开启后检测到说话，再连续静音达到设定阈值（默认 `1200` 毫秒，可设 `800–1800` 毫秒）就会定稿，用户仍可再次按键提前结束。此选项不影响按住说话模式。`correct_hotkey`（默认 `F9`）和 `snippet_hotkey`（默认留空）同理。鼠标驱动把侧键映射成键盘键时，可用按键识别功能确认映射。命令行 `--hotkey` 可临时覆盖同一项。
 
 「设置 → 听写键」还提供录音状态提示开关，默认开启。录音期间，鼠标旁显示透明背景的脉动麦克风图标，不再绘制深色底盘；麦克风和动画圆环统一为暖橙色，并共用设置中的全局透明度。停止收音或取消本轮时立即隐藏。图标通过 Windows 逐像素 Alpha 分层窗口绘制，保留素材的平滑抗锯齿边缘；创建时会先把 Tk 客户区句柄解析为 Toplevel 顶层窗口句柄，再将全局不透明度合入帧像素并提交图像。初始化或绘制失败会写入诊断日志，避免静默隐藏。图标不接收点击，也不改变目标输入框焦点。可关闭 `recording_indicator`，或将图标不透明度设为 `30%–100%`（默认 `70%`）；保存后立即生效。
@@ -80,6 +86,7 @@ flowchart TD
 | --- | --- | --- |
 | Win32 Unicode Edit | Windows 交互桌面通过真实 SendInput 的插入和尾部修订 | 原生控件回归验证了指定范围替换、改字候选，以及原文或范围变化时拒绝 |
 | 可读的 Rich Edit | 使用原生文本和光标核对 | 按控件核对能力开放，仍需在目标办公软件实测 |
+| 管理员权限窗口 | 普通权限模式会检测并提示；用户可从托盘确认 UAC 后重启为管理员模式 | 对普通管理员程序可绕过 UIPI；UAC 安全桌面不支持，仍需在 Windows 真机验证 |
 | Chrome 158、Edge 158 | 真实浏览器窗口通过上屏、切换输入框与前进键冲突回归，详见下文 | 网页输入框未开放这两项功能 |
 | LibreOffice Writer 26.8.3.1 | 真实 Writer 桌面窗口通过 Unicode 上屏和尾部修订，保存的 ODT 内容与预期一致 | 当前办公软件验收覆盖普通上屏 |
 | WPS Writer、微信、QQ | 待用已确认的空白文档或空白草稿验收 | 由控件是否可核对决定 |
@@ -106,3 +113,5 @@ flowchart TD
 - [WhisperDictation](https://github.com/RauschIT/WhisperDictation#readme)记录了 Windows 项目用 Unicode `SendInput` 上屏的另一种实践。
 - [Microsoft SendInput](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput)和 [KEYBDINPUT](https://learn.microsoft.com/windows/win32/api/winuser/ns-winuser-keybdinput)说明事件入队、UIPI 权限限制和 `VK_PACKET` 的处理方式。
 - [Microsoft 低层鼠标钩子](https://learn.microsoft.com/windows/win32/winmsg/lowlevelmouseproc)和[鼠标侧键消息](https://learn.microsoft.com/windows/win32/inputdev/wm-xbuttondown)说明鼠标侧键映射。
+- [Microsoft UI Automation 安全说明](https://learn.microsoft.com/windows/win32/winauto/uiauto-securityoverview)说明 UIAccess 的完整要求，包括受信任签名、受保护安装目录与启动权限；[PowerToys Keyboard Manager](https://github.com/microsoft/PowerToys/blob/main/doc/devdocs/modules/keyboardmanager/keyboardmanager.md)也记录了 UIPI 尚未解决及 UIAccess 方向。
+- [Parla 的管理员窗口兼容说明](https://github.com/LitteRabbit-37/Parla#known-limitations)记录了语音输入在管理员窗口的相同限制和“让输入工具与目标程序匹配权限”的实用绕行方式。

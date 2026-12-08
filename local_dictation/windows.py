@@ -33,9 +33,11 @@ from .tail import (AudioPreRoll, BYTES_PER_MS, CAPTURE_BLOCK_MS, SilenceAutoStop
 from .tray import TrayIcon
 from .tray_visual import tray_is_listening
 from .typing_delta import typing_delta
-from .win32 import (NativeEditGuard, cursor_pos, focused_target, foreground_process_id,
-                    foreground_process_name, install_hotkey, root_window, send_typing_delta)
+from .win32 import (NativeEditGuard, UIPIBlocked, current_integrity_level, cursor_pos,
+                    focused_target, foreground_process_id, foreground_process_name,
+                    install_hotkey, root_window, send_typing_delta, window_integrity_level)
 from .recording_indicator import RecordingIndicator
+from .windows_privileges import ElevationLaunchError, restart_as_admin
 
 
 @dataclass
@@ -262,10 +264,14 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
     pending_correction = None
     pending_until = 0.0
     poll_timer = None
+    privilege_check_at = 0.0
+    notified_elevated_pids = set()
     preview = StablePreview()
     root.update_idletasks()
     own_window = root_window(root.winfo_id())
     tray = None
+    process_integrity = current_integrity_level()
+    elevated = process_integrity is not None and process_integrity >= 0x3000
     unhook = None
     binding = None
     settings_process = None
@@ -643,10 +649,17 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
             learning = False
 
     def tray_command():
-        command = tray.menu(status.get())
+        command = tray.menu(status.get(), elevated=elevated)
         if command == 1:
             open_settings_window()
-        elif command == 2:
+        elif command == 2 and not elevated:
+            try:
+                restart_as_admin(extra_args=("--settings", str(personalization.path)))
+            except ElevationLaunchError as error:
+                status.set("已取消管理员重启" if error.cancelled else str(error))
+            else:
+                root.quit()
+        elif command == 3:
             root.quit()
 
     def handle_settings_request(request):
@@ -982,8 +995,28 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
         nonlocal active_turn, worker, typed, learning, settings_process, detecting_hotkey
         nonlocal correction_process, correction_session
         nonlocal last_dictation, retry_original, edit_watch, pending_correction, poll_timer
+        nonlocal privilege_check_at
         focus = focused_target() if worker is not None or last_dictation is not None or edit_watch else None
         now = monotonic()
+        if (not elevated and worker is None and not learning and settings_process is None
+                and correction_process is None and now >= privilege_check_at):
+            privilege_check_at = now + 1.0
+            active = focused_target()
+            level = (window_integrity_level(active[0]) if active is not None
+                     and active[0] != own_window else None)
+            if level is not None and 0x3000 <= level < 0x4000:
+                if status.get() != "管理员窗口 · 托盘菜单可切换管理员模式":
+                    status.set("管理员窗口 · 托盘菜单可切换管理员模式")
+                pid = foreground_process_id()
+                if pid not in notified_elevated_pids:
+                    notified_elevated_pids.add(pid)
+                    if tray is not None:
+                        tray.notify(
+                            "检测到管理员窗口",
+                            "普通模式无法向此窗口输入。右击 LocalDictation 托盘图标，选择“以管理员身份重新启动”。",
+                        )
+            elif status.get().startswith("管理员窗口 ·"):
+                ready()
         if worker is not None and not interrupted and not still_focused():
             cancel("输入焦点已变化，已停止上屏")
         if (correction_process is not None and correction_session is not None
@@ -1138,6 +1171,11 @@ def run(engine, personalization, build_engine, overrides, *, first_run=False, di
                         type_text(text)
             except (OSError, RuntimeError, ValueError) as error:
                 cancel(str(error))
+                if isinstance(error, UIPIBlocked) and tray is not None:
+                    tray.notify(
+                        "目标窗口需要管理员权限",
+                        "Windows 拦截了输入。请从托盘菜单选择“以管理员身份重新启动”，确认 UAC 后重试。",
+                    )
         if latest is not None and latest.final:
             last_raw_text = (latest.text or "").strip()
             if active_turn is not None:

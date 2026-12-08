@@ -6,6 +6,7 @@ from ctypes import wintypes as w
 
 user32 = c.WinDLL("user32", use_last_error=True)
 kernel32 = c.WinDLL("kernel32", use_last_error=True)
+advapi32 = c.WinDLL("advapi32", use_last_error=True)
 _hook_proc = c.WINFUNCTYPE(w.LPARAM, c.c_int, w.WPARAM, w.LPARAM)
 _input_tag = 0x4C444943  # Identify this app's own injected keyboard events.
 
@@ -46,6 +47,14 @@ class _GuiThreadInfo(c.Structure):
                 ("hwndMoveSize", w.HWND), ("hwndCaret", w.HWND), ("rcCaret", w.RECT)]
 
 
+class _SidAndAttributes(c.Structure):
+    _fields_ = [("sid", c.c_void_p), ("attributes", w.DWORD)]
+
+
+class _TokenMandatoryLabel(c.Structure):
+    _fields_ = [("label", _SidAndAttributes)]
+
+
 user32.GetGUIThreadInfo.argtypes = (w.DWORD, c.POINTER(_GuiThreadInfo))
 user32.GetAncestor.argtypes = (w.HWND, w.UINT)
 user32.GetAncestor.restype = w.HWND
@@ -76,6 +85,16 @@ kernel32.OpenProcess.restype = w.HANDLE
 kernel32.CloseHandle.argtypes = (w.HANDLE,)
 kernel32.QueryFullProcessImageNameW.argtypes = (w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD))
 kernel32.QueryFullProcessImageNameW.restype = w.BOOL
+kernel32.GetCurrentProcess.restype = w.HANDLE
+advapi32.OpenProcessToken.argtypes = (w.HANDLE, w.DWORD, c.POINTER(w.HANDLE))
+advapi32.OpenProcessToken.restype = w.BOOL
+advapi32.GetTokenInformation.argtypes = (w.HANDLE, c.c_int, c.c_void_p, w.DWORD,
+                                          c.POINTER(w.DWORD))
+advapi32.GetTokenInformation.restype = w.BOOL
+advapi32.GetSidSubAuthorityCount.argtypes = (c.c_void_p,)
+advapi32.GetSidSubAuthorityCount.restype = c.POINTER(w.BYTE)
+advapi32.GetSidSubAuthority.argtypes = (c.c_void_p, w.DWORD)
+advapi32.GetSidSubAuthority.restype = c.POINTER(w.DWORD)
 
 
 def focused_target():
@@ -113,6 +132,70 @@ def foreground_process_name():
     finally:
         kernel32.CloseHandle(handle)
     return ""
+
+
+def _token_integrity_level(token):
+    required = w.DWORD()
+    advapi32.GetTokenInformation(token, 25, None, 0, c.byref(required))  # TokenIntegrityLevel
+    if not required.value:
+        return None
+    buffer = c.create_string_buffer(required.value)
+    if not advapi32.GetTokenInformation(token, 25, buffer, required.value, c.byref(required)):
+        return None
+    label = c.cast(buffer, c.POINTER(_TokenMandatoryLabel)).contents
+    if not label.label.sid:
+        return None
+    count = advapi32.GetSidSubAuthorityCount(label.label.sid)
+    if not count or not count.contents.value:
+        return None
+    rid = advapi32.GetSidSubAuthority(label.label.sid, count.contents.value - 1)
+    return int(rid.contents.value) if rid else None
+
+
+def current_integrity_level():
+    """Return this process' mandatory integrity RID, or None if Windows denies the query."""
+    token = w.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, c.byref(token)):
+        return None
+    try:
+        return _token_integrity_level(token)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def window_integrity_level(hwnd):
+    """Return a window owner's integrity RID, or None if it cannot be queried."""
+    process = w.DWORD()
+    if not hwnd or not user32.GetWindowThreadProcessId(hwnd, c.byref(process)) or not process.value:
+        return None
+    handle = kernel32.OpenProcess(0x1000, False, process.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    token = w.HANDLE()
+    try:
+        if not advapi32.OpenProcessToken(handle, 0x0008, c.byref(token)):
+            return None
+        try:
+            return _token_integrity_level(token)
+        finally:
+            kernel32.CloseHandle(token)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+class UIPIBlocked(RuntimeError):
+    """SendInput was rejected because the foreground app has a higher integrity level."""
+
+
+def _target_is_higher_integrity():
+    target = focused_target()
+    if target is None:
+        return False
+    own_level = current_integrity_level()
+    target_level = window_integrity_level(target[0])
+    # System/secure-desktop targets must not be presented as fixable by normal elevation.
+    return (own_level is not None and target_level is not None
+            and 0x3000 <= target_level < 0x4000 and target_level > own_level)
 
 
 def cursor_pos():
@@ -264,6 +347,11 @@ def send_typing_delta(backspaces, suffix, still_focused):
             # Complete the interrupted key pair without retrying the edit.
             release = events[accepted]
             user32.SendInput(1, c.byref(release), c.sizeof(_Input))
+        if accepted == 0 and _target_is_higher_integrity():
+            raise UIPIBlocked(
+                "目标输入框以管理员权限运行，Windows 阻止了普通权限版上屏。 "
+                "请从 LocalDictation 托盘菜单选择“以管理员身份重新启动”后再试。"
+            )
         raise RuntimeError("Windows 未接受完整的键盘输入，已停止上屏")
 
 

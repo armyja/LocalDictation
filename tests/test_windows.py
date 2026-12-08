@@ -103,6 +103,13 @@ class WindowsTests(unittest.TestCase):
             self.assertEqual(count, 1)
             self.assertEqual(c.cast(release, c.POINTER(win32._Input)).contents.key.flags, 2)
 
+    def test_zero_sendinput_to_higher_integrity_target_reports_uipi(self):
+        with patch.object(win32.user32, "SendInput", return_value=0), \
+             patch.object(win32.user32, "GetAsyncKeyState", return_value=0), \
+             patch.object(win32, "_target_is_higher_integrity", return_value=True):
+            with self.assertRaisesRegex(win32.UIPIBlocked, "管理员权限"):
+                win32.send_typing_delta(0, "测试", lambda: True)
+
     def test_ctrl_mouse_and_manual_input_hooks(self):
         events = []
         callbacks = {}

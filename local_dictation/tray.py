@@ -109,16 +109,21 @@ class TrayIcon:
             self.data.icon = self.listening_icon if listening else self.idle_icon
         _notify(1, c.byref(self.data))  # NIM_MODIFY
 
-    def menu(self, status):
+    def menu(self, status, *, elevated=False):
         menu = user32.CreatePopupMenu()
         if not menu:
             return None
-        entries = {1: "设置", 2: "退出 LocalDictation"}
+        entries = {
+            1: "设置",
+            2: "管理员模式已启用（退出后正常启动）" if elevated else "以管理员身份重新启动",
+            3: "退出 LocalDictation",
+        }
         try:
             user32.AppendMenuW(menu, 0x0001, 0, status[:100])  # disabled status line
             user32.AppendMenuW(menu, 0x0800, 0, None)
             for number, label in entries.items():
-                user32.AppendMenuW(menu, 0, number, label)
+                flags = 0x0003 if elevated and number == 2 else 0  # MF_GRAYED | MF_DISABLED
+                user32.AppendMenuW(menu, flags, number, label)
             point = w.POINT()
             user32.GetCursorPos(c.byref(point))
             user32.SetForegroundWindow(self.window)
@@ -126,6 +131,17 @@ class TrayIcon:
         finally:
             user32.PostMessageW(self.window, 0, 0, 0)  # WM_NULL lets the menu dismiss normally.
             user32.DestroyMenu(menu)
+
+    def notify(self, title, message):
+        previous_flags = self.data.flags
+        try:
+            self.data.title = title[:63]
+            self.data.info = message[:255]
+            self.data.info_flags = 1  # NIIF_INFO
+            self.data.flags = previous_flags | 0x10  # NIF_INFO
+            _notify(1, c.byref(self.data))  # NIM_MODIFY
+        finally:
+            self.data.flags = previous_flags
 
     def close(self):
         if self.window:
