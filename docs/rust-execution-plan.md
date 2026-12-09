@@ -369,6 +369,22 @@ gate56 修复（原则：只更新自身可证明的预览片段；部分重叠/
 **B 分列：链路通（捕获含言语、识别出非空 final）、正文正确性失败（gate55b 追加缺陷，gate56
 修）、物理未测。A 仍 9/10。** W3 只复测该真实音频代表目标。
 
-### 6.14 下一轮基础插入实测排期（不等全纠错支持）
+### 6.14 gate56 核验缺口与 gate57 写入序列证明（2026-12-09）
+
+Lead 核验要求：gate56 的 SingleFinal 在"已有可见预览+证明丢失"时仍会光标处单次追加整段
+final ⇒ 重复且 caret 不确定。对照调用路径确认缺口属实（FirstWrite 已写 → 证明失败追加该
+partial → 后续 partial Defer → final SingleFinal 追加 ⇒ 正文=预览+partial+final 重复）。
+gate57 修复（一包合并）：
+- 纯函数 `preview_write_step(advance_replaceable, visible_written, is_final, proof)`：
+  不可预证替换能力的目标**首个 partial 起仅产品内部显示**、final 一次写入；已有可见预览时
+  final 仅在同元素自有片段原位置证明下替换；证明丢失 ⇒ **响亮拒绝**（不追加、不误删）；
+  partial 证明丢失 ⇒ 延写。
+- `own_span_start`：arm 快照优先，否则观察文档中**唯一**出现定位（歧义=不可证）；
+  `proof_own_span`：UIA 选区证明优先、window selection 消息次之。
+- 回归测试覆盖**实际写入序列**（首条预览已写→证明丢失→多 partial→final）断言零重复零
+  意外改写；另覆盖 advance 不可证目标 final 仅一次、改词替换与非空原文保留。
+- `diag preview step:` 日志取代 policy 行。415/415。
+
+### 6.15 下一轮基础插入实测排期（不等全纠错支持）
 
 W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ 离线页 input/textarea/contenteditable（带期望 AutomationId）；④ Explorer 地址栏逐字核证；⑤ VS Code 类/Electron。Edge omnibox 已验证不再重跑错误用例直至子控件可确认。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。

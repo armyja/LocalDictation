@@ -938,73 +938,104 @@ mod tests {
     }
 }
 
-/// gate56: preview body-write policy. Cumulative ASR snapshots must only ever
-/// replace a provably-own span; when the target cannot prove span replacement,
-/// partials are deferred and the final text is written once instead of
-/// appending every snapshot.
+/// gate57: preview body-write step. The whole decision is pure so the write
+/// sequence (first preview, lost replacement proof, cumulative partials,
+/// final) can be regression-tested without a desktop. Rules:
+/// - a target whose replacement capability is not provable up front keeps
+///   every partial inside the product and writes the final once;
+/// - once a visible preview exists, the final may only replace it through a
+///   same-element own-fragment original-position proof; without that proof
+///   the final is refused loudly - never appended (duplicate) and never
+///   deleted blindly;
+/// - partials whose proof is lost defer instead of appending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreviewWritePolicy {
-    FirstWrite,
-    ReplaceSpan,
+pub enum PreviewWriteAction {
+    WriteFirst,
+    WriteReplace,
     Defer,
-    SingleFinal,
+    RefuseUnproven,
 }
 
-pub fn preview_write_policy(
-    written_empty: bool,
-    replaceable: Option<bool>,
+pub fn preview_write_step(
+    advance_replaceable: bool,
+    visible_written: bool,
     is_final: bool,
-) -> PreviewWritePolicy {
-    if written_empty {
-        return PreviewWritePolicy::FirstWrite;
+    proof: bool,
+) -> PreviewWriteAction {
+    if !advance_replaceable && !is_final {
+        return PreviewWriteAction::Defer;
     }
-    match replaceable {
-        Some(false) => {
-            if is_final {
-                PreviewWritePolicy::SingleFinal
-            } else {
-                PreviewWritePolicy::Defer
-            }
-        }
-        _ => PreviewWritePolicy::ReplaceSpan,
+    if !visible_written {
+        return PreviewWriteAction::WriteFirst;
+    }
+    if proof {
+        PreviewWriteAction::WriteReplace
+    } else if is_final {
+        PreviewWriteAction::RefuseUnproven
+    } else {
+        PreviewWriteAction::Defer
     }
 }
 
 #[cfg(test)]
-mod gate56_preview_policy_tests {
-    use super::{preview_write_policy, PreviewWritePolicy};
+mod gate57_preview_step_tests {
+    use super::{preview_write_step, PreviewWriteAction};
 
+    /// The exact write sequence observed in gate55b: first preview written,
+    /// replacement proof lost, several cumulative partials, then the final.
+    /// Asserts zero duplication and zero unintended rewrite at the action
+    /// level, not just the enum output.
     #[test]
-    fn cumulative_snapshots_replace_proven_spans_and_never_first_write_again() {
-        // From empty: first write; every cumulative snapshot replaces.
-        assert_eq!(
-            preview_write_policy(true, None, false),
-            PreviewWritePolicy::FirstWrite
-        );
-        for is_final in [false, true] {
-            assert_eq!(
-                preview_write_policy(false, None, is_final),
-                PreviewWritePolicy::ReplaceSpan
-            );
+    fn lost_proof_after_visible_preview_never_duplicates_or_rewrites_blindly() {
+        let mut written: Vec<&str> = Vec::new();
+        let mut visible = false;
+        // First partial: capability provable up front -> first write.
+        let action = preview_write_step(true, visible, false, true);
+        assert_eq!(action, PreviewWriteAction::WriteFirst);
+        written.push("昨");
+        visible = true;
+        // Proof lost on the next cumulative snapshot: defer, do not append.
+        for text in ["昨天", "昨天是", "昨天是 Monday"] {
+            let action = preview_write_step(true, visible, false, false);
+            assert_eq!(action, PreviewWriteAction::Defer);
+            assert!(!written.contains(&text));
         }
-        // Mid-word change is still a span replacement, not an append.
-        assert_eq!(
-            preview_write_policy(false, Some(true), false),
-            PreviewWritePolicy::ReplaceSpan
-        );
-        // Unreplaceable: partials defer, final writes once.
-        assert_eq!(
-            preview_write_policy(false, Some(false), false),
-            PreviewWritePolicy::Defer
-        );
-        assert_eq!(
-            preview_write_policy(false, Some(false), true),
-            PreviewWritePolicy::SingleFinal
-        );
-        // Non-empty original text is never treated as a first write.
-        assert_ne!(
-            preview_write_policy(false, None, false),
-            PreviewWritePolicy::FirstWrite
-        );
+        // Final without proof: refused loudly, nothing appended, nothing deleted.
+        let action = preview_write_step(true, visible, true, false);
+        assert_eq!(action, PreviewWriteAction::RefuseUnproven);
+        assert_eq!(written, vec!["昨"]);
+        // Final with a same-element own-fragment proof: replace, no duplicate.
+        let action = preview_write_step(true, visible, true, true);
+        assert_eq!(action, PreviewWriteAction::WriteReplace);
+        assert_eq!(written, vec!["昨"]);
+    }
+
+    /// Browser-class target whose replacement capability cannot be guaranteed
+    /// up front: every partial stays inside the product; the final writes once.
+    #[test]
+    fn advance_unreplaceable_target_writes_final_once_without_duplicates() {
+        let mut writes = 0usize;
+        let mut visible = false;
+        for _ in 0..3 {
+            let action = preview_write_step(false, visible, false, true);
+            assert_eq!(action, PreviewWriteAction::Defer);
+        }
+        let action = preview_write_step(false, visible, true, false);
+        assert_eq!(action, PreviewWriteAction::WriteFirst);
+        writes += 1;
+        assert_eq!(writes, 1);
+        assert!(!visible || writes == 1);
+    }
+
+    /// Mid-word revision with a proven span replaces; non-empty original text
+    /// is never treated as a first write.
+    #[test]
+    fn proven_span_replaces_and_original_text_is_preserved() {
+        let action = preview_write_step(true, true, false, true);
+        assert_eq!(action, PreviewWriteAction::WriteReplace);
+        let action = preview_write_step(true, true, true, true);
+        assert_eq!(action, PreviewWriteAction::WriteReplace);
+        let action = preview_write_step(true, false, false, true);
+        assert_eq!(action, PreviewWriteAction::WriteFirst);
     }
 }

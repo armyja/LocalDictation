@@ -453,9 +453,10 @@ pub struct KeyboardTarget {
     /// at arm time, while the target still holds focus. Every later read,
     /// selection and write resolves through this identity.
     element_identity: Option<crate::uia_metadata::ElementIdentity>,
-    /// gate56: set when a span replacement could not be proven for this
-    /// target; partials then defer and the final text is written once.
-    preview_unreplaceable: bool,
+    /// gate57: whether the target's replacement capability is provable up
+    /// front (window selection messages or a pinned UIA TextPattern). When
+    /// false, every partial stays inside the product and the final writes once.
+    advance_replaceable: bool,
 }
 
 impl KeyboardTarget {
@@ -470,6 +471,7 @@ impl KeyboardTarget {
             Err(_) => (false, None),
         };
         let text_pattern = crate::uia_metadata::observe_text_pattern();
+        let advance_replaceable = document_readable || text_pattern.is_some();
         let uia_selection = text_pattern
             .as_ref()
             .and_then(|observation| observation.selection_text.clone());
@@ -536,7 +538,7 @@ impl KeyboardTarget {
             identity,
             uia_selection,
             element_identity,
-            preview_unreplaceable: false,
+            advance_replaceable,
         })
     }
 
@@ -633,41 +635,25 @@ impl KeyboardTarget {
         if replacement.is_empty() && self.written.is_empty() {
             return Ok(());
         }
-        // gate56: cumulative-snapshot policy. An unreplaceable target defers
-        // partials and writes the final once; a proven span always replaces.
-        let policy = ld_core::text_commit_plan::preview_write_policy(
-            self.written.is_empty(),
-            if self.preview_unreplaceable {
-                Some(false)
-            } else {
-                None
-            },
+        // gate57: step decision over the actual write sequence. A visible
+        // preview may only be replaced through a same-element own-fragment
+        // original-position proof; without it the final is refused loudly -
+        // never appended (duplicate) and never deleted blindly.
+        let step = ld_core::text_commit_plan::preview_write_step(
+            self.advance_replaceable,
+            !self.written.is_empty(),
             is_final,
+            self.proof_own_span(),
         );
-        crate::app::note(&format!("diag preview policy: {policy:?}"));
-        match policy {
-            ld_core::text_commit_plan::PreviewWritePolicy::Defer => {
+        crate::app::note(&format!("diag preview step: {step:?}"));
+        match step {
+            ld_core::text_commit_plan::PreviewWriteAction::Defer => {
                 crate::app::note("diag preview deferred: span unproven, waiting for final");
                 return Ok(());
             }
-            ld_core::text_commit_plan::PreviewWritePolicy::SingleFinal => {
-                if let Some(start) = self.written_start {
-                    let end = start + self.written.len();
-                    if let Some(selected) =
-                        crate::uia_metadata::select_document_span(self.target.focus, start, end)
-                    {
-                        if selected == String::from_utf16_lossy(&self.written) {
-                            // Proven span: single final write replaces it.
-                            self.write_with_delete(session_id, replacement, true)?;
-                            return Ok(());
-                        }
-                    }
-                }
-                // Already written and unconfirmable: one final append, never
-                // a whole-document rewrite.
-                crate::app::note("diag final single write: span unproven, appended once");
-                self.write_with_delete(session_id, replacement, false)?;
-                return Ok(());
+            ld_core::text_commit_plan::PreviewWriteAction::RefuseUnproven => {
+                crate::app::note("diag final refused: preview written and span unproven");
+                return Err("已写入预览且替换证明丢失，final 未追加也未误删".to_string());
             }
             _ => {}
         }
@@ -757,13 +743,54 @@ impl KeyboardTarget {
                             }
                         }
                     }
-                    if !delete {
-                        self.preview_unreplaceable = true;
-                    }
                 }
             }
         }
         self.write_with_delete(session_id, replacement, delete)
+    }
+
+    /// gate57: start offset of this session's own written fragment: the
+    /// arm-time snapshot when available, otherwise a unique occurrence of the
+    /// fragment in the observed document (ambiguous occurrence = unproven).
+    fn own_span_start(&self) -> Option<usize> {
+        if let Some(start) = self.written_start {
+            return Some(start);
+        }
+        let document = crate::uia_metadata::observe_document_text(self.target.focus)?;
+        let fragment = String::from_utf16_lossy(&self.written);
+        let first = document.find(fragment.as_str())?;
+        if document[first + fragment.len()..].contains(fragment.as_str()) {
+            return None;
+        }
+        Some(first)
+    }
+
+    /// gate57: same-element own-fragment original-position proof used by the
+    /// preview write step. UIA TextPattern selection first, window selection
+    /// messages second; anything unproven is false.
+    fn proof_own_span(&self) -> bool {
+        if self.written.is_empty() {
+            return true;
+        }
+        let Some(start) = self.own_span_start() else {
+            return false;
+        };
+        let end = start + self.written.len();
+        if let Some(selected) =
+            crate::uia_metadata::select_document_span(self.target.focus, start, end)
+        {
+            if selected == String::from_utf16_lossy(&self.written) {
+                return true;
+            }
+        }
+        if self.document_readable {
+            if let Ok((selected, os, oe)) = snapshot_bounded(self.target.focus) {
+                if selected == self.written && os == start && oe == end {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// gate56: shared injection tail (guard, SendInput, watchdog, confirm).
