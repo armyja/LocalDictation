@@ -251,6 +251,30 @@ pub fn fixture_apply_decision(pending: Option<&FixturePendingApply>) -> FixtureA
     }
 }
 
+/// gate63: terminal outcome of one deterministic fixture-apply attempt.
+/// `Forward` carries the exact request line already injected into the bar
+/// session channel (identical to a UI click's line); refusals carry no
+/// line. `name()` is the text-free log tag - never log the line itself
+/// from the outcome in production diagnostics beyond its fixed fields.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FixtureApplyOutcome {
+    Forward(String),
+    RefuseNoActiveFixture,
+    RefuseNoPresetCandidate,
+    RefuseExpired,
+}
+
+impl FixtureApplyOutcome {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Forward(_) => "send_preset_apply",
+            Self::RefuseNoActiveFixture => "refuse_no_active_fixture",
+            Self::RefuseNoPresetCandidate => "refuse_no_preset_candidate",
+            Self::RefuseExpired => "refuse_expired",
+        }
+    }
+}
+
 /// The `init` payload the main process writes to the correction bar's stdin.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CorrectionInit {

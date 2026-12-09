@@ -119,26 +119,9 @@ pub(crate) mod app {
         started_at: Instant,
     }
 
-    /// gate61: injection channel back into one correction-bar session
-    /// thread, plus its liveness flag (cleared when the bar process's
-    /// stdout reaches EOF). The deterministic fixture apply sends through
-    /// the same channel the bar's own stdout lines arrive on, so the
-    /// request takes the identical parse/apply/reply chain as a UI click.
-    struct CorrInjectChannel {
-        inject_tx: std::sync::mpsc::Sender<String>,
-        alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    /// gate61: the one pending synthetic-fixture correction the Debug-only
-    /// deterministic apply may act on. Registered only by the
-    /// `--test-corr-fixture` offer path; real ASR offers never register.
-    /// Consumed on every terminal outcome (sent, refused, expired), so
-    /// duplicate or post-close requests are refused.
-    struct PendingFixtureApply {
-        view: ld_core::correction_protocol::FixturePendingApply,
-        inject_tx: std::sync::mpsc::Sender<String>,
-        alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    }
+    // gate63: CorrInjectChannel / PendingFixtureApply / CorrFixtureApplyState
+    // live in crate::input (lib) so the cross-round state is unit-testable;
+    // the resident loop below owns one CorrFixtureApplyState.
 
     impl LiveSession {
         fn target_ids(&self) -> (isize, isize) {
@@ -522,6 +505,15 @@ pub(crate) mod app {
         let mut ready = false;
         let mut machine = HoldHotkeyMachine::new();
         let mut session: Option<LiveSession> = None;
+        // gate63: fixture session counter and deterministic-apply pending
+        // state live OUTSIDE the per-round pump iteration. Declaring the
+        // pending entry inside the iteration (gate61 layout) dropped the
+        // registration between pump batches, so a `--test-corr-apply`
+        // arriving rounds later always refused as no-active-fixture
+        // (gate62 W3 round). The counter had the same per-round reset:
+        // fixture session ids restarted at 1 every round.
+        let mut corr_session_counter: u64 = 0;
+        let mut pending_fixture_apply = crate::input::CorrFixtureApplyState::new();
         let mut capture: Option<Capture> = None;
         let mut settings_launcher: Option<mpsc::SyncSender<()>> = None;
         let mut settings_launch_gate = SettingsLaunchGate::default();
@@ -784,11 +776,18 @@ pub(crate) mod app {
                                     // when the finalized text ends with a
                                     // high-confidence near-homophone span.
                                     if !text.is_empty() {
-                                        offer_post_final_correction(
+                                        // gate63: a real correction offer supersedes any
+                                        // pending synthetic-fixture registration.
+                                        if offer_post_final_correction(
                                             session.as_mut().expect("live session"),
                                             &text,
                                             &settings_path,
-                                        );
+                                        )
+                                        .is_some()
+                                        {
+                                            pending_fixture_apply.clear();
+                                            note("diag corr fixture apply: pending invalidated by real correction offer");
+                                        }
                                     }
                                     if worker_sender
                                         .send(WorkerCommand::FinalAccepted {
@@ -860,12 +859,10 @@ pub(crate) mod app {
                 }
             }
 
-            // Session ids for the Debug-only correction-fixture entry; kept
-            // out of HoldHotkeyMachine so physical ids stay untouched.
-            let mut corr_session_counter: u64 = 0;
-            // gate61: the pending synthetic fixture correction the
-            // deterministic `--test-corr-apply` may act on (consumed once).
-            let mut pending_fixture_apply: Option<PendingFixtureApply> = None;
+            // gate63: corr_session_counter and pending_fixture_apply are
+            // owned outside this per-round iteration (see declaration by
+            // `session` above) so fixture registrations survive across
+            // pump batches.
             while let Ok(event) = hotkey_events.try_recv() {
                 note(&format!("diag loop recv {event:?}"));
                 if let HotkeyEvent::CorrFixture(expected_pid, expected_class, expected_focus_id) =
@@ -1424,7 +1421,7 @@ pub(crate) mod app {
         live: &mut LiveSession,
         text: &str,
         settings_path: &Path,
-    ) -> Option<PendingFixtureApply> {
+    ) -> Option<crate::input::PendingFixtureApply> {
         let profile = match load_runtime_profile(settings_path) {
             Ok(profile) => profile,
             Err(_) => return None,
@@ -1485,7 +1482,7 @@ pub(crate) mod app {
         ));
         // gate61: only the fixture offer path registers this as pending;
         // real ASR callers discard the return value.
-        Some(PendingFixtureApply {
+        Some(crate::input::PendingFixtureApply {
             view: ld_core::correction_protocol::FixturePendingApply {
                 wrong: suggestion.wrong.clone(),
                 preset_right: suggestion.candidates.first().cloned(),
@@ -1582,50 +1579,29 @@ pub(crate) mod app {
     /// Every outcome consumes the pending entry: a duplicate request or a
     /// request after the bar session ended is refused loudly.
     fn run_corr_apply_fixture(
-        pending: &mut Option<PendingFixtureApply>,
+        state: &mut crate::input::CorrFixtureApplyState,
         window: &mut NativeWindow,
     ) {
-        use ld_core::correction_protocol::FixtureApplyDecision;
-        let decision =
-            ld_core::correction_protocol::fixture_apply_decision(pending.as_ref().map(|p| &p.view));
+        use ld_core::correction_protocol::FixtureApplyOutcome;
+        let outcome = state.take_apply_line();
         note(&format!(
-            "diag corr fixture apply: received decision={decision:?}"
+            "diag corr fixture apply: received outcome={}",
+            outcome.name()
         ));
-        match decision {
-            FixtureApplyDecision::SendPresetApply => {
-                let p = pending.take().expect("SendPresetApply implies pending");
-                if !p.alive.load(std::sync::atomic::Ordering::SeqCst) {
-                    note_error("diag corr fixture apply: refused expired (bar session ended)");
-                    window.set_status("纠错夹具 Apply 拒绝 · 纠错条会话已结束（过期请求）", false);
-                    return;
-                }
-                let right = p.view.preset_right.as_deref().unwrap_or_default();
-                let line = ld_core::correction_protocol::format_request(
-                    "apply",
-                    &p.view.wrong,
-                    right,
-                    false,
-                );
-                match p.inject_tx.send(line) {
-                    Ok(()) => {
-                        note("diag corr fixture apply: forwarded preset apply remember=false");
-                        window.set_status("纠错夹具确定性 Apply 已转发（仅应用）", false);
-                    }
-                    Err(_) => {
-                        note_error("diag corr fixture apply: refused expired (channel closed)");
-                        window.set_status(
-                            "纠错夹具 Apply 拒绝 · 纠错条会话已结束（过期请求）",
-                            false,
-                        );
-                    }
-                }
+        match outcome {
+            FixtureApplyOutcome::Forward(_) => {
+                note("diag corr fixture apply: forwarded preset apply remember=false");
+                window.set_status("纠错夹具确定性 Apply 已转发（仅应用）", false);
             }
-            FixtureApplyDecision::RefuseNoActiveFixture => {
+            FixtureApplyOutcome::RefuseExpired => {
+                note_error("diag corr fixture apply: refused expired (bar session ended)");
+                window.set_status("纠错夹具 Apply 拒绝 · 纠错条会话已结束（过期请求）", false);
+            }
+            FixtureApplyOutcome::RefuseNoActiveFixture => {
                 note_error("diag corr fixture apply: refused no active fixture");
                 window.set_status("纠错夹具 Apply 拒绝 · 无活动纠错夹具", false);
             }
-            FixtureApplyDecision::RefuseNoPresetCandidate => {
-                *pending = None;
+            FixtureApplyOutcome::RefuseNoPresetCandidate => {
                 note_error("diag corr fixture apply: refused no preset candidate");
                 window.set_status("纠错夹具 Apply 拒绝 · 无预置候选", false);
             }
@@ -1640,7 +1616,7 @@ pub(crate) mod app {
         expected_pid: Option<u32>,
         expected_class: Option<String>,
         expected_focus_id: Option<String>,
-        pending_fixture: &mut Option<PendingFixtureApply>,
+        pending_fixture: &mut crate::input::CorrFixtureApplyState,
         offer_correction: bool,
     ) {
         if session.is_some() {
@@ -1649,6 +1625,10 @@ pub(crate) mod app {
             window.notify("纠错夹具未注入", "上一会话尚未结束，请先完成或取消");
             return;
         }
+        // gate63: a new fixture run supersedes any earlier pending entry,
+        // even if this run then fails preflight - the old registration
+        // must not remain actionable across fixture runs.
+        pending_fixture.clear();
         // gate35: intended-target preflight before any SendInput. The
         // intended target must be confirmable: foreground zero or a pid/class
         // mismatch stops the fixture loudly instead of typing the test string
@@ -1770,7 +1750,7 @@ pub(crate) mod app {
         if offer_correction {
             if let Some(registered) = offer_post_final_correction(&mut live, text, settings_path) {
                 note("diag corr fixture: pending preset apply registered");
-                *pending_fixture = Some(registered);
+                pending_fixture.register(registered);
             }
             *session = None;
             window.set_status("待命 · 纠错夹具已注入（仅验证纠错管线，非 ASR）", false);
@@ -1793,7 +1773,7 @@ pub(crate) mod app {
         end: usize,
         expected_wrong: String,
         apply_state: Option<crate::input::KeyboardApplyState>,
-    ) -> Option<CorrInjectChannel> {
+    ) -> Option<crate::input::CorrInjectChannel> {
         use std::io::{BufRead, Write};
         use std::process::{Command, Stdio};
 
@@ -2012,7 +1992,7 @@ pub(crate) mod app {
             thread_alive.store(false, std::sync::atomic::Ordering::SeqCst);
             let _ = child.wait();
         });
-        Some(CorrInjectChannel {
+        Some(crate::input::CorrInjectChannel {
             inject_tx: line_tx,
             alive,
         })
