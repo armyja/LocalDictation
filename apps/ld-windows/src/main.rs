@@ -1443,33 +1443,51 @@ pub(crate) mod app {
                             &right,
                             &expected_wrong,
                         );
+                        // Python `personalization.remember` raises when
+                        // personal learning is paused; mirror that as an
+                        // error reply instead of a silent skip.
+                        let learning_on = profile
+                            .as_ref()
+                            .is_some_and(|profile| profile.learning_enabled());
                         let remembered = if remember {
-                            db.confirm(&wrong, &right, "", "manual", "", &wrong, &right)
-                                .is_ok()
+                            if learning_on {
+                                db.confirm(&wrong, &right, "", "manual", "", &wrong, &right)
+                                    .is_ok()
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         };
-                        let error = match (&applied, remembered) {
-                            (Ok(()), true) => {
+                        let remember_paused = remember && !learning_on;
+                        let error = match (&applied, remembered, remember_paused) {
+                            (Ok(()), true, _) => {
                                 ld_core::correction_protocol::apply_result_status(true, true)
                                     .to_string()
                             }
-                            (Ok(()), false) => {
+                            (Ok(()), _, true) => "本地学习已暂停，未写入个人词库".to_string(),
+                            (Ok(()), false, false) => {
                                 ld_core::correction_protocol::apply_result_status(true, false)
                                     .to_string()
                             }
-                            (Err(error), _) => error.clone(),
-                            (Ok(()), _) => String::new(),
+                            (Err(error), _, _) => error.clone(),
+                            (Ok(()), _, _) => String::new(),
                         };
                         serde_json::json!({"action": "apply_result", "error": error, "close": true})
                             .to_string()
                     }
                     CorrectionRequest::RememberOnly { wrong, right } => {
-                        let error =
+                        let learning_on = profile
+                            .as_ref()
+                            .is_some_and(|profile| profile.learning_enabled());
+                        let error = if learning_on {
                             match db.confirm(&wrong, &right, "", "manual", "", &wrong, &right) {
                                 Ok(()) => String::new(),
                                 Err(error) => error.to_string(),
-                            };
+                            }
+                        } else {
+                            "本地学习已暂停，未写入个人词库".to_string()
+                        };
                         serde_json::json!({"action": "apply_result", "error": error, "close": true})
                             .to_string()
                     }
