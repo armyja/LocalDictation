@@ -336,6 +336,19 @@ worker 44100Hz 双声道 1920 packets；capture closed samples=308992；session 
 - Windows 交付文档随包说明：包内 README.txt + SHA256SUMS + Team 侧 DELIVERY 清单钉 HEAD/SHA；
   docs 不随包，按 DELIVERY 的 head 在仓库 checkout `docs/` 对应读取（ld-package.ps1 README 增说明）。
 
-### 6.12 下一轮基础插入实测排期（不等全纠错支持）
+### 6.12 gate55 W3 终态与 B 路线 V 第二轮排期（2026-12-09）
+
+gate55：独立 WinMM VB-CABLE 波形验证完整（g55-cable-loopback.wav SHA
+`E31D731145C815D616250F65DC0286B10EA4483DC64C56D37313BB20816FD3C9`，源/捕获 RMS
+1642.82/1619 ⇒ 虚拟声卡路由本身完整）；产品未开录：短名 `CABLE Output` 精确匹配失败
+（真实设备名非该短名）且正式 start 瞬间终端抢前台。**B 仍无正文证据**；两端默认 GUID
+仍对应 VB-CABLE，路由未改，零实例。
+排期（沿用现有 gate55 包，不为该失败新构建、不改包含匹配、保持精确选端）：
+1. 先只读取得 cpal 默认输入设备的**完整精确名**（loopback.log/设备枚举旁证），
+   以完整名设 `LD_CAPTURE_DEVICE`；或沿用已核默认端点并记录产品实际端点行对照。
+2. 播放器准备在先（READY 后再发 start），发 start 瞬间核目标焦点未被终端抢占。
+3. 若下一轮仍有明确产品缺口再集中处理（一轮一缺口）。
+
+### 6.13 下一轮基础插入实测排期（不等全纠错支持）
 
 W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ 离线页 input/textarea/contenteditable（带期望 AutomationId）；④ Explorer 地址栏逐字核证；⑤ VS Code 类/Electron。Edge omnibox 已验证不再重跑错误用例直至子控件可确认。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。
