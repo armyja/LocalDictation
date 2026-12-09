@@ -24,6 +24,7 @@ pub const TEST_RECORDING_STOP_FLAG: &str = "--test-recording-stop";
 /// Debug-only without touching release behaviour.
 pub const TEST_CORR_FIXTURE_FLAG: &str = "--test-corr-fixture";
 pub const TEST_INSERT_FIXTURE_FLAG: &str = "--test-insert-fixture";
+pub const TEST_INSERT_DRY_FLAG: &str = "--test-insert-dry";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlCommand {
@@ -33,6 +34,9 @@ pub enum ControlCommand {
     /// gate52: insert-only synthetic entry - same normal commit and preflight
     /// path, no correction bar, no seeding.
     InsertFixture,
+    /// gate54: dry verification - runs the full preflight and child-focus
+    /// verdicts without writing anything, for guardrail checks.
+    InsertDry,
 }
 
 impl ControlCommand {
@@ -42,6 +46,7 @@ impl ControlCommand {
             Self::Stop => "stop",
             Self::CorrFixture => "corr",
             Self::InsertFixture => "insert",
+            Self::InsertDry => "dry",
         }
     }
 }
@@ -51,6 +56,40 @@ impl ControlCommand {
 /// gate35: the fixture's intended-target expectation, parsed from the
 /// remaining control args (`--test-target-class=<class>`,
 /// `--test-target-pid=<pid>`). Names and numbers only.
+/// gate54: strict expectation parse for commands that carry expectations.
+/// An explicitly provided restriction with a missing or invalid value errors
+/// instead of degrading to "no expectation" injection.
+pub fn parse_test_target_expectation_strict(
+    remaining: &[String],
+) -> Result<(Option<String>, Option<u32>, Option<String>, bool), String> {
+    let mut class = None;
+    let mut pid = None;
+    let mut focus_id = None;
+    let mut any = false;
+    for arg in remaining {
+        if let Some(value) = arg.strip_prefix("--test-target-class=") {
+            any = true;
+            if value.is_empty() {
+                return Err("期望类名为空：--test-target-class= 需非空值".to_string());
+            }
+            class = Some(value.to_string());
+        } else if let Some(value) = arg.strip_prefix("--test-target-pid=") {
+            any = true;
+            match value.parse::<u32>() {
+                Ok(parsed) => pid = Some(parsed),
+                Err(_) => return Err(format!("期望 PID 无效：{value}")),
+            }
+        } else if let Some(value) = arg.strip_prefix("--test-fixture-focus-id=") {
+            any = true;
+            if value.is_empty() {
+                return Err("期望子控件 ID 为空：--test-fixture-focus-id= 需非空值".to_string());
+            }
+            focus_id = Some(value.to_string());
+        }
+    }
+    Ok((class, pid, focus_id, any))
+}
+
 pub fn parse_test_target_expectation(
     remaining: &[String],
 ) -> (Option<String>, Option<u32>, Option<String>) {
@@ -92,6 +131,10 @@ pub fn split_control_command(
             }
             None if arg == TEST_INSERT_FIXTURE_FLAG => {
                 command = Some(ControlCommand::InsertFixture);
+                true
+            }
+            None if arg == TEST_INSERT_DRY_FLAG => {
+                command = Some(ControlCommand::InsertDry);
                 true
             }
             _ => false,

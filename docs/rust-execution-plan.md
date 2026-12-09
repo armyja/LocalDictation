@@ -268,6 +268,23 @@ handle_root_match=false subtree_match=false automation_id_present=true control_t
 不当内容确认；VS Code 空白临时文件被 Release Notes 抢占未发输入；Electron 无独立实例；
 A 仍 3/10。harness 增 `--single-line` 可选模式（默认多行保留）。
 
-### 6.7 下一轮基础插入实测排期（不等全纠错支持）
+### 6.7 gate53 W3 实测登记与 gate54 护栏端到端（2026-12-09）
+
+A=7/10 有正文证据：Edge 离线网页 input/textarea/contenteditable 各正确写入且其它字段/
+omnibox 未被污染；单行 Edit 正确；原 3 项仍在。本轮证明实际插入与 UIA 向上归属
+（subtree_match=true），但**没有证明 fixture 子控件安全门**：显式传 CLI pid/class/id，
+服务端却 recv InsertFixture(None,None,None)，child expected_present=false verdict=Skip。
+源码缺陷：客户端期望仅在 `CorrFixture` 分支构造且 `send_over` 仅对 CorrFixture 序列化，
+InsertFixture 两路皆丢。gate54 修复：三种期望命令统一构造+`wire_payload` 统一序列化；
+服务端 `parse_wire_line` 统一解析，格式错误响亮拒绝而非丢期望继续；
+`parse_test_target_expectation_strict` 对显式提供的限制缺值/无效报错退出（不退化为无期望注入）；
+新增 `--test-insert-dry`（wire `dry`）只读预检命令（完整 preflight+子焦点判定，不写入）；
+端到端测试覆盖 CLI 参数→严格解析→wire→服务端解析→preflight 判定：正确 id 放行、
+错误 id 拒绝、字段丢失显式 Skip、格式错误报错。
+**DELIVERY 清单为 Team 侧 ZIP 旁车文件**（`LocalDictation-<gate>.DELIVERY.txt`，与 ZIP 同目录），
+不在 staging 内；验收说明以此为准。VS Code 隔离新窗仍停 Welcome/Chat 未发输入；
+独立 Electron 与 Explorer 仍无正文证据；A=7/10。
+
+### 6.8 下一轮基础插入实测排期（不等全纠错支持）
 
 W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ 离线页 input/textarea/contenteditable（带期望 AutomationId）；④ Explorer 地址栏逐字核证；⑤ VS Code 类/Electron。Edge omnibox 已验证不再重跑错误用例直至子控件可确认。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。

@@ -295,11 +295,20 @@ pub(crate) mod app {
                     .parent()
                     .unwrap_or(std::path::Path::new(".")),
             );
+            // gate54: every expectation-carrying command serializes its
+            // expectation; an explicitly provided restriction with a missing
+            // or invalid value errors instead of degrading to none.
             let expectation = match command {
-                ld_windows::control::ControlCommand::CorrFixture => {
-                    let (class, pid, focus_id) =
-                        ld_windows::control::parse_test_target_expectation(&ignored);
-                    Some((pid, class, focus_id))
+                ld_windows::control::ControlCommand::CorrFixture
+                | ld_windows::control::ControlCommand::InsertFixture
+                | ld_windows::control::ControlCommand::InsertDry => {
+                    match ld_windows::control::parse_test_target_expectation_strict(&ignored) {
+                        Ok((class, pid, focus_id, _)) => Some((pid, class, focus_id)),
+                        Err(message) => {
+                            eprintln!("{message}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
                 _ => None,
             };
@@ -847,6 +856,18 @@ pub(crate) mod app {
                         expected_class.clone(),
                         expected_focus_id.clone(),
                         true,
+                    );
+                    continue;
+                }
+                if let HotkeyEvent::InsertDry(expected_pid, expected_class, expected_focus_id) =
+                    &event
+                {
+                    // gate54: dry verification - full preflight, no write.
+                    run_insert_dry(
+                        &mut window,
+                        *expected_pid,
+                        expected_class.clone(),
+                        expected_focus_id.clone(),
                     );
                     continue;
                 }
@@ -1438,6 +1459,74 @@ pub(crate) mod app {
     /// Release builds never receive this event (the control channel itself is
     /// Debug-only), so release behaviour is unchanged.
     #[cfg(windows)]
+    /// gate54: dry verification entry - runs the intended-target preflight
+    /// and the child-focus verdicts without writing anything.
+    fn run_insert_dry(
+        window: &mut NativeWindow,
+        expected_pid: Option<u32>,
+        expected_class: Option<String>,
+        expected_focus_id: Option<String>,
+    ) {
+        let foreground = win32::foreground_window();
+        let observed_class = win32::window_class(foreground).ok();
+        let observed_pid = win32::window_process_id(foreground);
+        let preflight = ld_core::text_commit_plan::fixture_preflight_verdict(
+            expected_class.as_deref(),
+            expected_pid,
+            foreground == 0,
+            observed_class.as_deref(),
+            observed_pid,
+        );
+        note(&format!(
+            "diag insert dry preflight: foreground={} class_match={} pid_match={} verdict={:?}",
+            foreground != 0,
+            match (&expected_class, &observed_class) {
+                (Some(expected), Some(observed)) => expected == observed,
+                (None, _) => true,
+                _ => false,
+            },
+            match (expected_pid, observed_pid) {
+                (Some(expected), Some(observed)) => expected == observed,
+                (None, _) => true,
+                _ => false,
+            },
+            preflight
+        ));
+        if preflight != ld_core::text_commit_plan::FixturePreflight::Proceed {
+            note_error("diag insert dry: preflight stop");
+            window.set_status("只读预检 · 前台目标与期望不符或不可确认", false);
+            return;
+        }
+        let focused_identity = ld_windows::uia_metadata::focused_identity(foreground as isize);
+        note(&ld_windows::uia_metadata::format_focus_probe(
+            &focused_identity.probe,
+        ));
+        let child_verdict = ld_core::text_commit_plan::child_focus_verdict(
+            expected_focus_id.as_deref(),
+            focused_identity.automation_id.as_deref(),
+        );
+        note(&format!(
+            "diag insert dry child focus: expected_present={} actual_present={} verdict={:?}",
+            expected_focus_id.is_some(),
+            focused_identity.automation_id.is_some(),
+            child_verdict
+        ));
+        window.set_status(
+            match child_verdict {
+                ld_core::text_commit_plan::ChildFocusVerdict::Proceed => {
+                    "只读预检 · 目标与子控件焦点均与期望相符（未写入）"
+                }
+                ld_core::text_commit_plan::ChildFocusVerdict::Skip => {
+                    "只读预检 · 目标相符（无子控件期望）"
+                }
+                ld_core::text_commit_plan::ChildFocusVerdict::Mismatch => {
+                    "只读预检 · 子控件焦点与期望不符（未写入）"
+                }
+            },
+            false,
+        );
+    }
+
     fn run_corr_fixture(
         session: &mut Option<LiveSession>,
         settings_path: &Path,

@@ -35,6 +35,8 @@ pub enum HotkeyEvent {
     CorrFixture(Option<u32>, Option<String>, Option<String>),
     /// gate52: insert-only synthetic entry (pid/class/focus-id expectations).
     InsertFixture(Option<u32>, Option<String>, Option<String>),
+    /// gate54: dry verification entry (no write).
+    InsertDry(Option<u32>, Option<String>, Option<String>),
 }
 
 /// Actions the integration layer must carry out.
@@ -138,7 +140,9 @@ impl HoldHotkeyMachine {
             }
             // The fixture entry never enters the machine: it is intercepted
             // by the integration layer before `handle` is called.
-            HotkeyEvent::CorrFixture(..) | HotkeyEvent::InsertFixture(..) => None,
+            HotkeyEvent::CorrFixture(..)
+            | HotkeyEvent::InsertFixture(..)
+            | HotkeyEvent::InsertDry(..) => None,
         }
     }
 }

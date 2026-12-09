@@ -158,6 +158,73 @@ pub fn send_to_pipe(
     send_over(CONTROL_PIPE_NAME, command, expectation)
 }
 
+/// gate54: serialization shared by the client and the end-to-end tests.
+pub fn wire_payload(command: &ControlCommand, expectation: Option<&TargetExpectation>) -> String {
+    let mut line = String::from(command.as_text());
+    if let Some((pid, class, focus_id)) = expectation {
+        match pid {
+            Some(pid) => {
+                line.push(' ');
+                line.push_str(&pid.to_string());
+            }
+            None => line.push_str(" -"),
+        }
+        if let Some(class) = class {
+            line.push(' ');
+            line.push_str(class);
+        }
+        if let Some(focus_id) = focus_id {
+            line.push(' ');
+            line.push_str(focus_id);
+        }
+    }
+    line
+}
+
+/// gate54: server-side parse shared by the pipe server and the end-to-end
+/// tests. A malformed expectation line yields `None` so the server can refuse
+/// loudly instead of injecting with lost expectations.
+pub fn parse_wire_line(line: &str) -> Option<(ControlCommand, Option<TargetExpectation>)> {
+    let mut words = line.split_whitespace();
+    let command = match words.next()? {
+        "corr" => ControlCommand::CorrFixture,
+        "insert" => ControlCommand::InsertFixture,
+        "dry" => ControlCommand::InsertDry,
+        _ => return None,
+    };
+    let pid_token = words.next()?;
+    let pid = if pid_token == "-" {
+        None
+    } else {
+        Some(pid_token.parse::<u32>().ok()?)
+    };
+    let class = match words.next() {
+        None | Some("-") => None,
+        Some(value) => Some(value.to_string()),
+    };
+    let focus_id = match words.next() {
+        None | Some("-") => None,
+        Some(value) => Some(value.to_string()),
+    };
+    Some((command, Some((pid, class, focus_id))))
+}
+
+fn hotkey_event_for(
+    command: &ControlCommand,
+    expectation: Option<TargetExpectation>,
+) -> HotkeyEvent {
+    let (pid, class, focus_id) = match expectation {
+        Some(expectation) => expectation,
+        None => (None, None, None),
+    };
+    match command {
+        ControlCommand::CorrFixture => HotkeyEvent::CorrFixture(pid, class, focus_id),
+        ControlCommand::InsertFixture => HotkeyEvent::InsertFixture(pid, class, focus_id),
+        ControlCommand::InsertDry => HotkeyEvent::InsertDry(pid, class, focus_id),
+        _ => HotkeyEvent::TriggerDown,
+    }
+}
+
 /// Sends one command over `pipe_name` with a bounded connect retry.
 pub fn send_over(
     pipe_name: &str,
@@ -178,25 +245,7 @@ pub fn send_over(
         std::thread::sleep(CONTROL_CONNECT_RETRY_INTERVAL);
     };
     let response = {
-        let mut line = String::from(command.as_text());
-        if command == ControlCommand::CorrFixture {
-            if let Some((pid, class, focus_id)) = expectation {
-                if let Some(pid) = pid {
-                    line.push(' ');
-                    line.push_str(&pid.to_string());
-                } else {
-                    line.push_str(" -");
-                }
-                if let Some(class) = class {
-                    line.push(' ');
-                    line.push_str(&class);
-                }
-                if let Some(focus_id) = focus_id {
-                    line.push(' ');
-                    line.push_str(&focus_id);
-                }
-            }
-        }
+        let mut line = wire_payload(&command, expectation.as_ref());
         line.push('\n');
         if !write_all(handle, line.as_bytes()) {
             ControlResponse::Err("写入控制管道失败".to_string())
@@ -291,33 +340,17 @@ pub fn spawn_control_server_over(
                         match words.next() {
                             Some("start") => dispatch(&senders, HotkeyEvent::TriggerDown),
                             Some("stop") => dispatch(&senders, HotkeyEvent::TriggerUp),
-                            Some("corr") => {
-                                let pid = match words.next() {
-                                    Some("-") => None,
-                                    Some(value) => value.parse::<u32>().ok(),
-                                    None => None,
-                                };
-                                let class = words.next().map(|value| value.to_string());
-                                // gate49: optional third expectation - the UIA
-                                // AutomationId of the intended sub-control.
-                                let focus_id = match words.next() {
-                                    None | Some("-") => None,
-                                    Some(value) => Some(value.to_string()),
-                                };
-                                dispatch(&senders, HotkeyEvent::CorrFixture(pid, class, focus_id))
-                            }
-                            Some("insert") => {
-                                let pid = match words.next() {
-                                    Some("-") => None,
-                                    Some(value) => value.parse::<u32>().ok(),
-                                    None => None,
-                                };
-                                let class = words.next().map(|value| value.to_string());
-                                let focus_id = match words.next() {
-                                    None | Some("-") => None,
-                                    Some(value) => Some(value.to_string()),
-                                };
-                                dispatch(&senders, HotkeyEvent::InsertFixture(pid, class, focus_id))
+                            Some("corr") | Some("insert") | Some("dry") => {
+                                // gate54: the shared parse refuses malformed
+                                // expectation lines instead of dropping them.
+                                match parse_wire_line(&line) {
+                                    Some((command, expectation)) => {
+                                        dispatch(&senders, hotkey_event_for(&command, expectation))
+                                    }
+                                    None => {
+                                        ControlResponse::Err("控制命令期望字段格式错误".to_string())
+                                    }
+                                }
                             }
                             other => ControlResponse::Err(format!(
                                 "unknown command: {}",
@@ -355,6 +388,100 @@ fn dispatch(
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        hotkey_event_for, parse_wire_line, wire_payload, ControlCommand, TargetExpectation,
+    };
+    use crate::control::parse_test_target_expectation_strict;
+
+    #[test]
+    fn wire_round_trips_every_command_and_expectation() {
+        for command in [
+            ControlCommand::CorrFixture,
+            ControlCommand::InsertFixture,
+            ControlCommand::InsertDry,
+        ] {
+            for expectation in [
+                Some((
+                    Some(42),
+                    Some("Chrome_WidgetWin_1".to_string()),
+                    Some("ld-ce-1".to_string()),
+                )),
+                Some((Some(42), Some("Chrome_WidgetWin_1".to_string()), None)),
+                Some((None, Some("Notepad".to_string()), None)),
+                Some((None, None, None)),
+                None,
+            ] {
+                let line = wire_payload(&command, expectation.as_ref());
+                let parsed = parse_wire_line(&line);
+                let expected_word = command.as_text().to_string();
+                let got = parsed
+                    .map(|(command, expectation)| (command.as_text().to_string(), expectation));
+                match expectation {
+                    None => assert_eq!(got, Some((expected_word, None))),
+                    Some(expectation) => assert_eq!(got, Some((expected_word, Some(expectation)))),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn end_to_end_cli_serialization_server_parse_and_preflight() {
+        // Official CLI arguments -> strict parse -> wire -> server parse ->
+        // the same preflight verdict the server would compute.
+        let args = vec![
+            "--test-target-class=Chrome_WidgetWin_1".to_string(),
+            "--test-target-pid=42".to_string(),
+            "--test-fixture-focus-id=ld-ce-1".to_string(),
+        ];
+        let (class, pid, focus_id, any) = parse_test_target_expectation_strict(&args)
+            .expect("strict parse accepts the official arguments");
+        assert!(any);
+        let expectation: TargetExpectation = (pid, class.clone(), focus_id.clone());
+        let line = wire_payload(&ControlCommand::InsertFixture, Some(&expectation));
+        let (command, parsed) = parse_wire_line(&line).expect("server parse accepts the line");
+        assert!(matches!(command, ControlCommand::InsertFixture));
+        let parsed = parsed.expect("expectation survived the wire");
+        assert_eq!(
+            parsed,
+            (
+                Some(42),
+                Some("Chrome_WidgetWin_1".to_string()),
+                Some("ld-ce-1".to_string()),
+            )
+        );
+        // Correct id proceeds; a wrong id refuses; a lost id is an explicit
+        // Skip, never a silent proceed.
+        assert_eq!(
+            ld_core::text_commit_plan::child_focus_verdict(parsed.2.as_deref(), Some("ld-ce-1")),
+            ld_core::text_commit_plan::ChildFocusVerdict::Proceed
+        );
+        assert_eq!(
+            ld_core::text_commit_plan::child_focus_verdict(parsed.2.as_deref(), Some("ld-input-1")),
+            ld_core::text_commit_plan::ChildFocusVerdict::Mismatch
+        );
+        assert_eq!(
+            ld_core::text_commit_plan::child_focus_verdict(None, Some("ld-ce-1")),
+            ld_core::text_commit_plan::ChildFocusVerdict::Skip
+        );
+        // Malformed or empty explicit restrictions error instead of
+        // degrading to no-expectation injection.
+        assert!(
+            parse_test_target_expectation_strict(&["--test-target-pid=abc".to_string()]).is_err()
+        );
+        assert!(
+            parse_test_target_expectation_strict(&["--test-target-class=".to_string()]).is_err()
+        );
+        assert!(
+            parse_test_target_expectation_strict(&["--test-fixture-focus-id=".to_string()])
+                .is_err()
+        );
+        // The hotkey event carries the parsed expectation end to end.
+        let event = hotkey_event_for(&ControlCommand::InsertFixture, Some(parsed));
+        assert!(matches!(
+            event,
+            ld_core::hotkey::HotkeyEvent::InsertFixture(Some(42), _, Some(_))
+        ));
+    }
     use super::*;
 
     const RT_PIPE: &str = r"\\.\pipe\LocalDictation.ControlTest.RoundTrip";
