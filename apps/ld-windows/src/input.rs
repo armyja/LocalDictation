@@ -1102,14 +1102,14 @@ mod gate63_corr_fixture_state_tests {
         // Round 2 (later pump batch, no re-registration): apply forwards.
         let outcome = state.take_apply_line();
         assert_eq!(outcome.name(), "send_preset_apply");
-        let line = rx.recv().expect("forwarded into bar channel");
+        let line = rx.try_recv().expect("forwarded into bar channel");
         assert!(line.contains("\"action\":\"apply\""), "{line}");
         assert!(line.contains("不认识"), "{line}");
         assert!(line.contains("\"remember\":false"), "{line}");
         assert!(!state.is_active());
         // Duplicate in a still later round: refused, nothing more sent.
         assert_eq!(state.take_apply_line().name(), "refuse_no_active_fixture");
-        assert_eq!(rx.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
+        assert_eq!(rx.try_recv().unwrap_err(), mpsc::TryRecvError::Disconnected);
     }
 
     #[test]
@@ -1121,9 +1121,12 @@ mod gate63_corr_fixture_state_tests {
         state.register(b);
         let outcome = state.take_apply_line();
         assert!(matches!(outcome, FixtureApplyOutcome::Forward(_)));
-        let line = rx_b.recv().expect("new pending forwarded");
+        let line = rx_b.try_recv().expect("new pending forwarded");
         assert!(line.contains("不认识"), "{line}");
-        assert_eq!(rx_a.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
+        assert_eq!(
+            rx_a.try_recv().unwrap_err(),
+            mpsc::TryRecvError::Disconnected
+        );
         // Superseded by clear (new fixture run / real offer): refused.
         let (c, _rx_c) = pending("不然是", Some("不认识"), true);
         state.register(c);
