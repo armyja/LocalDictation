@@ -4,10 +4,10 @@
 touch 接线及其后的「学习暂停时 remember 响亮报错」修正）。本文只描述 W3 在交互桌面
 上的可重复验收步骤；不改动产品代码，不改用户永久词库。
 
-## 状态（2026-12-09）
+## 状态（2026-12-10）
 
 - 多行 Edit（harness）apply/remember：已验证（W3 全文截图+confirm+关条，g41/g43/g46）。
-- Store Notepad（RichEdit）apply：待 gate47 包最终证据（gate46 前各轮为写前拒绝或错位形态）；注入正文已验证。gate60：条 offered 后自动化点击未达（无 UIA 子元素+快照过期，无 diag corr action），选区修复未到达、正文与库原样，不计替换失败；gate61 确定性入口待 W3 一次真机判定处理链，GUI 点击可达性另行登记。
+- Store Notepad（RichEdit）「仅应用」处理链：gate65 在 Windows 用 Debug 合成入口验证通过。正文精确变为「不认识记下来，」，同元素全文读回通过，条关闭，隔离词库无新增，重复命令被拒绝。GUI 点击与「应用并记住」仍待独立验收。
 - Explorer/Edge/HTML：仅流程日志、未验实文，不登记通过。
 - 安全拒绝（密码/只读/失焦）：单元+日志口径；真机复测待排期。
 

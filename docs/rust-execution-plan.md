@@ -505,3 +505,17 @@ gate59（HEAD `4bbac33`）W3：空白 Edge textarea 经 VB-CABLE 播放受控 `0
   `f392399cb02892f439e6dc632025e18de50a04620c9c21e7ff0791da01c6d50e`；Mac 423 passed，FINAL_GREEN。
 - 待 Lead 安排 W3 以 gate61 一次真机判定处理链（received→forwarded→corr action→replace ok→
   reply close，文档精确「不认识记下来，」且词库无新增）；GUI 点击可达性独立登记，不随本通道判定。
+
+### 6.24 gate65 Notepad 纠错处理链验收通过（2026-12-10）
+
+- gate61 的命令未通过管道分发。gate62 修复分发后，请求到达但待处理夹具随事件泵轮次丢失。
+  gate64 使待处理夹具跨轮次保留，选区移动和实际替换成功，首次写后核验却报告不匹配。
+- gate65（代码 `78db6e5`）从锚定时选定的同一元素读回全文，在 300 ms 的核验窗口内仅重读，
+  每次仍须全文精确一致。Windows 门禁全绿，Mac 423 项测试通过。
+- W3 真机合成「仅应用」：选区 `0..3`，End 移动 `-4`，第 3 次读回得到预期全文
+  「不认识记下来，」。`post_ok=true`，纠错条按 HWND 确认已关闭，隔离词库无新增，
+  重复命令返回 `refuse_no_active_fixture`。证据为
+  `%TEMP%\g65-round-seg.txt`、`g65-after.png` 与两次 CLI 输出。
+  本轮范围为纠错处理链。按钮点击及「应用并记住」另行验收。
+- Edge 合成插入回归：正确 ID 仅写入 textarea，错 ID 写前拒绝，其他字段保持原值。
+  VS Code 受控听写的已知正文场景仍待验，物理麦克风未测。
