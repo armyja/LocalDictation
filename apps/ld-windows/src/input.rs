@@ -84,6 +84,18 @@ impl SafeEditTarget {
             return Err("当前前台窗口无法确认，已停止听写".into());
         }
         let class = win32::window_class(target.focus)?;
+        Self::open_with_class(session_id, target, &class)
+    }
+
+    /// Native-verified slice entry used by [`EditTarget::open`] after the
+    /// tier decision; the focus/foreground/class checks and the gate27
+    /// diagnostic already happened there.
+    pub fn from_focus(session_id: u64, target: FocusTarget) -> Result<Self, String> {
+        let class = win32::window_class(target.focus)?;
+        Self::open_with_class(session_id, target, &class)
+    }
+
+    fn open_with_class(session_id: u64, target: FocusTarget, class: &str) -> Result<Self, String> {
         // Bounded rejection diagnostic (gate27): focused and foreground
         // HWND/PID/class at refusal time. A missing focus would have
         // returned above, so `focused_hwnd` is nonzero here; the formatter
@@ -91,7 +103,7 @@ impl SafeEditTarget {
         crate::app::note(&ld_core::win32_ops::format_focus_diag(
             target.focus,
             win32::window_process_id(target.focus),
-            &class,
+            class,
             win32::foreground_window(),
             win32::window_process_id(win32::foreground_window()),
             win32::window_class(win32::foreground_window())
@@ -362,6 +374,274 @@ impl SafeEditTarget {
             CommitDecision::Denied(reason) => Err(denial_message(reason).into()),
             CommitDecision::Allow if win32::foreground_window() == self.target.active => Ok(()),
             CommitDecision::Allow => Err("当前前台窗口已变化；已停止上屏".into()),
+        }
+    }
+}
+
+/// gate28: the focused-window + Unicode keyboard-injection commit path for
+/// targets that are not the native-verified standard Edit. The captured
+/// focused active/focus HWND pair is the identity guard: it must still be the
+/// focused pair and its top-level window the foreground window at every
+/// write. No document/selection verification is claimed where the target does
+/// not answer the Edit messages; the tier diagnostic says so.
+pub struct KeyboardTarget {
+    target: FocusTarget,
+    tier: ld_core::text_target::CapabilityTier,
+    guard: CommitGuard,
+    written: Vec<u16>,
+    written_start: Option<usize>,
+    document_readable: bool,
+}
+
+impl KeyboardTarget {
+    pub fn arm(
+        session_id: u64,
+        target: FocusTarget,
+        tier: ld_core::text_target::CapabilityTier,
+    ) -> Result<Self, String> {
+        let (document_readable, written_start) = match snapshot_bounded(target.focus) {
+            Ok((_, start, end)) => (true, Some(start.min(end.max(start)))),
+            Err(_) => (false, None),
+        };
+        let guard = CommitGuard::arm(
+            session_id,
+            TargetSnapshot {
+                window: target.active,
+                control: target.focus,
+                editable: true,
+                password: false,
+            },
+            0,
+        );
+        let initial_focus = FocusState {
+            window: target.active,
+            control: target.focus,
+            document_version: 0,
+        };
+        if let CommitDecision::Denied(reason) = guard.allow_commit(session_id, &initial_focus) {
+            return Err(denial_message(reason).into());
+        }
+        Ok(Self {
+            target,
+            tier,
+            guard,
+            written: Vec::new(),
+            written_start,
+            document_readable,
+        })
+    }
+
+    pub fn target_ids(&self) -> (isize, isize) {
+        (self.target.active, self.target.focus)
+    }
+
+    pub fn active_window(&self) -> isize {
+        self.target.active
+    }
+
+    pub fn tier(&self) -> ld_core::text_target::CapabilityTier {
+        self.tier
+    }
+
+    pub fn cancel(&mut self) {
+        self.guard.cancel();
+    }
+
+    /// Best-effort nearby context: the bounded document read when the target
+    /// answers the Edit messages, otherwise empty (the tier diagnostic already
+    /// says the target is unverified).
+    pub fn verified_nearby_context(&mut self, _session_id: u64) -> Result<String, String> {
+        match snapshot_bounded(self.target.focus) {
+            Ok((text, _, _)) => Ok(String::from_utf16_lossy(&text).chars().take(512).collect()),
+            Err(_) => Ok(String::new()),
+        }
+    }
+
+    pub fn replace_own_text(&mut self, session_id: u64, replacement: &str) -> Result<(), String> {
+        // Focus-identity guard first: the captured pair must still own the
+        // focus and its top-level window the foreground.
+        if focused_target() != Some(self.target) || win32::foreground_window() != self.target.active
+        {
+            return Err("输入焦点身份已变化，已停止上屏".into());
+        }
+        if win32::modifier_key_down() {
+            return Err("检测到 Shift/Ctrl/Alt/Win 组合键，已停止上屏".into());
+        }
+        if replacement
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+        {
+            return Err("识别文本包含当前输入切片不安全的控制字符".into());
+        }
+        if replacement.encode_utf16().count() > 4096 {
+            return Err("本次识别文本过长，已停止上屏".into());
+        }
+        if replacement.is_empty() && self.written.is_empty() {
+            return Ok(());
+        }
+        // Replace only this session's own written span when the target answers
+        // the selection messages and the span still matches.
+        let mut delete = false;
+        if self.document_readable {
+            if let Some(start) = self.written_start {
+                let end = start + self.written.len();
+                if win32::set_selection(self.target.focus, start, end).is_ok() {
+                    if let Ok((selected, os, oe)) = snapshot_bounded(self.target.focus) {
+                        if selected == self.written && os == start && oe == end {
+                            delete = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.check_guard(session_id)?;
+        let next: Vec<u16> = replacement.encode_utf16().collect();
+        win32::send_unicode_replacement(delete, &next).map_err(|error| {
+            if error == win32::INPUT_REJECTED {
+                "Windows 未接受输入。SendInput 不会绕过 UIPI；如果目标程序以管理员权限运行，请从托盘选择“以管理员身份重新启动”后再试。".to_string()
+            } else {
+                error
+            }
+        })?;
+        // Focus stability after injection.
+        if focused_target() != Some(self.target) || win32::foreground_window() != self.target.active
+        {
+            return Err("输入焦点在写入期间变化；已停止后续上屏，请检查刚才文字".into());
+        }
+        self.guard
+            .confirm_own_write(0, 0)
+            .map_err(|reason| denial_message(reason).to_string())?;
+        self.written = next;
+        Ok(())
+    }
+
+    fn check_guard(&self, session_id: u64) -> Result<(), String> {
+        let current_target = focused_target();
+        let current = FocusState {
+            window: current_target.map_or(0, |target| target.active),
+            control: current_target.map_or(0, |target| target.focus),
+            document_version: 0,
+        };
+        match self.guard.allow_commit(session_id, &current) {
+            CommitDecision::Denied(reason) => Err(denial_message(reason).into()),
+            CommitDecision::Allow if win32::foreground_window() == self.target.active => Ok(()),
+            CommitDecision::Allow => Err("当前前台窗口已变化；已停止上屏".into()),
+        }
+    }
+}
+
+/// gate28: the commit backend chosen by [`ld_core::text_target::classify`].
+/// `Native` keeps the existing safe slice untouched; `Keyboard` is the general
+/// focused-window + Unicode injection path for every other admitted target.
+pub enum EditTarget {
+    Native(SafeEditTarget),
+    Keyboard(KeyboardTarget),
+}
+
+impl EditTarget {
+    pub fn open(session_id: u64) -> Result<Self, String> {
+        let target = focused_target().ok_or_else(|| "先把光标放到标准输入框中".to_string())?;
+        if target.active != win32::foreground_window() {
+            return Err("当前前台窗口无法确认，已停止听写".into());
+        }
+        let class = win32::window_class(target.focus)?;
+        crate::app::note(&ld_core::win32_ops::format_focus_diag(
+            target.focus,
+            win32::window_process_id(target.focus),
+            &class,
+            win32::foreground_window(),
+            win32::window_process_id(win32::foreground_window()),
+            win32::window_class(win32::foreground_window())
+                .unwrap_or_default()
+                .as_str(),
+        ));
+        let observed = ld_core::text_target::TargetObservation {
+            focused_hwnd: target.focus,
+            focused_pid: win32::window_process_id(target.focus).unwrap_or(0),
+            focused_class: class.clone(),
+            foreground_hwnd: win32::foreground_window(),
+            foreground_pid: win32::window_process_id(win32::foreground_window()).unwrap_or(0),
+            own_pid: std::process::id(),
+            uia: crate::uia_metadata::observe_focused(),
+        };
+        let tier = match ld_core::text_target::classify(&observed) {
+            Ok(tier) => tier,
+            Err(refusal) => {
+                crate::app::note(&format!(
+                    "diag target refusal: reason={} class={}",
+                    refusal.code(),
+                    class
+                ));
+                return Err(format!(
+                    "安全垂直切片拒绝当前目标（理由：{}；目标控件类：{class}）",
+                    refusal.code()
+                ));
+            }
+        };
+        crate::app::note(&format!(
+            "diag target tier: {} class={}",
+            tier.as_str(),
+            class
+        ));
+        match tier {
+            ld_core::text_target::CapabilityTier::NativeVerifiable => Ok(EditTarget::Native(
+                SafeEditTarget::from_focus(session_id, target)?,
+            )),
+            other => Ok(EditTarget::Keyboard(KeyboardTarget::arm(
+                session_id, target, other,
+            )?)),
+        }
+    }
+
+    pub fn target_ids(&self) -> (isize, isize) {
+        match self {
+            Self::Native(target) => target.target_ids(),
+            Self::Keyboard(target) => target.target_ids(),
+        }
+    }
+
+    pub fn active_window(&self) -> isize {
+        match self {
+            Self::Native(target) => target.active_window(),
+            Self::Keyboard(target) => target.active_window(),
+        }
+    }
+
+    pub fn tier(&self) -> ld_core::text_target::CapabilityTier {
+        match self {
+            Self::Native(_) => ld_core::text_target::CapabilityTier::NativeVerifiable,
+            Self::Keyboard(target) => target.tier(),
+        }
+    }
+
+    pub fn matches(&mut self, session_id: u64) -> Result<bool, String> {
+        match self {
+            Self::Native(target) => target.matches(session_id),
+            // The keyboard tier claims no document verification; the focus
+            // identity guard inside replace_own_text is its safety check.
+            Self::Keyboard(target) => Ok(focused_target() == Some(target.target)
+                && win32::foreground_window() == target.target.active),
+        }
+    }
+
+    pub fn verified_nearby_context(&mut self, session_id: u64) -> Result<String, String> {
+        match self {
+            Self::Native(target) => target.verified_nearby_context(session_id),
+            Self::Keyboard(target) => target.verified_nearby_context(session_id),
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        match self {
+            Self::Native(target) => target.cancel(),
+            Self::Keyboard(target) => target.cancel(),
+        }
+    }
+
+    pub fn replace_own_text(&mut self, session_id: u64, replacement: &str) -> Result<(), String> {
+        match self {
+            Self::Native(target) => target.replace_own_text(session_id, replacement),
+            Self::Keyboard(target) => target.replace_own_text(session_id, replacement),
         }
     }
 }

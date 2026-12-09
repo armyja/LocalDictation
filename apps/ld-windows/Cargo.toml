@@ -27,3 +27,14 @@ windows-sys = { version = "0.61", features = [
 [[bin]]
 name = "ld-windows"
 path = "src/main.rs"
+
+# Direct UIA COM for the narrow, stable capability-metadata layer (gate28);
+# the `uiautomation` 0.25.3 crate stays a discovery prototype per expert
+# review, so it is deliberately NOT added. Target-gated because windows-future
+# (a transitive dependency) only compiles its imp bindings on Windows.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Accessibility",
+] }

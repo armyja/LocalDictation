@@ -4,6 +4,8 @@ mod audio;
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]
+mod uia_metadata;
+#[cfg(windows)]
 mod win32;
 
 #[cfg(not(windows))]
@@ -30,7 +32,9 @@ pub(crate) mod app {
     use toml_edit::DocumentMut;
 
     use crate::audio::{self, Capture, CapturePacket, MonoResampler};
-    use crate::input::SafeEditTarget;
+    use crate::input::EditTarget;
+    #[cfg(windows)]
+    use crate::uia_metadata;
     use crate::win32::{self, NativeWindow};
     use ld_core::hotkey_binding::DictationBinding;
     use ld_core::read_hotkey_binding;
@@ -109,7 +113,7 @@ pub(crate) mod app {
 
     struct LiveSession {
         session_id: u64,
-        target: SafeEditTarget,
+        target: EditTarget,
         finalizing: bool,
         preview: StablePreview,
         started_at: Instant,
@@ -845,7 +849,7 @@ pub(crate) mod app {
                             window.notify("暂时无法听写", "模型仍在加载或上一会话尚未结束");
                             continue;
                         }
-                        let target = match SafeEditTarget::open(session_id) {
+                        let target = match EditTarget::open(session_id) {
                             Ok(target) => target,
                             Err(error) => {
                                 machine.handle(HotkeyEvent::Cancel);
@@ -1404,7 +1408,7 @@ pub(crate) mod app {
             return;
         }
         *corr_counter += 1;
-        let target = match SafeEditTarget::open(*corr_counter) {
+        let target = match EditTarget::open(*corr_counter) {
             Ok(target) => target,
             Err(error) => {
                 note_error(&format!("diag corr fixture target: {error}"));

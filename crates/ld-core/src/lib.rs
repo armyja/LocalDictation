@@ -35,6 +35,7 @@ pub mod settings_read;
 pub mod settings_write;
 pub mod smart_correct;
 pub mod stable_preview;
+pub mod text_target;
 pub mod typing_delta;
 pub mod utterance_store;
 pub mod wav_capture;

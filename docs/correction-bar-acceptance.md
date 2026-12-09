@@ -92,6 +92,15 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate28 目标能力分层（替代类白名单）：提交后端由 `ld_core::text_target::classify`
+的 capability 判定——`native`（标准 Win32 Edit，保留快照/选区/EM_REPLACESEL 全验证）、
+`uia`（UIA metadata 证明可写可读文本值）、`keyboard-only`（其他聚焦文本目标，键盘注入，
+诊断标注未验证）。类名不再是硬门；硬拒绝仅：no-foreground / no-focus / own-app /
+password / read-only。诊断行：`diag target tier: <tier> class=…` 与
+`diag target refusal: reason=<code> class=…`。UIA 为直接 `windows` 0.62.2 COM
+窄接口（GetFocusedElement/ControlType/IsPassword/ValuePattern），target-gated；
+`uiautomation` 0.25.3 仅作发现原型、未加依赖。坐标/OCR 不作上屏后备。
+
 gate27 拒绝诊断（只读证据）：`SafeEditTarget::open` 在类门拒绝时记一行
 `diag focus state: focused_hwnd=… focused_pid=… focused_class=… foreground_hwnd=…
 foreground_pid=… foreground_class=…`；focus 缺失记显式 0，不用 WindowFromPoint 猜；
