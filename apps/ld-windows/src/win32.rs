@@ -1293,7 +1293,7 @@ mod settings_launch_tests {
         fs::write(&settings_exe, b"not a Windows executable").unwrap();
 
         let error = spawn_settings_with(&settings_exe, &settings_path, |_, _| {
-            Err(std::io::Error::from_raw_os_error(193))
+            Err::<std::process::Child, std::io::Error>(std::io::Error::from_raw_os_error(193))
         })
         .unwrap_err();
         assert!(error.contains(settings_exe.to_string_lossy().as_ref()));
