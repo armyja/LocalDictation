@@ -11,6 +11,14 @@ use std::collections::BTreeSet;
 use crate::phonetic::PhoneticIndex;
 use crate::RuntimeProfile;
 
+/// Fixed post-format fixture for the Debug-only deterministic correction-bar
+/// acceptance entry (`--test-corr-fixture`, gate23). The wrong span `不然是`
+/// occurs exactly once, its tail is 7 UTF-16 units (well inside the 24-unit
+/// limit) and a seeded alias entry `不然是` → `不认识` recalls `不认识`
+/// through the known-pair condition, so the same gates as a real session
+/// apply without touching any threshold.
+pub const CORR_FIXTURE_TEXT: &str = "不然是记下来，";
+
 /// One high-confidence near-homophone span near the end of finalized text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostFinalSuggestion {
@@ -269,6 +277,56 @@ pub fn apply_result_status(applied: bool, remembered: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corr_fixture_satisfies_unique_tail_and_candidate_recall() {
+        // Scratch settings dir with no settings.toml: default runtime
+        // settings (learning on) plus a seeded lexicon entry whose automatic
+        // variant is the fixture's wrong span.
+        let id = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ld-corr-fixture-{}-{}",
+            std::process::id(),
+            id.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch root");
+        let settings_path = dir.join("settings.toml");
+        let db = crate::lexicon_store::LexiconDb::new(crate::lexicon_store::lexicon_path(
+            &settings_path,
+        ));
+        let manual = std::collections::BTreeMap::new();
+        crate::lexicon_editor::save_entry(
+            &db,
+            crate::lexicon_editor::SaveRequest {
+                term: "不认识",
+                automatic_text: "不然是",
+                candidates_text: "",
+                previous: None,
+                remove: false,
+                abbreviation: false,
+                manual_corrections: &manual,
+            },
+        )
+        .expect("seed entry");
+        let profile = crate::settings_read::load_runtime_profile(&settings_path)
+            .expect("profile from seeded scratch dir");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+        let suggestion = find_post_final_suggestion(CORR_FIXTURE_TEXT, "", &profile, now, 24)
+            .expect("fixture must produce a suggestion");
+        assert_eq!(suggestion.wrong, "不然是");
+        assert_eq!(CORR_FIXTURE_TEXT.matches("不然是").count(), 1);
+        assert!(suggestion.tail_units <= 24);
+        assert_ne!(
+            suggestion.candidates.first().map(String::as_str),
+            Some("不然是")
+        );
+        assert!(suggestion.candidates.iter().any(|c| c == "不认识"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn request_parsing_covers_every_action_and_validation() {

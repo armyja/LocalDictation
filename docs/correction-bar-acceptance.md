@@ -24,7 +24,35 @@ touch 接线及其后的「学习暂停时 remember 响亮报错」修正）。�
    条件不依赖声学分数，候选可稳定召回 `不认识`。
 4. 关闭设置窗（不影响主进程会话）。
 
-## 2. 触发纠错条（主触发 = 2.wav + `不然是`→`不认识`）
+## 2. 触发纠错条（gate23 起主路径 = 确定性夹具入口；2.wav 步骤降级为可选）
+
+### 2.1 确定性入口（推荐，gate23）：`--test-corr-fixture`
+
+该入口只绕开 ASR 与不稳定自动定稿，其余全部走生产共享路径：聚焦标准 Edit →
+固定 post-format 文本经真实 final-commit（`offer_preview`）上屏 → 与真实 Finalized
+完全相同的 suggestion → spawn 纠错 UI → IPC → apply/remember/cancel 链。**它只验证
+纠错管线与 UI，不代表 ASR 测试。** Release 构建拒绝该 flag（控制通道本身 Debug-only），
+Release 行为不变。
+
+前提与第 0/1 节相同（隔离目录 + 播种 `不认识`/automatic `不然是`），另加：
+
+1. 焦点放在一个标准 Win32 Edit（如记事本）空文档上；
+2. 运行 `ld-windows.exe --test-corr-fixture`（一次性客户端，走既有控制管道）；
+3. 预期：Edit 中出现固定文本（7 字符）、纠错条弹出、原词预填 `不然是`、候选含 `不认识`；
+4. 日志核对（只记长度，不泄漏夹具全文）：
+   `diag corr fixture: committed_len=7` 与 `diag correction bar: offered wrong_len=3 candidates=1`；
+5. 第 4 节四动作矩阵与第 5 节学习暂停分支照此入口各跑一次（apply 的选区替换发生在
+   真实 Edit 上；remember 写隔离 DB）。
+
+边界与已知差异：
+- 该入口不经过 HoldHotkeyMachine（物理按键会话 id 不受影响）、不经过识别线程、不武装
+  12 s 学习观察窗（学习观察窗属 ASR 定稿后行为，不在本入口范围）；
+- 夹具文本与门槛：唯一错词 `不然是`、尾长 7 ≤ 24、alias known_pair 召回 `不认识`，
+  三门槛由 Mac 单测 `corr_fixture_satisfies_unique_tail_and_candidate_recall` 钉住；
+- `ld-settings --correction` 配固定 init/回复只能验证 UI 协议本身，**不覆盖主进程集成**；
+  本入口才覆盖主进程集成。
+
+### 2.2 可选：2.wav + `不然是`→`不认识`（旧主触发，降级）
 
 触发夹具复核结论（2026-12-09，按 `find_post_final_suggestion` 的三个门槛逐项核算）：
 
@@ -91,7 +119,7 @@ corrections 表；不要求 W3 使用 sqlite 命令行时以设置窗为准。
 
 ## 7. 通过标准
 
-- 主触发或备用触发至少一条完整走通第 4 节矩阵；
+- 2.1 确定性入口完整走通第 4 节矩阵（gate23 起的通过主路径）；
 - 日志出现 `diag correction bar: offered …` 且无音频/转写泄漏；
 - 学习暂停分支文案正确（若构建含该修正）；
 - 永久词库（或备份恢复后的词库）与验收前逐词条一致；

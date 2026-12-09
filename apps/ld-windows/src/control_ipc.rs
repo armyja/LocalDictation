@@ -252,6 +252,7 @@ pub fn spawn_control_server_over(
                     let response = match line.as_str() {
                         "start" => dispatch(&senders, HotkeyEvent::TriggerDown),
                         "stop" => dispatch(&senders, HotkeyEvent::TriggerUp),
+                        "corr" => dispatch(&senders, HotkeyEvent::CorrFixture),
                         other => ControlResponse::Err(format!("unknown command: {other}")),
                     };
                     write_all(pipe as isize, format_control_response(&response).as_bytes());

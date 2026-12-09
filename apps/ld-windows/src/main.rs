@@ -817,8 +817,20 @@ pub(crate) mod app {
                 }
             }
 
+            // Session ids for the Debug-only correction-fixture entry; kept
+            // out of HoldHotkeyMachine so physical ids stay untouched.
+            let mut corr_session_counter: u64 = 0;
             while let Ok(event) = hotkey_events.try_recv() {
                 note(&format!("diag loop recv {event:?}"));
+                if event == HotkeyEvent::CorrFixture {
+                    run_corr_fixture(
+                        &mut session,
+                        &settings_path,
+                        &mut window,
+                        &mut corr_session_counter,
+                    );
+                    continue;
+                }
                 let action = machine.handle(event);
                 note(&format!("diag machine action {}", action_name(action)));
                 match action {
@@ -1367,6 +1379,62 @@ pub(crate) mod app {
             suggestion.wrong.chars().count(),
             suggestion.candidates.len()
         ));
+    }
+
+    /// Debug-only deterministic correction-bar acceptance entry (gate23,
+    /// `--test-corr-fixture` over the control pipe). It bypasses ASR and the
+    /// physical hotkey only: a standard Edit is focused, the fixed
+    /// post-format fixture is committed through the production final-commit
+    /// path (`offer_preview`), and the identical
+    /// suggestion → spawn correction UI → IPC → apply/remember/cancel chain
+    /// runs. It validates the correction pipeline and UI only, not ASR.
+    /// Release builds never receive this event (the control channel itself is
+    /// Debug-only), so release behaviour is unchanged.
+    #[cfg(windows)]
+    fn run_corr_fixture(
+        session: &mut Option<LiveSession>,
+        settings_path: &Path,
+        window: &mut NativeWindow,
+        corr_counter: &mut u64,
+    ) {
+        if session.is_some() {
+            note_error("diag corr fixture: busy");
+            window.set_status("纠错夹具未注入 · 上一会话未结束", false);
+            window.notify("纠错夹具未注入", "上一会话尚未结束，请先完成或取消");
+            return;
+        }
+        *corr_counter += 1;
+        let target = match SafeEditTarget::open(*corr_counter) {
+            Ok(target) => target,
+            Err(error) => {
+                note_error(&format!("diag corr fixture target: {error}"));
+                window.set_status(&format!("纠错夹具未上屏 · {error}"), false);
+                window.notify("纠错夹具未上屏", &error);
+                return;
+            }
+        };
+        let mut live = LiveSession {
+            session_id: *corr_counter,
+            target,
+            finalizing: true,
+            preview: StablePreview::new(),
+            started_at: Instant::now(),
+        };
+        let text = ld_core::correction_protocol::CORR_FIXTURE_TEXT;
+        if let Err(error) = offer_preview(&mut live, text, true) {
+            note_error(&format!("diag corr fixture commit: {error}"));
+            window.set_status(&format!("纠错夹具未上屏 · {error}"), false);
+            window.notify("纠错夹具未上屏", &error);
+            return;
+        }
+        // Length only: the fixture text itself never reaches the log.
+        note(&format!(
+            "diag corr fixture: committed_len={}",
+            text.chars().count()
+        ));
+        offer_post_final_correction(&mut live, text, settings_path);
+        *session = None;
+        window.set_status("待命 · 纠错夹具已注入（仅验证纠错管线，非 ASR）", false);
     }
 
     /// Run one correction bar process: write the init payload to its stdin,
