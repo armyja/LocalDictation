@@ -1,7 +1,6 @@
 # P2 验收矩阵
 
-> **2026-12-09 口径补充**：本矩阵为 P2 兼容性口径；「Windows 支持所有可编辑输入框的听写输入」P0 核心能力的代表矩阵与三通道证据（合成插入/真实 ASR/可验证纠错）见 `docs/rust-execution-plan.md` 第 6 节，两者分母不同、不可混用。
-ust P2 Windows 验收矩阵
+> **当前进度（gate65）**见 [执行计划 §1 与 §6](rust-execution-plan.md)。本页保留 P2 的 30 项兼容性验收条目。跨应用正文按合成插入、真实采录和纠错替换分别登记。
 
 对应 [`rust-cpui-refactor.md`](rust-cpui-refactor.md) 第 4 节（P2：Windows 听写闭环，不带设置窗口）。本矩阵把 P2 拆成可逐项验收的条目，每项标明验证方式、通过标准与证据位置，共 6 组 30 条（音频采集 4、MOUSE5 侧键 6、ASR 会话 5、上屏焦点 8、托盘提示 5、离线依赖 2）。Python 行为以主干 `local_dictation/windows.py`、`win32.py`、`recording_indicator.py`、`tray.py` 为参照；P1 回放基线见第 3.3 节与 `benchmarks/rust-port/`。
 

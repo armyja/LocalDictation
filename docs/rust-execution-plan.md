@@ -1,67 +1,41 @@
 # LocalDictation Rust 迁移执行计划
 
-> 本文档与 [`rust-p2-acceptance.md`](rust-p2-acceptance.md)（30 项验收矩阵）由 Worker 一号独占维护；W2 只提供实现证据，不改这两份文档。
->
-> 路线图依据：[`rust-cpui-refactor.md`](rust-cpui-refactor.md) 第 3–8 节；验收条目：`rust-p2-acceptance.md`。
+> 路线图依据见 [Rust 与 CPUI 重构](rust-cpui-refactor.md)。历史节点保留当时分工，当前开发和构建由 Lead 接手，W3 负责 Windows 实测。P2 明细另见 [Windows 验收矩阵](rust-p2-acceptance.md)。
 
-## 1. 总体流程
+## 1. 当前流程与验收状态（gate65，2026-12-10）
 
 ```mermaid
 flowchart TD
-    subgraph P1["P1 回放基线（已完成）"]
-        p1["P1 回放/ASR 对拍 + Windows 归档<br/>状态：完成（3 份报告 JSON + README）"]
-    end
-    subgraph P2["P2 Windows 听写闭环（不带设置窗口）"]
-        hook["W1：MOUSE5 低级钩子<br/>状态：完成（退出竞态已修，Windows 复验 6/6）"]
-        hotkey["W1：热键状态机 ld-core<br/>状态：完成（38 单测）"]
-        guard["W1：ld-core 定稿安全门<br/>状态：完成（纯逻辑 14 单测；W2 已接线 SafeEditTarget+CommitGuard）"]
-        w2audio["W2：CPAL 音频采集/48k 转换/拔插<br/>状态：进行中（算法单测+2s 48k mono capture smoke 通过；WASAPI 拔插/真机未验收）"]
-        w2main["W2：Windows 主流程/上屏/焦点<br/>状态：实现完成；gate18 CLI 驱动标准 Edit E2E 通过（0/1/2.wav session end、无 1460）；物理 MOUSE5/真机验收未做"]
-        w2tray["W2：托盘与录音提示<br/>状态：实现已有且活体工作（2026-12-08 图标阻塞已被 gate18 推翻）；人工验收未做"]
-        review["W1：P2 复核 + 验收矩阵维护<br/>状态：进行中（2026-12-09 gate18 证据校准）"]
-    end
-    subgraph P3["P3 个性化 + CPUI"]
-        p3core["P3 core 移植（纯数据/召回，W1）<br/>完成；CPUI 设置垂直切片已开工（最小版完成）"]
-        p3a["个性化模块迁移（词库/格式化/消歧/模板）"]
-        p3b["CPUI 设置窗/词库/导入导出"]
-    end
-    subgraph P4["P4 发布"]
-        p4["测量、打包、回滚"]
-    end
-    p1 --> hook
-    p1 --> guard
-    p1 --> w2audio
-    hotkey --> guard
-    guard --> w2main
-    w2audio --> w2main
-    hook --> w2main
-    w2main --> w2tray
-    w2main --> review
-    w2tray --> review
-    review --> p3a
-    p1 --> p3core
-    p3core --> p3a
-    p3a --> p3b
-    review --> p3b
-    subgraph P0["P0 跨应用验收（独立推进，不阻塞 P4）"]
-        insert_entry["W1：debug 仅插入入口（不播种、不弹纠错条，复用正常上屏与预检）"]
-        w3cross["W3：P0 跨应用基础插入实测（gate48/49/51 线）"]
-        chanabc["A 合成插入 / B 真实 ASR / C 可验证替换<br/>三通道分别验收，互不抵扣"]
-    end
-    w2main --> insert_entry
-    insert_entry --> w3cross
-    w3cross --> chanabc
-    chanabc --> p4
-    p3b --> p4
-    classDef done fill:#c8e6c9,stroke:#2e7d32
-    classDef active fill:#fff9c4,stroke:#f9a825
-    classDef pending fill:#eceff1,stroke:#90a4ae
-    class p1,hook,hotkey done
-    class guard,w2audio,p3core active
-    class w2main,w2tray,review active
-    class insert_entry,w3cross,chanabc active
-    class p3a,p3b,p4 pending
+    A["热键或测试控制命令"] --> B["确认前台、目标元素与上下文"]
+    B --> C["本地采集 → 离线 ASR"]
+    C --> D{"目标能否安全实时替换"}
+    D -->|"原生 Win32 Edit"| E["实时预览与定稿<br/>每次核验目标和正文"]
+    D -->|"UIA / 键盘路径"| F["预览留在应用内<br/>定稿复核同元素、正文和位置后写一次"]
+    E --> G["核对实际正文"]
+    F --> G
+    G --> H["命中纠错候选时弹条<br/>替换后核对同元素全文"]
 ```
+
+```mermaid
+flowchart TD
+    A["Lead 固定源码快照"] --> B["Mac 检查 + Windows Debug 门禁"]
+    B -->|"全绿"| C["团队盘无模型 ZIP + HEAD / SHA 清单"]
+    C --> D["W3 用交互桌面收集三类证据"]
+    D --> E["A 合成插入<br/>9 / 10 类代表目标"]
+    D --> F["B 真实采录与识别<br/>受控音频：Edge textarea / Notepad 已证<br/>物理麦克风待验"]
+    D --> G["C 纠错替换<br/>多行 Edit 已证<br/>Notepad 仅应用处理链已证"]
+    E --> H["按目标与场景登记<br/>待验项保留具体前置"]
+    F --> H
+    G --> H
+    H --> I["当前测试轮收尾后暂停"]
+```
+
+### 恢复工作后的优先级
+
+1. **补核心听写证据。** 登记最后一轮 VS Code 已知正文与标准多行 Edit 的结果；未完成时保留具体阻塞。独立 Electron 需先有可隔离且能核验正文的实例。
+2. **补物理与交互场景。** 物理麦克风、MOUSE5、音频拔插、密码和只读控件，分别按实际设备和交互证据验收。纠错条 GUI 点击及 Notepad「应用并记住」另验。
+3. **评估更快的上屏方式。** [Halfvoice 对照](halfvoice-v021-comparison.md)给出稳定前缀和逐次焦点核对两项参考。非原生目标当前保持定稿一次写入，实时预览方案列作待评估。
+4. **保留旧节点与发布状态。** P1 回放基线已归档；P2 兼容性和 P3 设置窗交互仍按下方节点与矩阵追踪；P4 Release 暂缓。
 
 ## 2. 节点明细（负责人 / 依赖 / 状态 / 证据）
 
@@ -170,7 +144,7 @@ flowchart TD
 - W2（2026-12-08 报告，最新快照 supersedes 此前快照）：`main.rs` + SafeEditTarget/CommitGuard 接线、tray/recording icon 代码已就位；**标准 Edit 初始选区支持完成；最新 Windows shared snapshot：`cargo fmt --check`、workspace 180/180（core 153、parity 1、replay 4、hook 6、app 15 passed/1 ignored）、两个 release build、真实模型 worker 流式 partial/final 定向测试、2 秒音频采集 smoke 全部通过**；整条真实 MOUSE5→麦克风→ASR→前台输入框：**2026-12-08 交互桌面证据（Tester，supersedes SSH-only 快照）**——Session 1 运行 `installed_mouse_hook_intercepts_native_mouse5_down_and_up` 通过（WH_MOUSE_LL 收到并拦截 SendInput MOUSE5 down/up，exit 0），Chrome/Edge 实际导航仍未验；音频 smoke 95520 输入帧通过；**托盘在图标初始化处阻塞（高置信候选序列化错误，待 W2 修复）**：Rust app 在 tray 初始化前因 `CreateIconFromResourceEx` error 0 退出、`Shell_NotifyIconW` 未执行；源码对照候选缺陷：Python `tray_visual.py` BITMAPINFOHEADER `<IIIHHIIIIII>` = 40 bytes，Rust `create_mic_icon` 11 项全写 u32 生成 44-byte header（planes/bitcount 宽度错误）；C probe 1813 不证明系统级故障（NULL module 搜当前测试 EXE 缺资源时 1813 是正常结果），DIB/CreateIconIndirect 可用不构成反证，GameViewer 虚拟显示因果未验证（A/B 需 UAC，用户取消）；**系统根因未证实**；**完整 P2 主链路仍在图标初始化处阻塞**，待 W2 修复 + Windows HICON smoke 后重测（不更改虚拟显示设置、不注销、不重启，P2 不标完成）；W2 的 1 个 ignored 测试为交互环境限制所致；selection 平台半部（read_selection）按用户决定降 backlog。P2 主流程不标完成（自动主组件已验证；交互桌面 hook 项通过；主链路被图标资源阻塞）。选区接线主链路 review（W1，2026-12-08）：初始选区在 open 时捕获并校验（start≤end≤len），首次写入替换初始选区、后续仅替换本会话预览；空首结果不发输入、保留原选区（与 Python suffix-only delta 一致）；guard arm→allow_commit→confirm_own_write 全链接线，漂移检测升版本；UTF-16 单元安全（≤64K-1、单次≤4096、控制字符拒绝）；密码/只读在读取前拒绝；未见阻塞主链路问题，真实前台 SendInput/UIPI 仍为人工项。
 - W1（本工作树）：P3 core 移植与 P2 并行——letters/numbers（5000 差分）、phonetic（1512 差分）、stability/typing_delta/selection（144 差分）、smart_correct/finalize（47 差分）、error_classify（138 差分）均完成；**lexicon SQLite 持久层完成**（`lexicon_store.rs`，schema v3 逐字移植，全量 CRUD，20-op 差分全等）；**utterances SQLite 持久层完成**（`utterance_store.rs`，单表 22 列 + 2 索引逐字移植，save/get/list/label/delete/attach/stats/音频裁剪全部移植，`encode_wav_bytes` RIFF 封装，5 单测 + 20-op Python 差分全等——表 dump/音频文件集/stats 均全等，含 Windows 反斜杠路径归一化修复）；差分样本总计 6983 条全绿（formatting 3000 + letters 2000 + phonetic 1512 + core-diff 329 + smart-correct 47 + lexicon 20 + utterances 20 + lexicon-editor 55），另有 workbench HTML 逐字节差分；P3 core 纯数据/持久层节点全部完成；**corpus_workbench_html 完成**（`corpus_workbench.rs`，静态 HTML 逐字节移植，2 单测：结构 + 与 CPython 输出逐字节差分）；Mac `cargo test --workspace` 192/192，**Windows 原生 bb_wj 复验 201/201 全绿（另 1 项 ignored，W2 交互环境限制）**，`cargo fmt --all -- --check` 干净；**CPUI 设置窗最小垂直切片完成**（`apps/ld-settings`：cpui 0.1.4，统一窗口 + 侧栏 + 个人词库列表/搜索/新增/编辑/删除，复用 `lexicon_store`；新移植 `lexicon_editor.rs` 纯编辑器逻辑，55 条 Python 差分全等；4 单测含离屏两帧冒烟；Mac workspace 197/197、Windows 原生 210/210 全绿（另 1 ignored）；GUI 在 Windows SSH 会话启动驻留 31 MB 内存；交互桌面验收项待人工）；**设置窗导入/导出页完成**（复用 export_bundle/import_bundle 现有格式与合并语义，CPUI 原生文件对话框，导入前摘要 + 默认合并 + 显式替换复选框，不静默覆盖；8 单测 + 2 跨语言互操作测试；GUI 驻留 23.5 MB）；**旧配置迁移 + learning_enabled 控件完成**（config_migration.rs 逐字移植 + 13 单测 + 5 例 Python 差分；settings_write.rs 7 单测；设置窗首开检测 + 迁移按钮 + 学习开关即改即存；GUI 驻留 23.8 MB）；**离线运行时 core 接口完成**（runtime_profile.rs：session_terms_for_app + format + finalize Profile 组装 + RollingContext/scene_hint；10 单测 + 24 例 Python 差分全等）；**离线纠错候选层完成**（suggestions_with_scores：三档语义 + 可解释 reason/score；6 单测 + 13 例 Python 差分全等）；**F9 纠错选择离线反馈 API 完成**（edit_learning 移植：仅改这次/改这次并记住 + 观察式编辑晋升门槛；10 单测 + 46 例 Python 差分全等；Mac 263/263、Windows 我负责包全绿）；**model_path 纯路径解析完成**（release 模型目录查找与 cwd 无关、有限祖先覆盖；10 单测全过；待 W2 集成）；**设置窗试句预览完成**（共享 settings_read + 只读 finalize 预览卡片；15 新测试；288/288）；**缩写分支完成**（save_entry 缩写移植 + CPython 实测共享词条 CAS 分歧照实移植 + 设置窗复选框；63 op 差分；294→含下项）；**托盘菜单回归修复完成**（lib tray_menu 纯规格 + win32 消费 + 4 Mac 回归测试；workspace 298/298、windows-msvc 交叉 check 0 错误；待 Dev3 从当前源码重建 + W3 复验）。按 Lead steer 暂停新功能，等 Windows gate 与 W3 UI 验收。
 
-## 4.5 当前快照（2026-12-09，gate18 证据校准）
+## 4.5 历史快照（2026-12-09，gate18 证据校准）
 
 - **gate18 实况**：Debug Windows 门禁 374 passed / 0 failed / 2 ignored；W3 以 CLI（`--test-recording-start/stop`）+ VB-CABLE + 标准 Edit 测试靶完成 0/1/2.wav 三个完整会话，均正常 session end，1460 未复现（有界传输重试包生效）。样本 0/1 与源 WAV Mac 参考一致；样本 2 两处词差异在 Mac 以同一捕获 WAV + no-hotword 重放复现 ⇒ 输入波形/ASR 差异，不指向产品代码。
 - **2026-12-08「托盘图标初始化阻塞」标记为已解除（superseded）**：gate16/17/18 进程完整运行、会话正常结束；历史根因候选记录保留。
@@ -185,37 +159,33 @@ flowchart TD
 ## 5. 优先级 Backlog（P0 主流程 / P1 重要功能 / P2 兼容性边角）
 
 - **P0（阻塞主链路）**：物理 MOUSE5/麦克风真机完整链路验收；P2 矩阵 17 条 ⬜ 真机执行（gate18 已覆盖 5 条交互证据、2 条单测口径）；设置窗交互桌面验收（中文 IME 组合与候选窗、键盘导航、100%/150%/200% DPI、列表滚动、反复开关后内存无单调上涨）。
-- **未来可选节点 / 待讨论（用户决定 2026-12-08，现在不实现）**：① Windows 离线首版只支持标准 Edit 输入框——`read_selection` 的 UIA/剪贴板平台扩展（win32/clipboard/subprocess）与浏览器自绘输入框支持降为后续 backlog，标准 Edit 选区路径维持首版范围；② smart_correct 默认 HTTP 客户端（Gemini/OpenAI/Wikipedia/Ollama）暂缓——离线首版只保留现有可注入接口，家庭内网版以后另行决定。③ **低优先级 backlog（gate12 观察，2026-12-09，现不实现）**：`ld-windows.exe --open-settings` 重复调用会再创建一个 `ld-settings` 窗口/进程（W3 记录为非阻塞观察项）；单实例聚焦/窗口复用留待以后决定，当前每次调用独立 spawn 属预期行为。
-- **P1（重要功能）**：托盘人工验收（用户自验）；物理 MOUSE5 交互桌面复测与 W2 的 ignored 测试；UIPI/密码框/IME 组合等矩阵人工项；设置窗后续节点：大词库虚拟列表、编辑卡实时校验（**唯一仍缺实现的在范围节点**）；学习接线与 F9/纠错条 UI 连接已完成（f1d85e0、7cb401b），纠错条待 D3 重建 + W3 交互验收（按住说话→定稿后若命中高置信近音词应弹出纠错条）；缩写分支、试句预览、导入/导出页、配置迁移、learning_enabled 控件/持久化已完成。
+- **未来可选节点 / 待讨论（用户决定 2026-12-08，现在不实现）**：① 历史上的标准 Edit 限定已由第 6 节跨应用验收范围取代；② smart_correct 默认 HTTP 客户端（Gemini/OpenAI/Wikipedia/Ollama）暂缓——离线首版只保留现有可注入接口，家庭内网版以后另行决定。③ **低优先级 backlog（gate12 观察，2026-12-09，现不实现）**：`ld-windows.exe --open-settings` 重复调用会再创建一个 `ld-settings` 窗口/进程（W3 记录为非阻塞观察项）；单实例聚焦/窗口复用留待以后决定，当前每次调用独立 spawn 属预期行为。
+- **P1（重要功能）**：托盘人工验收（用户自验）；物理 MOUSE5 交互桌面复测与 W2 的 ignored 测试；UIPI/密码框/IME 组合等矩阵人工项；设置窗大词库分页和编辑卡实时校验已实现，剩余交互验收按矩阵执行；学习接线与 F9/纠错条 UI 连接已完成（f1d85e0、7cb401b），纠错条待 D3 重建 + W3 交互验收（按住说话→定稿后若命中高置信近音词应弹出纠错条）；缩写分支、试句预览、导入/导出页、配置迁移、learning_enabled 控件/持久化已完成。
 - **P2（兼容性/边角，记录不阻塞）**：jieba 未移植（extract_context_tokens 回退）；phonetic 词组多音字消歧未移植；NFKC 在 phonetic 中为近似实现（error_classify 用精确 NFKC）；casefold≈to_lowercase；Python dict/set 迭代序≈BTreeMap 序；find_longest_match 的 j2len 携带问题已收口（2026-12-09）：当前 CPython 的 j2len 为每调用局部变量，旧移植误做跨调用携带，在 "abba" vs "aaaababa" 上产出 size-4 假块；改为每调用局部后与 CPython 及暴力 LCS 差分一致，并新增边界不变量 + 暴力对照两测试；pron_index 同音键下替换值顺序受 dict 迭代序影响（已按序无关比对，键集合差分一致）；rare-Han 无 pypinyin 条目时 initial/final 回退为 ("") 而 Python 回退为字符本身（边缘，待差分确认）；Python `sqlite3 timeout=0.5` 忙等待未复刻（rusqlite 默认忙超时，单写者场景影响极小）；edit_term 的 entries aliases_json 解析在 Python 为硬失败、Rust 为容错回退（边缘）；utterance save_utterance 奇数长度 PCM 在 Python 报 ValueError("PCM16LE requires whole samples.")、Rust 仅 debug_assert（release 静默写入，边缘，待 IO 节点补运行时校验）；utterance_stats by_status Python 为 dict、Rust 为保序 Vec（差分已按 pair 序列比对一致）；设置窗文件对话框在交互桌面的实际行为（默认目录/过滤器显示/Unavailable 回退路径）待人工验证；`import_bundle` 只经 corrections 重建词条，无纠正规则的独立热词条不过 export→import round-trip（Python 合同，已在测试注释记录）；导出 JSON 为 serde pretty 格式（Python json.load 兼容，已验证），与 Python json.dumps 缩进风格不同（格式合同为 JSON 语义而非字节）。config_migration：清空 [corrections] 时，toml_edit 删键会带走键上附着的注释，Python tomlkit 保留（键/语义全等，仅注释保全差异，差分测试带语义回退）；hotwords 键缺失时 tomlkit 追加到文档尾、toml_edit 插入根键区末尾（语义等）。settings_write：Python `save_boolean_setting` 允许集为 {join_spaced_uppercase, recording_indicator}，无 learning_enabled 写路径（用户手工编辑 TOML）；Rust 侧扩展允许集以支持设置窗控件，写机制不变。
 ## 6. P0 核心能力：Windows 支持所有可编辑输入框的听写输入（2026-12-09 新增）
 
-**目标与核心指标**：听写正确写入目标输入框。分别记录、互不替代：
+**目标与核心指标**：听写正确写入目标输入框。以下三种证据分别记录。
 
-- **A 合成插入**：CLI 合成正文注入目标，需目标**实际正文**读回/截图证明。
-- **B 真实麦克风/ASR 端到端**：物理麦克风→ASR→前台输入框，实际正文证明。
-- **C 可验证替换/纠错**：纠错条 apply/remember，全文精确读回 + 隔离库确认记录。
+- **A 合成插入**：以目标正文读回或截图为准。
+- **B 真实采录与 ASR**：受控 WAV 经过 VB-CABLE 的路线 V，与物理麦克风路线 M 分开记录。正文完整性、写入位置和转写差异分列。
+- **C 可验证纠错**：以精确全文、实际关条和该动作预期的词库变化为准。「仅应用」应无学习写入。
 
-Notepad 的纠错阻塞（gate38–47 线）**不阻塞**其他输入框的 A/B 基础输入验证。
+### 6.1 代表性矩阵（截至 gate65）
 
-### 6.1 代表性矩阵（分母 10；安全拒绝单列不宽放）
+| # | 目标 | A 合成插入 | B 受控真实 ASR | C 纠错替换 |
+|---|---|---|---|---|
+| 1 | Win32 Edit 多行 | 已验证 | gate18 历史会话证据；新一轮预览与全文复验待回报 | 已验证，包含确认记录 |
+| 2 | Win32 Edit 单行 | gate53 单行夹具已验证 | 待验 | 待验 |
+| 3 | Store Notepad RichEdit | 已验证 | gate59 空白文档单份定稿通过 | gate65 Debug「仅应用」处理链通过 |
+| 4 | Explorer 地址栏 | gate54 Alt+D 编辑态逐字读回 | 待验 | 待验 |
+| 5 | Edge 地址栏 | gate48 逐字读回 | 待验 | 待验 |
+| 6 | 网页 input | gate53 / gate59 已验证 | 待验 | 待验 |
+| 7 | 网页 textarea | gate65 正向与错 ID 拒写通过 | gate59 空白、正文中点通过，换字段拒写 | 待验 |
+| 8 | 网页 contenteditable | gate53 已验证 | 待验 | 待验 |
+| 9 | VS Code 编辑区 | gate54 隔离辅助模式已验证 | gate59 有条件落点证据；已知正文场景待回报 | 待验 |
+| 10 | 独立 Electron 编辑器 | 无已核实的安全样本 | 待验 | 待验 |
 
-| # | 目标 | A 合成插入（实际正文） | B 真实 ASR 端到端（实际正文） | C 可验证替换/纠错（全文+确认） |
-|---|------|----------------------|------------------------------|-------------------------------|
-| 1 | Win32 Edit 多行（LDEditHarness） | 已验证（W3 全文截图 g39/g41/g43/g46） | 未测 | 已验证（g41/g43/g46 全文+confirm+关条） |
-| 2 | Win32 Edit 单行（传统 Notepad/搜索框类） | 未测 | 未测 | 未测 |
-| 3 | RichEdit / Store Notepad | 已验证（g40–g47 注入全文截图/读回） | 未测 | gate47 实测：route=TextPatternSpan 但选区读回不符、未替换无确认；gate48 包待复测 |
-| 4 | Explorer 地址栏 | 注入日志+画面变化、未逐字核证=未验证 | 未测 | 未测 |
-| 5 | 浏览器地址栏（Edge omnibox） | 已验证（g48：UIA 值精确「不然是记下来，」+Escape 恢复无导航） | 未测 | 未测 |
-| 6 | 网页 input | 仅日志、未验实文 | 未测 | 未测 |
-| 7 | 网页 textarea | 能力未判定（g48：UIA 点击未真实聚焦，fixture 写进同窗 omnibox） | 未测 | 未测 |
-| 8 | contenteditable | 仅日志、未验实文 | 未测 | 未测 |
-| 9 | 现代编辑器（VS Code 类） | 未测 | 未测 | 未测 |
-| 10 | Electron 客户端输入框 | 未测 | 未测 | 未测 |
-
-**安全拒绝单列（不宽放安全门）**：密码框、只读文档、无前台/失焦、自有窗口。拒绝判定为单元+日志口径已验证；真机复测（密码框/只读）待排期。
-
-**已验证数量/分母**：A 通道 3/10（30%，gate48 登记：多行 Edit+Store Notepad+Edge omnibox）；C 通道 1 已验证 + 1 待证据；B 通道 0/10。确有不支持：暂无（尚无目标被证明确不支持；Explorer/Edge/HTML 为未验实文而非确不支持）。
+**覆盖小结。** A 为 9/10 类代表目标。B 路线 V 已有网页 textarea 和 Store Notepad 的近期正文证据，路线 M 待验。C 已有标准多行 Edit 和 Store Notepad 的代表证据，后者范围为「仅应用」处理链。密码、只读、失焦等安全场景继续单列。
 
 ### 6.2 为什么原 93% 不代表新范围
 
