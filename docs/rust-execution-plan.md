@@ -194,7 +194,7 @@ Notepad 的纠错阻塞（gate38–47 线）**不阻塞**其他输入框的 A/B 
 |---|------|----------------------|------------------------------|-------------------------------|
 | 1 | Win32 Edit 多行（LDEditHarness） | 已验证（W3 全文截图 g39/g41/g43/g46） | 未测 | 已验证（g41/g43/g46 全文+confirm+关条） |
 | 2 | Win32 Edit 单行（传统 Notepad/搜索框类） | 未测 | 未测 | 未测 |
-| 3 | RichEdit / Store Notepad | 已验证（g40–g46 注入全文截图/读回） | 未测 | 待 gate47 最终证据 |
+| 3 | RichEdit / Store Notepad | 已验证（g40–g47 注入全文截图/读回） | 未测 | gate47 实测：route=TextPatternSpan 但选区读回不符、未替换无确认；gate48 包待复测 |
 | 4 | Explorer 地址栏 | 仅日志、未验实文 | 未测 | 未测 |
 | 5 | 浏览器地址栏（Edge） | 仅日志、未验实文 | 未测 | 未测 |
 | 6 | 网页 input | 仅日志、未验实文 | 未测 | 未测 |
@@ -211,6 +211,15 @@ Notepad 的纠错阻塞（gate38–47 线）**不阻塞**其他输入框的 A/B 
 
 93%（57/61）= 第 2 节实现节点移植口径（Python→Rust 模块移植+门禁绿），分母是**实现节点**；新 P0 范围的分母是**输入目标×证据通道**（10×3），衡量的是机上实际写入。两者不可混用：移植全绿不等于任一目标上写入被正文证明。93% 保留为历史口径，不作新总体完成率。
 
-### 6.3 下一轮基础插入实测排期（不等全纠错支持）
+### 6.3 gate47 W3 终态登记（2026-12-09）
+
+Store Notepad 实拍与 UIA 再证合成插入正文「不然是记下来，」；arm bound、Unique、
+focus precheck=true、anchor=Proceed、route=TextPatternSpan，但**选区读回与错文不符**：
+未替换、无确认、原文不变（%TEMP%\g47-round-seg.txt、g47-notepad-injected/after.png）。
+W3 源码建议已采纳两项：ResolveOutcome 的 distinct_count 在 pop 前取值（现场 raw=2
+distinct=0 却放行）；选区不符诊断记 expected_len/observed_len（长度/偏移口径，不记正文、
+不弱化校验）。锚定改读**已解析元素自身文档**（同元素证据）。gate48 包待复测。
+
+### 6.4 下一轮基础插入实测排期（不等全纠错支持）
 
 W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ Explorer 地址栏；④ Edge 地址栏；⑤ 网页 input/textarea/contenteditable；⑥ VS Code 类/Electron。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。
