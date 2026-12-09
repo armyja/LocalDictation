@@ -15,6 +15,379 @@ use windows::Win32::UI::Accessibility::{
     UIA_ValuePatternId,
 };
 
+/// gate43: the verifiable element identity saved when the edit target was
+/// first confirmed (target focused). `RuntimeId` plus window attribution is
+/// what binds every later read, selection and write to the same element;
+/// a matching document text alone does not.
+#[derive(Debug, Clone)]
+pub struct ElementIdentity {
+    pub runtime_id: Vec<i32>,
+    pub window: isize,
+}
+
+/// gate43: read a UIA element's RuntimeId (one-dimensional VT_I4 array).
+fn runtime_id_of(element: &IUIAutomationElement) -> Option<Vec<i32>> {
+    let array = unsafe { element.GetRuntimeId().ok()? };
+    if array.is_null() {
+        return None;
+    }
+    unsafe {
+        if (*array).cDims != 1 {
+            return None;
+        }
+        let count = (*array).rgsabound[0].cElements as usize;
+        let data = (*array).pvData as *const i32;
+        if data.is_null() || count == 0 {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(data, count).to_vec())
+    }
+}
+
+fn element_identity_of(element: &IUIAutomationElement, window: isize) -> Option<ElementIdentity> {
+    Some(ElementIdentity {
+        runtime_id: runtime_id_of(element)?,
+        window,
+    })
+}
+
+/// gate43: capture the focused element's identity at arm time, when the
+/// target still holds focus.
+pub fn capture_element_identity(window: isize) -> Option<ElementIdentity> {
+    let element = focused_element_pinned(window)?;
+    element_identity_of(&element, window)
+}
+
+/// gate43: every UIA route that can answer for the target window, each with
+/// its RuntimeId. The apply layer requires exactly one match of the saved
+/// identity; several matches (two identical controls) or none refuse.
+pub fn candidate_identities(window: isize) -> Vec<ElementIdentity> {
+    let mut identities = Vec::new();
+    let automation: IUIAutomation =
+        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() } {
+            Some(automation) => automation,
+            None => return identities,
+        };
+    let top = match unsafe {
+        automation
+            .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
+            .ok()
+    } {
+        Some(top) => top,
+        None => return identities,
+    };
+    if let Some(element) = focused_element_pinned(window) {
+        if let Some(identity) = element_identity_of(&element, window) {
+            identities.push(identity);
+        }
+    }
+    if let Some(identity) = element_identity_of(&top, window) {
+        identities.push(identity);
+    }
+    let condition = match unsafe { automation.CreateTrueCondition().ok() } {
+        Some(condition) => condition,
+        None => return identities,
+    };
+    collect_edit_identities(&top, &condition, 3, window, &mut identities, 0);
+    identities
+}
+
+fn collect_edit_identities(
+    element: &IUIAutomationElement,
+    condition: &windows::Win32::UI::Accessibility::IUIAutomationCondition,
+    depth: i32,
+    window: isize,
+    identities: &mut Vec<ElementIdentity>,
+    level: i32,
+) {
+    let is_edit = unsafe { element.CurrentControlType().ok() }.map(|id| id.0) == Some(50004);
+    if is_edit {
+        if let Some(identity) = element_identity_of(element, window) {
+            identities.push(identity);
+        }
+    }
+    if depth <= 0 {
+        return;
+    }
+    let children = match unsafe { element.FindAll(TreeScope_Children, condition).ok() } {
+        Some(children) => children,
+        None => return,
+    };
+    let count = match unsafe { children.Length().ok() } {
+        Some(count) => count,
+        None => return,
+    };
+    for index in 0..count {
+        let child = match unsafe { children.GetElement(index).ok() } {
+            Some(child) => child,
+            None => continue,
+        };
+        collect_edit_identities(&child, condition, depth - 1, window, identities, level + 1);
+    }
+}
+
+/// gate43: the value of an element through ValuePattern, `None` when the
+/// element exposes no readable value pattern.
+pub fn element_value(element: &IUIAutomationElement) -> Option<String> {
+    let pattern: IUIAutomationValuePattern = unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok()?
+    };
+    let value = unsafe { pattern.CurrentValue().ok()? };
+    Some(value.to_string())
+}
+
+/// gate43: replace the whole value through ValuePattern on the same element.
+pub fn element_set_value(element: &IUIAutomationElement, value: &str) -> Option<()> {
+    let pattern: IUIAutomationValuePattern = unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok()?
+    };
+    let read_only = unsafe { pattern.CurrentIsReadOnly().ok() }.map(|flag| flag.as_bool());
+    if read_only == Some(true) {
+        return None;
+    }
+    unsafe { pattern.SetValue(&windows::core::BSTR::from(value)).ok() }
+}
+
+/// gate43: the focused element's RuntimeId pinned to the target window, for
+/// the pre-write focus-attribution check.
+pub fn focused_runtime_id(window: isize) -> Option<Vec<i32>> {
+    runtime_id_of(&focused_element_pinned(window)?)
+}
+
+/// gate43: pattern availability on one resolved element, for the route
+/// decision. Booleans only.
+pub fn element_has_text_pattern(element: &IUIAutomationElement) -> bool {
+    pattern_of(element).is_some()
+}
+
+pub fn element_has_value(element: &IUIAutomationElement) -> bool {
+    unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok()
+    }
+    .is_some()
+}
+
+/// gate43: resolve the saved identity to exactly one live element across the
+/// same candidate routes; several matches or none give `None` so the caller
+/// refuses instead of guessing.
+pub fn resolve_saved_element(window: isize, runtime: &[i32]) -> Option<IUIAutomationElement> {
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+    let top: IUIAutomationElement = unsafe {
+        automation
+            .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
+            .ok()?
+    };
+    let mut matches: Vec<IUIAutomationElement> = Vec::new();
+    let mut visit = |element: &IUIAutomationElement| {
+        if runtime_id_of(element).as_deref() == Some(runtime) {
+            matches.push(element.clone());
+        }
+    };
+    if let Some(element) = focused_element_pinned(window) {
+        visit(&element);
+    }
+    visit(&top);
+    let condition = unsafe { automation.CreateTrueCondition().ok()? };
+    collect_matches(&top, &condition, 3, runtime, &mut matches);
+    if matches.len() == 1 {
+        Some(matches.pop().unwrap())
+    } else {
+        None
+    }
+}
+
+fn collect_matches(
+    element: &IUIAutomationElement,
+    condition: &windows::Win32::UI::Accessibility::IUIAutomationCondition,
+    depth: i32,
+    runtime: &[i32],
+    matches: &mut Vec<IUIAutomationElement>,
+) {
+    if runtime_id_of(element).as_deref() == Some(runtime) {
+        matches.push(element.clone());
+    }
+    if depth <= 0 || matches.len() > 1 {
+        return;
+    }
+    let children = match unsafe { element.FindAll(TreeScope_Children, condition).ok() } {
+        Some(children) => children,
+        None => return,
+    };
+    let count = match unsafe { children.Length().ok() } {
+        Some(count) => count,
+        None => return,
+    };
+    for index in 0..count {
+        let child = match unsafe { children.GetElement(index).ok() } {
+            Some(child) => child,
+            None => continue,
+        };
+        collect_matches(&child, condition, depth - 1, runtime, matches);
+    }
+}
+
+/// gate43: select the character span `[start, end)` on one resolved element
+/// and read the selection back through its own TextPattern.
+pub fn select_span_on_element(
+    element: &IUIAutomationElement,
+    start: usize,
+    end: usize,
+) -> Option<String> {
+    let pattern = pattern_of(element)?;
+    let document = unsafe { pattern.DocumentRange().ok()? };
+    let document_text = unsafe { document.GetText(-1).ok()? };
+    let len = document_text.len();
+    let mut range: IUIAutomationTextRange = unsafe { document.Clone().ok()? };
+    unsafe {
+        range
+            .MoveEndpointByUnit(
+                TextPatternRangeEndpoint_Start,
+                TextUnit_Character,
+                start as i32,
+            )
+            .ok()?
+    };
+    unsafe {
+        range
+            .MoveEndpointByUnit(
+                TextPatternRangeEndpoint_End,
+                TextUnit_Character,
+                (len as i32) - (end as i32),
+            )
+            .ok()?
+    };
+    unsafe { range.Select().ok()? };
+    let selection = unsafe { pattern.GetSelection().ok()? };
+    let length = unsafe { selection.Length().ok()? };
+    if length < 1 {
+        return None;
+    }
+    let range = unsafe { selection.GetElement(0).ok()? };
+    let text = unsafe { range.GetText(-1).ok()? };
+    Some(text.to_string())
+}
+
+/// gate43: read-only tree probe distinguishing Value-only controls, Document
+/// control types, hierarchy level and actual pattern availability. Numeric
+/// and boolean fields only; the caller formats one diagnostic line.
+#[derive(Debug, Clone, Copy)]
+pub struct TreeProbe {
+    pub focused: Option<(i32, bool, bool)>,
+    pub top: Option<(i32, bool, bool)>,
+    pub edit: Option<(i32, i32, bool, bool)>,
+}
+
+pub fn tree_probe(window: isize) -> TreeProbe {
+    let automation: IUIAutomation =
+        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() } {
+            Some(automation) => automation,
+            None => {
+                return TreeProbe {
+                    focused: None,
+                    top: None,
+                    edit: None,
+                }
+            }
+        };
+    let describe = |element: &IUIAutomationElement| {
+        let control = unsafe { element.CurrentControlType().ok() }
+            .map(|id| id.0)
+            .unwrap_or(-1);
+        let text = pattern_of(element).is_some();
+        let value = unsafe {
+            element
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+        }
+        .is_some();
+        (control, text, value)
+    };
+    let focused = focused_element_pinned(window).as_ref().map(describe);
+    let top = unsafe {
+        automation
+            .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
+            .ok()
+    }
+    .map(|element| describe(&element));
+    let mut edit = None;
+    let condition = match unsafe { automation.CreateTrueCondition().ok() } {
+        Some(condition) => condition,
+        None => return TreeProbe { focused, top, edit },
+    };
+    if let Some(top) = unsafe {
+        automation
+            .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
+            .ok()
+    } {
+        edit = find_edit_probe(&top, &condition, 3, 0);
+    }
+    TreeProbe { focused, top, edit }
+}
+
+fn find_edit_probe(
+    element: &IUIAutomationElement,
+    condition: &windows::Win32::UI::Accessibility::IUIAutomationCondition,
+    depth: i32,
+    level: i32,
+) -> Option<(i32, i32, bool, bool)> {
+    let is_edit = unsafe { element.CurrentControlType().ok() }.map(|id| id.0) == Some(50004);
+    if is_edit {
+        let control = unsafe { element.CurrentControlType().ok() }
+            .map(|id| id.0)
+            .unwrap_or(-1);
+        let text = pattern_of(element).is_some();
+        let value = unsafe {
+            element
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+        }
+        .is_some();
+        return Some((level, control, text, value));
+    }
+    if depth <= 0 {
+        return None;
+    }
+    let children = unsafe { element.FindAll(TreeScope_Children, condition).ok() }?;
+    let count = unsafe { children.Length().ok()? };
+    for index in 0..count {
+        let child = unsafe { children.GetElement(index).ok()? };
+        if let Some(found) = find_edit_probe(&child, condition, depth - 1, level + 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub fn format_tree_probe(probe: &TreeProbe) -> String {
+    let describe = |entry: Option<(i32, bool, bool)>| match entry {
+        Some((control, text, value)) => format!(
+            "control={} text_pattern={} value_pattern={}",
+            control, text, value
+        ),
+        None => "control=none".to_string(),
+    };
+    let edit = match probe.edit {
+        Some((level, control, text, value)) => format!(
+            "level={} control={} text_pattern={} value_pattern={}",
+            level, control, text, value
+        ),
+        None => "edit=none".to_string(),
+    };
+    format!(
+        "diag uia tree probe: focused={} top={} {}",
+        describe(probe.focused),
+        describe(probe.top),
+        edit
+    )
+}
+
 /// gate42 audit: the focused element is bound to the target window through
 /// `CurrentNativeWindowHandle`. The correction bar holds the global focus
 /// while open, and a sibling tab or dialog can hold it with an identical

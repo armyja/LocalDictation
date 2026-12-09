@@ -240,6 +240,54 @@ pub fn apply_precondition_verdict(
     }
 }
 
+/// gate43: the saved element identity must resolve to exactly one UIA
+/// candidate. Two identical controls in one window (same RuntimeId exposed
+/// twice, or two candidates whose documents match) yield `Multiple`; a lost
+/// focus or a recreated element yields `None`. Both refuse before writing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElementResolveVerdict {
+    Unique,
+    Multiple,
+    None,
+}
+
+pub fn resolve_element_verdict(
+    saved: Option<&[i32]>,
+    candidates: &[Option<Vec<i32>>],
+) -> ElementResolveVerdict {
+    let Some(saved) = saved else {
+        return ElementResolveVerdict::None;
+    };
+    let matches = candidates
+        .iter()
+        .filter(|candidate| candidate.as_deref() == Some(saved))
+        .count();
+    match matches {
+        0 => ElementResolveVerdict::None,
+        1 => ElementResolveVerdict::Unique,
+        _ => ElementResolveVerdict::Multiple,
+    }
+}
+
+/// gate43: the apply route from the resolved element's actual patterns. A
+/// TextPattern element keeps the verifiable span route; a Value-only element
+/// takes the whole-value splice with same-element pre/post read-back;
+/// neither refuses with the capability gap recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyRoute {
+    TextPatternSpan,
+    ValueWholeSplice,
+    Refuse,
+}
+
+pub fn apply_route_verdict(text_pattern: bool, value_pattern: bool) -> ApplyRoute {
+    match (text_pattern, value_pattern) {
+        (true, _) => ApplyRoute::TextPatternSpan,
+        (false, true) => ApplyRoute::ValueWholeSplice,
+        (false, false) => ApplyRoute::Refuse,
+    }
+}
+
 /// gate42: fragment-anchored precondition. The document is located through
 /// the target window (not the global focus, which the correction bar holds
 /// while open), and the own written fragment anchors the coordinates: the
@@ -422,6 +470,45 @@ pub fn keyboard_span_strategy(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate43_element_resolve_and_route_verdicts_fail_closed() {
+        let saved = vec![42i32, 7i32];
+        let other = vec![42i32, 8i32];
+        // Two identical controls in one window: the saved identity matches
+        // twice, so the write refuses instead of guessing.
+        assert_eq!(
+            resolve_element_verdict(Some(&saved), &[Some(saved.clone()), Some(saved.clone())]),
+            ElementResolveVerdict::Multiple
+        );
+        // A sibling control with a different identity does not match.
+        assert_eq!(
+            resolve_element_verdict(Some(&saved), &[Some(saved.clone()), Some(other.clone())]),
+            ElementResolveVerdict::Unique
+        );
+        // Lost focus / recreated element: no candidate matches.
+        assert_eq!(
+            resolve_element_verdict(Some(&saved), &[Some(other.clone())]),
+            ElementResolveVerdict::None
+        );
+        // No saved identity at all (capture failed): refuse.
+        assert_eq!(
+            resolve_element_verdict(None, &[Some(saved.clone())]),
+            ElementResolveVerdict::None
+        );
+        // Route from actual patterns: TextPattern keeps the span route,
+        // Value-only takes the whole splice, neither refuses.
+        assert_eq!(
+            apply_route_verdict(true, false),
+            ApplyRoute::TextPatternSpan
+        );
+        assert_eq!(apply_route_verdict(true, true), ApplyRoute::TextPatternSpan);
+        assert_eq!(
+            apply_route_verdict(false, true),
+            ApplyRoute::ValueWholeSplice
+        );
+        assert_eq!(apply_route_verdict(false, false), ApplyRoute::Refuse);
+    }
+
     #[test]
     fn gate42_fragment_anchor_locates_span_without_focus_based_document() {
         let wrong: Vec<u16> = "不然是".encode_utf16().collect();

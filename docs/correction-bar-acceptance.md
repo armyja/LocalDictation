@@ -101,6 +101,17 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate43 同元素安全绑定 + 只读树探针：W3 gate42 终态（真实 Store Notepad 两路
+TextPattern 均 false → anchor=NoDocument 写前安全拒绝）证明窗口树方案在真实 Notepad
+未提供 TextPattern，固定身份修复不等于 Notepad 替换已具备能力。gate43：arm 时保存
+焦点元素 RuntimeId+窗口归属（`capture_element_identity`）；apply 时候选路由（定点焦点/
+顶层/深度 3 Edit）收集身份，纯 `resolve_element_verdict` 要求唯一匹配（同窗两控件同文
+→ Multiple 拒绝；失焦/重建 → None 拒绝）；写前重验焦点归属指向该元素；路线由元素实际
+Pattern 决定（纯 `apply_route_verdict`）：TextPattern→选区端点+读回+按键；Value-only→
+整值 splice+同元素前后读回；两者皆无→按键前拒绝并记录能力缺口；后读只接受同元素证据。
+只读探针 `diag uia tree probe: focused/top/edit control/text_pattern/value_pattern`
+区分 Value-only、Document 控件类型、层级与 Pattern 实际可用性。
+
 gate42 文档读取改走目标窗口路由 + 片段锚定：W3 gate41 终态证明 Store Notepad 的 UIA
 Document 外部工具可读、产品 `GetFocusedElement` 读不到——纠错条打开时持有全局焦点，
 焦点路由回答的是条（无 TextPattern），而外部工具从句柄走元素树。修复：文档读取先焦点

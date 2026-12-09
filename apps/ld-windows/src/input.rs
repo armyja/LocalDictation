@@ -449,6 +449,10 @@ pub struct KeyboardTarget {
     /// gate35: the UIA TextPattern selection text observed at arm time, kept
     /// for the apply-time span proof. Names/lengths only in diagnostics.
     uia_selection: Option<String>,
+    /// gate43: the focused element's RuntimeId + window attribution captured
+    /// at arm time, while the target still holds focus. Every later read,
+    /// selection and write resolves through this identity.
+    element_identity: Option<crate::uia_metadata::ElementIdentity>,
 }
 
 impl KeyboardTarget {
@@ -522,6 +526,7 @@ impl KeyboardTarget {
             facts,
             identity,
             uia_selection,
+            element_identity: crate::uia_metadata::capture_element_identity(target.active),
         })
     }
 
@@ -750,6 +755,8 @@ pub struct KeyboardApplyState {
     /// gate42: the own written fragment in UTF-16, anchoring the correction
     /// coordinates in the document read through the target window.
     pub written_utf16: Option<Vec<u16>>,
+    /// gate43: the saved element identity the apply must resolve through.
+    pub element_identity: Option<crate::uia_metadata::ElementIdentity>,
 }
 
 /// gate35: bounded focus restore. The correction bar is an activating window,
@@ -826,22 +833,59 @@ pub fn apply_keyboard_span(
     // moving range endpoints (no offset compensation); the selection and the
     // post-replacement document are both read back. Anything unproven refuses
     // before the body changes, and a mismatched post-read claims nothing.
-    // gate42: the keyboard apply reads the document through the *target
-    // window* as fallback for the focus route: the correction bar holds the
-    // global focus while open, so `GetFocusedElement` can answer for the bar
-    // (no TextPattern) even though the target's edit control exposes one -
-    // which is exactly why external UIA tools saw a Document the product's
-    // focus-based read missed. The own written fragment anchors the
-    // coordinates; the span is selected by moving range endpoints (no offset
-    // compensation); the selection and the post-replacement document are both
-    // read back. Anything unproven refuses before the body changes.
-    let (focus_tp, handle_tp) = crate::uia_metadata::capability_probe(state.active);
+    // gate43: every read, selection and write resolves through the saved
+    // element identity (RuntimeId + window attribution), captured at arm
+    // time while the target held focus. Two identical controls, a lost focus
+    // or a recreated element refuse instead of guessing; the pre-write check
+    // re-verifies that focus attribution points at that element, and the
+    // post-read accepts same-element evidence only.
+    let probe = crate::uia_metadata::tree_probe(state.active);
+    crate::app::note(&crate::uia_metadata::format_tree_probe(&probe));
+    let saved_runtime = state
+        .element_identity
+        .as_ref()
+        .map(|identity| identity.runtime_id.clone());
+    let candidate_ids: Vec<Option<Vec<i32>>> =
+        crate::uia_metadata::candidate_identities(state.active)
+            .into_iter()
+            .map(|identity| Some(identity.runtime_id))
+            .collect();
+    let resolve = ld_core::text_commit_plan::resolve_element_verdict(
+        saved_runtime.as_deref(),
+        &candidate_ids,
+    );
     crate::app::note(&format!(
-        "diag uia capability probe: focus_text_pattern={} window_text_pattern={}",
-        focus_tp, handle_tp
+        "diag corr apply resolve: candidates={} verdict={:?}",
+        candidate_ids.len(),
+        resolve
     ));
-    let document_now = crate::uia_metadata::observe_document_text(state.active)
-        .or_else(|| crate::uia_metadata::document_text_via_window(state.active));
+    let element = match resolve {
+        ld_core::text_commit_plan::ElementResolveVerdict::Unique => {
+            crate::uia_metadata::resolve_saved_element(
+                state.active,
+                saved_runtime.as_deref().unwrap_or(&[]),
+            )
+        }
+        ld_core::text_commit_plan::ElementResolveVerdict::Multiple => None,
+        ld_core::text_commit_plan::ElementResolveVerdict::None => None,
+    };
+    let element = match element {
+        Some(element) => element,
+        None => {
+            return Err("元素身份不可唯一核验，apply 已在按键前停止".into());
+        }
+    };
+    if crate::uia_metadata::focused_runtime_id(state.active).as_deref() != saved_runtime.as_deref()
+    {
+        return Err("焦点归属未指向已保存元素，apply 已在按键前停止".into());
+    }
+    let text_pattern = crate::uia_metadata::element_has_text_pattern(&element);
+    let value_pattern = crate::uia_metadata::element_has_value(&element);
+    let document_now = if text_pattern {
+        crate::uia_metadata::observe_document_text(state.active)
+    } else {
+        crate::uia_metadata::element_value(&element)
+    };
     let now_doc: Option<Vec<u16>> = document_now
         .as_deref()
         .map(|text| text.encode_utf16().collect());
@@ -860,9 +904,10 @@ pub fn apply_keyboard_span(
         end,
         &expected_wrong,
     );
+    let route = ld_core::text_commit_plan::apply_route_verdict(text_pattern, value_pattern);
     crate::app::note(&format!(
-        "diag corr apply precondition: identity_stable={} focus_restored={} anchor={:?}",
-        identity_stable, focus_restored, anchor
+        "diag corr apply precondition: identity_stable={} focus_restored={} anchor={:?} route={:?}",
+        identity_stable, focus_restored, anchor, route
     ));
     match anchor {
         ld_core::text_commit_plan::FragmentAnchorVerdict::NoDocument => {
@@ -874,45 +919,91 @@ pub fn apply_keyboard_span(
         ld_core::text_commit_plan::FragmentAnchorVerdict::SpanMismatch => {
             Err("纠错选区与错文不符，apply 已停止".into())
         }
-        ld_core::text_commit_plan::FragmentAnchorVerdict::Proceed => {
-            let (written_start, written_len) =
-                own.ok_or_else(|| "无可核对的自有写入片段，已停止替换".to_string())?;
-            let _ = (written_start, written_len);
-            let selected = crate::uia_metadata::select_document_span(state.active, start, end)
-                .ok_or_else(|| "UIA 选区不可核验，apply 已停止".to_string())?;
-            if selected.encode_utf16().collect::<Vec<u16>>() != expected_wrong {
-                return Err("选区读回与错文不符，apply 已停止".into());
+        ld_core::text_commit_plan::FragmentAnchorVerdict::Proceed => match route {
+            ld_core::text_commit_plan::ApplyRoute::Refuse => {
+                Err("目标元素未提供 TextPattern 或 ValuePattern，apply 已在按键前停止".into())
             }
-            let replacement_utf16: Vec<u16> = replacement.encode_utf16().collect();
-            // Typing over the verified selection replaces it.
-            win32::send_unicode_backspaces_then(0, &replacement_utf16)?;
-            let after: Option<Vec<u16>> = crate::uia_metadata::observe_document_text(state.active)
-                .as_deref()
-                .map(|text| text.encode_utf16().collect());
-            let expected_after = ld_core::win32_ops::expected_replaced_document(
-                now_doc.as_deref().unwrap_or(&[]),
-                start,
-                end,
-                &replacement_utf16,
-            );
-            let post_ok =
-                ld_core::text_commit_plan::apply_post_verdict(after.as_deref(), &expected_after);
-            crate::app::note(&format!(
-                "diag corr apply post: replacement_len={} post_ok={}",
-                replacement.chars().count(),
-                post_ok
-            ));
-            if !post_ok {
-                return Err("替换后读回核对失败，已停止确认".into());
+            ld_core::text_commit_plan::ApplyRoute::TextPatternSpan => {
+                let (written_start, written_len) =
+                    own.ok_or_else(|| "无可核对的自有写入片段，已停止替换".to_string())?;
+                let _ = (written_start, written_len);
+                let selected = crate::uia_metadata::select_span_on_element(&element, start, end)
+                    .ok_or_else(|| "UIA 选区不可核验，apply 已停止".to_string())?;
+                if selected.encode_utf16().collect::<Vec<u16>>() != expected_wrong {
+                    return Err("选区读回与错文不符，apply 已停止".into());
+                }
+                let replacement_utf16: Vec<u16> = replacement.encode_utf16().collect();
+                // Typing over the verified selection replaces it.
+                win32::send_unicode_backspaces_then(0, &replacement_utf16)?;
+                let after: Option<Vec<u16>> =
+                    crate::uia_metadata::observe_document_text(state.active)
+                        .as_deref()
+                        .map(|text| text.encode_utf16().collect());
+                let expected_after = ld_core::win32_ops::expected_replaced_document(
+                    now_doc.as_deref().unwrap_or(&[]),
+                    start,
+                    end,
+                    &replacement_utf16,
+                );
+                let post_ok = ld_core::text_commit_plan::apply_post_verdict(
+                    after.as_deref(),
+                    &expected_after,
+                );
+                crate::app::note(&format!(
+                    "diag corr apply post: route=text-pattern replacement_len={} post_ok={}",
+                    replacement.chars().count(),
+                    post_ok
+                ));
+                if !post_ok {
+                    return Err("替换后读回核对失败，已停止确认".into());
+                }
+                crate::app::note(&format!(
+                    "diag corr replace span: provenance=text-pattern-verified span={}..{} replacement_len={}",
+                    start,
+                    end,
+                    replacement.chars().count(),
+                ));
+                Ok("text-pattern-verified")
             }
-            crate::app::note(&format!(
-                "diag corr replace span: provenance=text-pattern-verified span={}..{} replacement_len={}",
-                start,
-                end,
-                replacement.chars().count(),
-            ));
-            Ok("text-pattern-verified")
-        }
+            ld_core::text_commit_plan::ApplyRoute::ValueWholeSplice => {
+                let (written_start, written_len) =
+                    own.ok_or_else(|| "无可核对的自有写入片段，已停止替换".to_string())?;
+                let _ = (written_start, written_len);
+                let before: Vec<u16> = now_doc.as_deref().unwrap_or(&[]).to_vec();
+                let replacement_utf16: Vec<u16> = replacement.encode_utf16().collect();
+                let expected_after = ld_core::win32_ops::expected_replaced_document(
+                    &before,
+                    start,
+                    end,
+                    &replacement_utf16,
+                );
+                let spliced: String = String::from_utf16_lossy(&expected_after);
+                crate::uia_metadata::element_set_value(&element, &spliced)
+                    .ok_or_else(|| "ValuePattern 整值写入不可核验，apply 已停止".to_string())?;
+                let after: Option<Vec<u16>> = crate::uia_metadata::element_value(&element)
+                    .as_deref()
+                    .map(|text| text.encode_utf16().collect());
+                let post_ok = ld_core::text_commit_plan::apply_post_verdict(
+                    after.as_deref(),
+                    &expected_after,
+                );
+                crate::app::note(&format!(
+                    "diag corr apply post: route=value-whole replacement_len={} post_ok={}",
+                    replacement.chars().count(),
+                    post_ok
+                ));
+                if !post_ok {
+                    return Err("替换后同元素读回核对失败，已停止确认".into());
+                }
+                crate::app::note(&format!(
+                    "diag corr replace span: provenance=value-whole-verified span={}..{} replacement_len={}",
+                    start,
+                    end,
+                    replacement.chars().count(),
+                ));
+                Ok("value-whole-verified")
+            }
+        },
     }
 }
 
@@ -1069,6 +1160,7 @@ impl EditTarget {
                 },
                 uia_selection: target.uia_selection.clone(),
                 written_utf16: (!target.written.is_empty()).then(|| target.written.clone()),
+                element_identity: target.element_identity.clone(),
             }),
         }
     }
