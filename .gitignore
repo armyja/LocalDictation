@@ -31,3 +31,6 @@ site/content/docs/*.md
 
 # Rust build output
 /target/
+
+# per-gate orchestrator logs (local evidence, not source)
+logs/

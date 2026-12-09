@@ -19,17 +19,24 @@ function Set-Status([string]$s) { Set-Content -Path (Join-Path $Logs 'status.txt
 function Stop-Tree([int]$ProcId) {
   if ($ProcId -gt 0) { & taskkill /T /F /PID $ProcId 2>&1 | Out-Null }
 }
-function Invoke-Capped([string]$Name, [scriptblock]$Body, [string]$LogRel) {
+function Invoke-Capped([string]$Name, [string]$Command) {
+  # D3's proven bat pattern: the exit code is written by cmd itself into a
+  # file (Start-Process .ExitCode was unreliable over SSH), and the 14-minute
+  # watchdog kills the whole process tree on expiry.
   Set-Status "$Name RUNNING"
-  $job = Start-Process -FilePath cmd.exe -ArgumentList '/c', $Body.ToString() -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Logs "$Name.out.log") -RedirectStandardError (Join-Path $Logs "$Name.err.log")
+  $outLog = Join-Path $Logs "$Name.out.log"
+  $exitLog = Join-Path $Logs "$Name.exit"
+  $cmdLine = "$Command > `"$outLog`" 2>&1 & echo EXITCODE=%ERRORLEVEL% > `"$exitLog`""
+  $job = Start-Process -FilePath cmd.exe -ArgumentList '/c', $cmdLine -PassThru -NoNewWindow
   if (-not $job.WaitForExit($StepTimeoutMinutes * 60 * 1000)) {
     Stop-Tree $job.Id
-    Set-Content -Path (Join-Path $Logs "$Name.exit") -Value "EXITCODE=-1 TIMEOUT" -Encoding ASCII
+    Set-Content -Path $exitLog -Value "EXITCODE=-1 TIMEOUT" -Encoding ASCII
     Set-Status "${Name}_TIMEOUT"
     throw "$Name TIMEOUT after $StepTimeoutMinutes minutes"
   }
-  Set-Content -Path (Join-Path $Logs "$Name.exit") -Value "EXITCODE=$($job.ExitCode)" -Encoding ASCII
-  if ($job.ExitCode -ne 0) { Set-Status "${Name}_FAIL"; throw "$Name FAIL exit=$($job.ExitCode)" }
+  $raw = Get-Content -Path $exitLog -ErrorAction SilentlyContinue
+  if ($raw -notmatch 'EXITCODE=(\d+)') { $code = 'UNKNOWN'; Set-Status "${Name}_FAIL" } else { $code = $Matches[1] }
+  if ($code -ne '0') { throw "$Name FAIL exit=$code" }
   Set-Status "$Name DONE"
 }
 try {
@@ -53,26 +60,26 @@ try {
   Set-Location $Root
   $env:CARGO_TARGET_DIR = $T
   $q = [char]34
-  Invoke-Capped '02-fmt' { "cargo fmt --all -- --check" } '02-fmt'
-  Invoke-Capped '03-check' { "cargo check --workspace" } '03-check'
-  Invoke-Capped '04-check-tests' { "cargo check --workspace --tests" } '04-check-tests'
-  Invoke-Capped '05-test-no-run' { "cargo test --workspace --no-run" } '05-test-no-run'
+  Invoke-Capped '02-fmt' 'cargo fmt --all -- --check'
+  Invoke-Capped '03-check' 'cargo check --workspace'
+  Invoke-Capped '04-check-tests' 'cargo check --workspace --tests'
+  Invoke-Capped '05-test-no-run' 'cargo test --workspace --no-run'
 
   Set-Status 'STEP5b OOM retry RUNNING'
   $oom = Select-String -Path (Join-Path $Logs '05-test-no-run.err.log') -Pattern '0xc0000409|LNK1102|1455|rust_oom' -Quiet
   if ($oom) {
-    Invoke-Capped '05b-test-no-run' { "cargo test --workspace --no-run" } '05b-test-no-run'
+    Invoke-Capped '05b-test-no-run' 'cargo test --workspace --no-run'
   } else { Set-Status 'STEP5b no-OOM skip' }
 
-  Invoke-Capped '06-build-exes' { "cargo build -p ld-windows -p ld-settings -p ld-edit-harness" } '06-build-exes'
+  Invoke-Capped '06-build-exes' 'cargo build -p ld-windows -p ld-settings -p ld-edit-harness'
   Set-Status 'STEP6b dll copy RUNNING'
   $dbg = Join-Path $T 'debug'
   New-Item -ItemType Directory -Force -Path $dbg | Out-Null
   foreach ($d in $dlls) { Copy-Item -LiteralPath (Join-Path $dstLib $d) -Destination $dbg -Force }
   Set-Status 'STEP6b dll copy DONE'
 
-  Invoke-Capped '07-test' { "cargo test --workspace --no-fail-fast" } '07-test'
-  Invoke-Capped '08-doc-tests' { "cargo test --workspace --doc" } '08-doc-tests'
+  Invoke-Capped '07-test' 'cargo test --workspace --no-fail-fast'
+  Invoke-Capped '08-doc-tests' 'cargo test --workspace --doc'
 
   Set-Status 'FINAL_GREEN'
   exit 0

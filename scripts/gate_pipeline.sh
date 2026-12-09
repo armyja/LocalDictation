@@ -51,7 +51,7 @@ say "P0 head=$ACTUAL_HEAD branch=$(git branch --show-current)"
 say "P0 uncommitted:"; sed 's/^/    /' "${LOGS}/uncommitted.txt" | tee -a "$EVID"
 
 # ---- resource probe -----------------------------------------------------------
-MAC_FREE_MB="$(vm_stat | awk '/pages free/ {gsub(/\./,"",$3); printf "%d", $3*4096/1048576}')"
+MAC_FREE_MB="$(vm_stat | awk '/^Pages free/ {gsub(/\./,"",$3); printf "%d", $3*4096/1048576}')"
 WIN_FREE_MB="$(ssh -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -Command \"(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory/1024\"" 2>/dev/null | tr -d '\r' || echo 0)"
 say "resource: mac_free=${MAC_FREE_MB}MB win_free=${WIN_FREE_MB}MB"
 RUN_PARALLEL=0
@@ -66,8 +66,9 @@ say "resource: parallel=$RUN_PARALLEL"
 sync_snapshot() {
   say "SYNC tar from HEAD=$HEAD -> $HOST:$ROOT (stage $STAGE for logs)"
   ssh -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path '${STAGE}' | Out-Null\""
-  git archive --format=tar "$HEAD" | ssh -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -Command \"& { \$input | tar -x -C '${ROOT}' }\"" 2>/dev/null \
-    || { git archive --format=tar "$HEAD" > /tmp/ld-gate-src.tar; scp -q /tmp/ld-gate-src.tar "${HOST}:/tmp/ld-gate-src.tar"; ssh "$HOST" "powershell -NoProfile -Command \"tar -x -f C:\\Users\\bb_wj\\AppData\\Local\\Temp\\ld-gate-src.tar -C '${ROOT}'\"" ; }
+  git archive --format=tar "$HEAD" > /tmp/ld-gate-src.tar
+  scp -q /tmp/ld-gate-src.tar "${HOST}:D:/project/ld-sync-staging/ld-gate-src.tar"
+  ssh -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -Command \"tar -x -f D:\\project\\ld-sync-staging\\ld-gate-src.tar -C '${ROOT}'\"" 
   if [ -n "$ARCHIVE_SHA" ]; then
     LOCAL_TAR_SHA="$(git archive --format=tar "$HEAD" | shasum -a 256 | cut -d' ' -f1)"
     say "P0 archive-sha local=$LOCAL_TAR_SHA recorded=$ARCHIVE_SHA"
@@ -134,5 +135,5 @@ scp -q "${HOST}:${ZIP_PATH}" "$LOCAL_ZIP"
 LOCAL_SHA="$(shasum -a 256 "$LOCAL_ZIP" | cut -d' ' -f1)"
 [ "$LOCAL_SHA" = "$(echo "$ZIP_SHA" | tr 'A-F' 'a-f')" ] || { say "SHA_MISMATCH remote=$ZIP_SHA local=$LOCAL_SHA"; exit 6; }
 say "PACK sha=$LOCAL_SHA"
-/Users/armyja/projects/ld-delivery/deliver-zip-to-team.sh "$LOCAL_ZIP" 2>&1 | tee -a "$EVID"
+"${LD_DELIVERY_SH:-$HOME/projects/ld-delivery/deliver-zip-to-team.sh}" "$LOCAL_ZIP" 2>&1 | tee -a "$EVID"
 say "FINAL_GREEN $(date +%H:%M:%S) zip_sha=$LOCAL_SHA"
