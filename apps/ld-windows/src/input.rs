@@ -919,11 +919,9 @@ pub fn apply_keyboard_span(
     }
     let text_pattern = crate::uia_metadata::element_has_text_pattern(&element);
     let value_pattern = crate::uia_metadata::element_has_value(&element);
-    let document_now = if text_pattern {
-        crate::uia_metadata::observe_document_text(state.active)
-    } else {
-        crate::uia_metadata::element_value(&element)
-    };
+    // gate48: the anchor reads the document of the resolved element itself;
+    // a window-route read could anchor on a different element's document.
+    let document_now = crate::uia_metadata::element_document_text(&element);
     let now_doc: Option<Vec<u16>> = document_now
         .as_deref()
         .map(|text| text.encode_utf16().collect());
@@ -968,6 +966,11 @@ pub fn apply_keyboard_span(
                 let selected = crate::uia_metadata::select_span_on_element(&element, start, end)
                     .ok_or_else(|| "UIA 选区不可核验，apply 已停止".to_string())?;
                 if selected.encode_utf16().collect::<Vec<u16>>() != expected_wrong {
+                    crate::app::note(&format!(
+                        "diag corr select mismatch: expected_len={} observed_len={}",
+                        expected_wrong.len(),
+                        selected.chars().count(),
+                    ));
                     return Err("选区读回与错文不符，apply 已停止".into());
                 }
                 let replacement_utf16: Vec<u16> = replacement.encode_utf16().collect();

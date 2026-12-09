@@ -342,6 +342,18 @@ pub fn focused_runtime_id(window: isize) -> Option<Vec<i32>> {
     runtime_id_of(&focused_element_pinned(window)?)
 }
 
+/// gate48: the document of one resolved element through its own patterns
+/// (TextPattern document first, ValuePattern value second), so the anchor and
+/// the post-read are same-element evidence.
+pub fn element_document_text(element: &IUIAutomationElement) -> Option<String> {
+    if let Some(pattern) = pattern_of(element) {
+        let document = unsafe { pattern.DocumentRange().ok()? };
+        let text = unsafe { document.GetText(-1).ok()? };
+        return Some(text.to_string());
+    }
+    element_value(element)
+}
+
 /// gate43: pattern availability on one resolved element, for the route
 /// decision. Booleans only.
 pub fn element_has_text_pattern(element: &IUIAutomationElement) -> bool {
@@ -431,12 +443,12 @@ pub fn resolve_saved_element(window: isize, runtime: &[i32]) -> ResolveOutcome {
             }
         }
     }
-    let element = if distinct.len() == 1 {
+    let distinct_count = distinct.len();
+    let element = if distinct_count == 1 {
         Some(distinct.pop().unwrap())
     } else {
         None
     };
-    let distinct_count = distinct.len();
     ResolveOutcome {
         element,
         raw_matches,
