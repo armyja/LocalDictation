@@ -60,6 +60,12 @@ cargo build --release -p ld-windows -p ld-settings
 - Windows 构建后续由 Developer 3 接手。W3 只做交互式启动、托盘/设置基础点击、截图及现有日志回传；W3 不构建、不搜索模型/磁盘目录、不检查或终止旧进程。失败时回传原始错误和截图。
 - Windows checkout 的 `.venv` 曾被先前的镜像同步误删；Rust 的 fmt/check/test/release 构建不依赖 Python venv。本交接不重建或恢复它。
 
+## gate27 遗留与 gate28 交接口径
+
+- gate27（f79c15a）D3 验证未完成：STEP5 一次 lzma-sys/rustc 0xc0000409（0.4GB 空闲 RAM）同 target 重跑通过；STEP7 触 14 分钟上限时 `win32::settings_launch_tests::settings_process_start_failure_reports_path_and_os_error` 仍 >60s；其余 16/17 harness 370/0；docs 未开始；无 ZIP。判环境/资源嫌疑（源码无无界等待），不重打包 f79c15a。
+- gate28 起：14 分钟上限保留；STEP7 或任一 harness 复发悬挂时 D3 先回传现场（悬挂 harness 名、空闲 RAM、进程树快照）再杀进程树；gate28 包从 978a23f 出。
+- W3 实测矩阵：每目标记录 `diag target tier:` / `diag target refusal:` 行与上屏/纠错/取消结果，作为目标支持矩阵证据。
+
 ## 当前未完成项
 
 - W3 尚未确认新版并排模型包启动成功；托盘与设置窗口的交互验收仍待完成。
