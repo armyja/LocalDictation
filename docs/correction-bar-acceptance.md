@@ -101,6 +101,16 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate37 apply 身份判定时序修复：W3 gate36 harness 证据显示 preflight/commit 前身份稳定、
+focus_restored=true，apply 仍 identity_stable=false——根因是身份判定在**焦点恢复之前**
+执行：纠错条持前台期间目标线程的 GUIThreadInfo.focus 可读为 0，`thread_focus_exists`
+假阴 ⇒ LoudFail。修复：apply 先做有界焦点恢复（经 GetForegroundWindow 验证），再评身份
+三元组 + 线程焦点存在；并加 `diag identity check: expected=… current=… focus_exists=…`
+纯数值/布尔诊断（`format_identity_diag`，+1 测试）。**gate36 不能证明 native edit
+apply**：该轮 harness focused_hwnd==顶层 LDEditHarnessWindow（无独立 Edit 子控件持焦），
+classify 按类名门走 keyboard-only；但其 EM_GETSEL/WM_GETTEXT 实际可读（selection
+source=edit-messages），记录为后续 native 能力扩展候选（EM 探针），本 gate 不放宽。
+
 gate36 Store Notepad（RichEditD2DPT）apply 缺口收口：W3 证据 identity_stable=false /
 readback=edit-messages 与 WM_GETTEXT len=0 矛盾 / uia_span=false 三因定位——① identity
 采样用了 GetForegroundWindow：纠错条打开即夺前台 ⇒ apply 时恒 false；改为**目标派生

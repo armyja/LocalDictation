@@ -768,26 +768,46 @@ pub fn apply_keyboard_span(
     replacement: &str,
     expected_wrong: &str,
 ) -> Result<&'static str, String> {
-    let identity_stable = match state.identity {
-        // gate36: target-derived identity; the bar holding the foreground at
-        // apply time is expected and must not fail the proof.
-        Some(captured) => match win32::target_identity(captured.window) {
-            Some((window, pid, thread)) => {
-                captured.window == window
-                    && captured.pid == pid
-                    && captured.thread == thread
-                    && win32::thread_focus_exists(thread)
-            }
-            None => false,
-        },
-        None => false,
-    };
     let own = state.own_fragment;
     let uia_span = state
         .uia_selection
         .as_deref()
         .is_some_and(|selection| selection == expected_wrong);
+    // gate37 ordering: restore the target's foreground FIRST, then evaluate
+    // the identity. While the correction bar holds the foreground the target
+    // thread's focus field can read 0, so evaluating identity before the
+    // restore failed the proof on every target (gate35/36 W3 rounds:
+    // identity_stable=false with focus_restored=true).
     let focus_restored = restore_foreground_bounded(state.active);
+    let (identity_stable, identity_diag) = match state.identity {
+        Some(captured) => match win32::target_identity(captured.window) {
+            Some((window, pid, thread)) => {
+                let focus_exists = win32::thread_focus_exists(thread);
+                let stable = captured.window == window
+                    && captured.pid == pid
+                    && captured.thread == thread
+                    && focus_exists;
+                (
+                    stable,
+                    ld_core::text_commit_plan::format_identity_diag(
+                        (captured.window, captured.pid, captured.thread),
+                        (window, pid, thread),
+                        focus_exists,
+                    ),
+                )
+            }
+            None => (
+                false,
+                ld_core::text_commit_plan::format_identity_diag(
+                    (captured.window, captured.pid, captured.thread),
+                    (0, 0, 0),
+                    false,
+                ),
+            ),
+        },
+        None => (false, "diag identity check: expected=none".to_string()),
+    };
+    crate::app::note(&identity_diag);
     let mechanism = ld_core::text_commit_plan::corr_apply_mechanism(
         false,
         uia_span,

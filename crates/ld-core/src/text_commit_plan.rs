@@ -209,6 +209,19 @@ pub fn fixture_preflight_verdict(
     FixturePreflight::Proceed
 }
 
+/// gate37: bounded identity diagnostic for the apply path - numbers and
+/// booleans only (hwnds, pid, thread, focus existence), never text.
+pub fn format_identity_diag(
+    expected: (isize, u32, u32),
+    current: (isize, u32, u32),
+    focus_exists: bool,
+) -> String {
+    format!(
+        "diag identity check: expected={} {} {} current={} {} {} focus_exists={}",
+        expected.0, expected.1, expected.2, current.0, current.1, current.2, focus_exists
+    )
+}
+
 /// gate36: honest read-back provenance for bounded diagnostics. A message
 /// read that returns fewer UTF-16 units than the session wrote is unusable
 /// (RichEdit D2D answers WM_GETTEXT with 0), so it must not claim
@@ -297,6 +310,17 @@ pub fn keyboard_span_strategy(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate37_identity_diag_is_numbers_and_booleans_only() {
+        let line = format_identity_diag((0x100, 7, 9), (0x100, 7, 9), true);
+        assert!(line.contains("expected=256 7 9"));
+        assert!(line.contains("current=256 7 9"));
+        assert!(line.contains("focus_exists=true"));
+        let mismatch = format_identity_diag((0x100, 7, 9), (0x200, 7, 11), false);
+        assert!(mismatch.contains("current=512 7 11"));
+        assert!(mismatch.contains("focus_exists=false"));
+    }
+
     #[test]
     fn gate36_readback_provenance_never_claims_unusable_reads() {
         // A zero-length read over a written span is unusable (RichEdit D2D).
