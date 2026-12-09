@@ -1385,26 +1385,40 @@ pub fn apply_keyboard_span(
                     return Err("选区读回与错文不符，apply 已停止".into());
                 }
                 let replacement_utf16: Vec<u16> = replacement.encode_utf16().collect();
-                // Typing over the verified selection replaces it.
-                win32::send_unicode_backspaces_then(0, &replacement_utf16)?;
-                let after: Option<Vec<u16>> =
-                    crate::uia_metadata::observe_document_text(state.active)
-                        .as_deref()
-                        .map(|text| text.encode_utf16().collect());
                 let expected_after = ld_core::win32_ops::expected_replaced_document(
                     now_doc.as_deref().unwrap_or(&[]),
                     start,
                     end,
                     &replacement_utf16,
                 );
-                let post_ok = ld_core::text_commit_plan::apply_post_verdict(
-                    after.as_deref(),
-                    &expected_after,
-                );
+                // SendInput queues the keystrokes. Retry only the read,
+                // using the same element and document source as the anchor.
+                win32::send_unicode_backspaces_then(0, &replacement_utf16)?;
+                let deadline = Instant::now() + ld_core::readback::READBACK_RETRY_DEADLINE;
+                let mut reads = 0;
+                let (post_ok, observed_len) = loop {
+                    reads += 1;
+                    let after = crate::uia_metadata::element_document_text(&element)
+                        .map(|text| text.encode_utf16().collect::<Vec<_>>());
+                    let observed_len = after.as_ref().map(Vec::len);
+                    let matches = ld_core::text_commit_plan::apply_post_verdict(
+                        after.as_deref(),
+                        &expected_after,
+                    );
+                    match ld_core::readback::readback_verdict(matches, Instant::now() >= deadline) {
+                        ld_core::readback::ReadbackVerdict::Match => break (true, observed_len),
+                        ld_core::readback::ReadbackVerdict::Mismatch => {
+                            break (false, observed_len)
+                        }
+                        ld_core::readback::ReadbackVerdict::Retry => {
+                            std::thread::sleep(ld_core::readback::READBACK_RETRY_INTERVAL);
+                        }
+                    }
+                };
                 crate::app::note(&format!(
-                    "diag corr apply post: route=text-pattern replacement_len={} post_ok={}",
-                    replacement.chars().count(),
-                    post_ok
+                    "diag corr apply post: route=text-pattern replacement_len_utf16={} expected_len_utf16={} observed_len_utf16={observed_len:?} reads={reads} post_ok={post_ok}",
+                    replacement_utf16.len(),
+                    expected_after.len(),
                 ));
                 if !post_ok {
                     return Err("替换后读回核对失败，已停止确认".into());

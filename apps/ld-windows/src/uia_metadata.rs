@@ -1188,19 +1188,6 @@ fn pattern_of(element: &IUIAutomationElement) -> Option<IUIAutomationTextPattern
     }
 }
 
-/// gate41: whole-document read through TextPattern, pinned to the target
-/// window (`None` when neither the pinned focus route nor the window route
-/// answers - the apply layer then refuses before any destructive key).
-pub fn observe_document_text(window: isize) -> Option<String> {
-    let pattern = match focused_element_pinned(window).as_ref().and_then(pattern_of) {
-        Some(pattern) => pattern,
-        None => window_route_pattern(window)?,
-    };
-    let document = unsafe { pattern.DocumentRange().ok()? };
-    let text = unsafe { document.GetText(-1).ok()? };
-    Some(text.to_string())
-}
-
 /// gate42 audit: the window route - the top-level element's TextPattern, or
 /// the first Edit control descendant within depth 3.
 fn window_route_pattern(window: isize) -> Option<IUIAutomationTextPattern> {
