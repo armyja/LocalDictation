@@ -128,10 +128,10 @@ say "RESULT mac_rc=$MAC_RC win_rc=$WIN_RC"
 # ---- packaging + delivery on all-green ---------------------------------------
 say "PACK start"
 ssh -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File D:\\project\\ld-packaging\\ld-package.ps1 -Gate ${GATE} -Head ${HEAD}" > "${LOGS}/pack.log" 2>&1 || { say "PACK FAIL"; exit 5; }
-ZIP_PATH="$(grep -o 'ZIP_PATH=.*' "${LOGS}/pack.log" | tail -1 | cut -d= -f2- | tr -d '\r')"
+ZIP_PATH="$(grep -o 'ZIP_PATH=.*' "${LOGS}/pack.log" | tail -1 | cut -d= -f2- | tr -d '\r' | sed 's|\\\\|/|g')"
 ZIP_SHA="$(grep -o 'ZIP_SHA256=.*' "${LOGS}/pack.log" | tail -1 | cut -d= -f2- | tr -d '\r')"
 LOCAL_ZIP="/tmp/LocalDictation-${GATE}-debug.zip"
-scp -q "${HOST}:${ZIP_PATH}" "$LOCAL_ZIP"
+scp -q "${HOST}:D:/project/localdictation-rust-check/packages/LocalDictation-${GATE}-debug.zip" "$LOCAL_ZIP"
 LOCAL_SHA="$(shasum -a 256 "$LOCAL_ZIP" | cut -d' ' -f1)"
 [ "$LOCAL_SHA" = "$(echo "$ZIP_SHA" | tr 'A-F' 'a-f')" ] || { say "SHA_MISMATCH remote=$ZIP_SHA local=$LOCAL_SHA"; exit 6; }
 say "PACK sha=$LOCAL_SHA"
