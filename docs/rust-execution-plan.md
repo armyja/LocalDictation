@@ -408,3 +408,18 @@ gate58 最小可交付修复：
 ### 6.16 下一轮基础插入实测排期（不等全纠错支持）
 
 W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ 离线页 input/textarea/contenteditable（带期望 AutomationId）；④ Explorer 地址栏逐字核证；⑤ VS Code 类/Electron。Edge omnibox 已验证不再重跑错误用例直至子控件可确认。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。
+
+### 6.17 gate59 W3 真机终态登记：B 网页代表目标完整上屏（2026-12-09）
+
+gate59（HEAD `4bbac33`）W3：空白 Edge textarea 经 VB-CABLE 播放受控 `0.wav` 真实 ASR，
+15 条 partial 全部留在产品内、零外部写入（gate58「先写首 partial 再 RefuseUnproven」
+缺陷已消除）；final 经同元素（RuntimeId 绑定）+同全文+同选区位置证明
+`Allow same_element=true`，恰好一份全文上屏：
+「昨天是 monday, today is 礼拜二， the day after to morrow 是星期三。」
+- 与 MANIFEST 期望转写的差异单列、不计写入缺陷：`Monday→monday` 大小写、
+  Monday 后 `，→,` 标点、「tomorrow→to morrow」拆词；正文完整、无重复、无截断。
+- 证据：`%TEMP%\g59-round-seg.txt`、`g59-mid-target/textarea-after.png`；
+  capture SHA-256 `404B5BF9F5120E1A3707493B2A4E91A79A7FFAF0B0D0E3217412456935B77034`；零实例。
+- 物理麦克风（路线 M）未测；独立 Electron 未测（后续另验，不绑本轮）。
+- A 通道：网页 input 独立回归通过，覆盖仍 9/10（不新增覆盖项）。
+- W3 后续以 gate59 包做已有正文与换焦点小矩阵（同窗换字段、重复选区位置等），结果另行登记。

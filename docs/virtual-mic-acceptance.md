@@ -54,6 +54,15 @@
 对照差异记法：`baseline=<MANIFEST 转写>` / `observed=<实际识别全文>` / `diff=<逐字差异或 none>`；
 三者入日志旁证或验收记录，空白/标点差异同样记 diff。
 
+**gate59 路线 V 实测（2026-12-09，空白 Edge textarea）**：
+`baseline=昨天是 Monday， today is 礼拜二， the day after tomorrow 是星期三`；
+`observed=昨天是 monday, today is 礼拜二， the day after to morrow 是星期三。`；
+`diff=Monday→monday（大小写）; Monday 后，→,（标点）; tomorrow→to morrow（拆词）`。
+15 条 partial 零外写，final 经同元素+同全文+同位置证明后一次写入恰好一份 observed 全文；
+证据 `%TEMP%\g59-round-seg.txt`、`g59-mid-target/textarea-after.png`，capture SHA-256
+`404B5BF9F5120E1A3707493B2A4E91A79A7FFAF0B0D0E3217412456935B77034`，零实例。
+路线 M（物理麦克风）未测；与 MANIFEST 的大小写/标点/拆词差异按上行 diff 单列，不计写入缺陷。
+
 ## 5. 按应用/进程采录设备隔离评估（2026-12-09，不构建）
 
 - 现状：`apps/ld-windows/src/audio.rs` 仅 `cpal::default_host().default_input_device()`，
