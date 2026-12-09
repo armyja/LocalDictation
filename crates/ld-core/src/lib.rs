@@ -44,6 +44,7 @@ pub mod wav_capture;
 pub mod win32_ops;
 
 pub mod finalize;
+pub mod focus_watchdog;
 mod gb2312_table;
 
 pub use audio::{load_wav, AudioError, WavAudio};

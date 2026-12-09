@@ -270,10 +270,7 @@ impl SafeEditTarget {
                     error
                 }
             })?;
-        if focused_target() != Some(self.target) || win32::foreground_window() != self.target.active
-        {
-            return Err("输入焦点在写入期间变化；已停止后续上屏，请检查刚才文字".into());
-        }
+        focus_watchdog_wait(&self.target)?;
 
         // The target thread dispatches the synthetic keystrokes after our
         // SendInput returns; an immediate cross-process read can still
@@ -384,6 +381,31 @@ impl SafeEditTarget {
 /// focused pair and its top-level window the foreground window at every
 /// write. No document/selection verification is claimed where the target does
 /// not answer the Edit messages; the tier diagnostic says so.
+/// gate30 candidate 3: bounded post-write focus observation. A transient
+/// mismatch retries inside [`ld_core::focus_watchdog::FOCUS_WATCHDOG_DEADLINE`]
+/// with a per-retry diagnostic; expiry with the focus still wrong fails
+/// loudly. Observation only: re-forcing foreground while the bar process owns
+/// it proved unreliable (gate25), so the watchdog never steals foreground.
+fn focus_watchdog_wait(target: &FocusTarget) -> Result<(), String> {
+    let deadline = Instant::now() + ld_core::focus_watchdog::FOCUS_WATCHDOG_DEADLINE;
+    let mut attempt = 0usize;
+    loop {
+        let stable =
+            focused_target() == Some(*target) && win32::foreground_window() == target.active;
+        match ld_core::focus_watchdog::watchdog_verdict(stable, Instant::now() >= deadline) {
+            ld_core::focus_watchdog::WatchdogVerdict::Stable => return Ok(()),
+            ld_core::focus_watchdog::WatchdogVerdict::Retry => {
+                attempt += 1;
+                crate::app::note(&format!("diag focus watchdog retry: attempt={attempt}"));
+                std::thread::sleep(ld_core::focus_watchdog::FOCUS_WATCHDOG_INTERVAL);
+            }
+            ld_core::focus_watchdog::WatchdogVerdict::Unstable => {
+                return Err("输入焦点在写入期间变化；已停止后续上屏，请检查刚才文字".into())
+            }
+        }
+    }
+}
+
 pub struct KeyboardTarget {
     target: FocusTarget,
     tier: ld_core::text_target::CapabilityTier,
@@ -574,11 +596,8 @@ impl KeyboardTarget {
                 error
             }
         })?;
-        // Focus stability after injection.
-        if focused_target() != Some(self.target) || win32::foreground_window() != self.target.active
-        {
-            return Err("输入焦点在写入期间变化；已停止后续上屏，请检查刚才文字".into());
-        }
+        // Focus stability after injection (bounded watchdog, gate30).
+        focus_watchdog_wait(&self.target)?;
         self.guard
             .confirm_own_write(0, 0)
             .map_err(|reason| denial_message(reason).to_string())?;
