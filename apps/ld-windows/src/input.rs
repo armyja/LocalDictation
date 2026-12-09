@@ -842,8 +842,20 @@ pub fn apply_keyboard_span(
                 end,
             )
             .ok_or_else(|| "纠错选区不在自有写入片段内，已停止替换".to_string())?;
+            // gate40: caret sits at the fragment end; move LEFT to the span
+            // end, select with Shift+LEFT, delete once, then type. The
+            // backspace-toward-span plan deleted the suffix instead (gate39).
+            let plan =
+                ld_core::text_commit_plan::caret_key_plan(written_start + written_len, start, end)
+                    .ok_or_else(|| "纠错选区不在自有写入片段内，已停止替换".to_string())?;
+            let _ = (to_reach_end, delete_len);
             let replacement_utf16: Vec<u16> = replacement.encode_utf16().collect();
-            win32::send_unicode_backspaces_then(to_reach_end + delete_len, &replacement_utf16)?;
+            win32::send_caret_plan_then_text(
+                plan.left_moves,
+                plan.shift_lefts,
+                plan.delete_key,
+                &replacement_utf16,
+            )?;
             let provenance = match mechanism {
                 ld_core::text_commit_plan::CorrApplyMechanism::UiATextPatternSpan => "text-pattern",
                 _ => "keyboard-caret-proof",

@@ -101,6 +101,14 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate40 键盘 span 按键计划修复：W3 核图证实 Notepad 终文「不然是不认识」（6 字）而日志
+span 0..3/delete=3——`send_unicode_backspaces_then(to_reach_end+delete_len)` 的退格
+朝 span 方向**删除而非移动**，保留后缀计算失效。修复：纯 `caret_key_plan(written_end,
+span_start, span_end)`（LEFT 移动 + Shift+LEFT 选择 + 单 Backspace 删除选择；+1 测试
+覆盖首部错词带标点后缀、非零文档偏移、span 贴边、越界）；`send_caret_plan_then_text`
+按此发键。定位/结果不可靠验证时不宣称成功：keyboard 档无读回时 provenance 诊断照记，
+状态语义不变。native 路径与既有安全门不动。
+
 gate39 native 替换常量修复 + 候选按钮口径：W3 gate38 证据「替换后读回核对失败」根因
 是 `replace_selection_em_replace` 发送 **0x00B4（EM_SETRECTNP，不改文本）** 而非
 EM_REPLACESEL 0x00C2（gate26 起注释写错常量）⇒ 文档未变 ⇒ 后读回核对响亮失败、不记忆、

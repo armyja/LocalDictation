@@ -209,6 +209,35 @@ pub fn fixture_preflight_verdict(
     FixturePreflight::Proceed
 }
 
+/// gate40: the key plan for replacing an interior span when the caret sits at
+/// the end of the own written fragment. Backspacing "toward" the span deletes
+/// instead of moving (gate39 W3 evidence: the suffix vanished and the visible
+/// text equalled prefix+replacement), so the plan moves with LEFT, selects the
+/// span with Shift+LEFT, deletes the selection with one Backspace, and the
+/// caller types the replacement. `left_moves` = caret end minus span end,
+/// `shift_lefts` = span length, `delete_key` = 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaretKeyPlan {
+    pub left_moves: usize,
+    pub shift_lefts: usize,
+    pub delete_key: usize,
+}
+
+pub fn caret_key_plan(
+    written_end: usize,
+    span_start: usize,
+    span_end: usize,
+) -> Option<CaretKeyPlan> {
+    if span_end > written_end || span_start > span_end {
+        return None;
+    }
+    Some(CaretKeyPlan {
+        left_moves: written_end - span_end,
+        shift_lefts: span_end - span_start,
+        delete_key: 1,
+    })
+}
+
 /// gate38: the suggestion's wrong span is computed inside the committed
 /// fixture text (relative offsets), while the document keeps whatever was
 /// already there: the absolute span is the write offset plus the relative
@@ -320,6 +349,41 @@ pub fn keyboard_span_strategy(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate40_caret_key_plan_moves_selects_and_deletes_interior_spans() {
+        // Wrong word at the fragment head with a punctuated suffix: caret at
+        // 7, span 0..3 -> 4 LEFT moves, 3 Shift+LEFTs, 1 delete.
+        assert_eq!(
+            caret_key_plan(7, 0, 3),
+            Some(CaretKeyPlan {
+                left_moves: 4,
+                shift_lefts: 3,
+                delete_key: 1
+            })
+        );
+        // Non-zero document offset: fragment 4..11, span 6..9.
+        assert_eq!(
+            caret_key_plan(11, 6, 9),
+            Some(CaretKeyPlan {
+                left_moves: 2,
+                shift_lefts: 3,
+                delete_key: 1
+            })
+        );
+        // Span at the caret end: no moves, just select and delete.
+        assert_eq!(
+            caret_key_plan(7, 4, 7),
+            Some(CaretKeyPlan {
+                left_moves: 0,
+                shift_lefts: 3,
+                delete_key: 1
+            })
+        );
+        // Span outside the fragment: no plan, loud failure upstream.
+        assert_eq!(caret_key_plan(7, 0, 9), None);
+        assert_eq!(caret_key_plan(7, 5, 3), None);
+    }
+
     #[test]
     fn gate38_absolute_span_maps_relative_offsets_onto_the_write_offset() {
         // Residual document: write at offset 7, wrong span 0..3 inside the

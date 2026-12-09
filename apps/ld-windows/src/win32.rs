@@ -1155,6 +1155,54 @@ pub fn send_unicode_backspaces_then(backspaces: usize, text: &[u16]) -> Result<(
     send_unicode_events(backspaces, text)
 }
 
+/// gate40: move the caret with LEFT, select with Shift+LEFT, delete the
+/// selection with one Backspace, then type the replacement. Backspacing toward
+/// an interior span deletes instead of moving (gate39 W3 evidence).
+pub fn send_caret_plan_then_text(
+    left_moves: usize,
+    shift_lefts: usize,
+    delete_key: usize,
+    text: &[u16],
+) -> Result<(), String> {
+    const VK_LEFT: u16 = 0x25;
+    const VK_SHIFT: u16 = 0x10;
+    const VK_BACK: u16 = 0x08;
+    let mut events =
+        Vec::with_capacity((left_moves + shift_lefts + delete_key) * 2 + text.len() * 2);
+    for _ in 0..left_moves {
+        events.push(key_input(VK_LEFT, 0, 0));
+        events.push(key_input(VK_LEFT, 0, KEYEVENTF_KEYUP));
+    }
+    for _ in 0..shift_lefts {
+        events.push(key_input(VK_SHIFT, 0, 0));
+        events.push(key_input(VK_LEFT, 0, 0));
+        events.push(key_input(VK_LEFT, 0, KEYEVENTF_KEYUP));
+        events.push(key_input(VK_SHIFT, 0, KEYEVENTF_KEYUP));
+    }
+    for _ in 0..delete_key {
+        events.push(key_input(VK_BACK, 0, 0));
+        events.push(key_input(VK_BACK, 0, KEYEVENTF_KEYUP));
+    }
+    for unit in text {
+        events.push(key_input(0, *unit, KEYEVENTF_UNICODE));
+        events.push(key_input(0, *unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+    }
+    if events.is_empty() {
+        return Ok(());
+    }
+    let accepted = unsafe {
+        SendInput(
+            events.len() as u32,
+            events.as_ptr(),
+            size_of::<Input>() as i32,
+        )
+    };
+    if accepted as usize != events.len() {
+        return Err(last_error("SendInput caret plan"));
+    }
+    Ok(())
+}
+
 /// Liveness of a captured HWND (IsWindow); false means messages cannot be sent
 /// and window-message readback/selection must not be forced.
 /// gate35: raw SetForegroundWindow for the correction-apply focus restore;
