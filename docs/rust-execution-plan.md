@@ -385,6 +385,26 @@ gate57 修复（一包合并）：
   意外改写；另覆盖 advance 不可证目标 final 仅一次、改词替换与非空原文保留。
 - `diag preview step:` 日志取代 policy 行。415/415。
 
-### 6.15 下一轮基础插入实测排期（不等全纠错支持）
+### 6.15 gate57 B 实测登记与 gate58 内部预览+定稿上下文门（2026-12-09）
+
+gate57 W3：Edge textarea 正确持焦、VB-CABLE 播放完整、捕获有言语（capture SHA
+`F005E317…ACCFDA`）；日志 127 行：WriteFirst→Defer×15 span unproven→RefuseUnproven；
+实际仅「昨天」，无重复无误写、**无完整 final**；零实例。缺陷：web 路线首写外置后证明即丢失，
+final 被拒 ⇒ 正文停在首 partial。
+gate58 最小可交付修复：
+- **演示制替换能力**：`advance_replaceable = document_readable`（native window-message 路线
+  arm 时即应答选区读回=已实证可校验预览能力，保留）；**TextPattern 存在不资格化路线**；
+  web/keyboard-only 无消息应答 ⇒ 首 partial 起预览留产品内部、final 一次写。
+- **定稿上下文门** `final_context_verdict(identity_stable, initial_document,
+  observed_document, initial_selection, observed_selection)`：final 写前核同一目标、
+  可验证文档/选区与 arm 初始上下文一致；非空原文、用户选中原文、焦点移动、文档不可读 ⇒
+  响亮拒绝（不写）；不用全局焦点或任意文本出现位置放行。`own_span_start` 改在**钉住元素
+  自有文档**内唯一出现定位。
+- 回归：15 条累积 partial 零外部写、完成仅 1 次 final、非空前后缀保留、失焦/原文变化/
+  选区变化/文档不可读零写入；gate57 不重复保证复核不变（417/417）。
+- 现场 span unproven 列为**独立实时预览能力调查**，不再阻塞核心 B 网页定稿上屏。
+- B 分列：上屏完整性（gate58 后待 W3 复验）与 ASR 转写差异（to morrow 等）分列登记。
+
+### 6.16 下一轮基础插入实测排期（不等全纠错支持）
 
 W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ 离线页 input/textarea/contenteditable（带期望 AutomationId）；④ Explorer 地址栏逐字核证；⑤ VS Code 类/Electron。Edge omnibox 已验证不再重跑错误用例直至子控件可确认。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。

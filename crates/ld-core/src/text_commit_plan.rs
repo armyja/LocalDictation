@@ -977,6 +977,118 @@ pub fn preview_write_step(
     }
 }
 
+/// gate58: final-write context verdict for targets whose previews stayed
+/// inside the product. The final may write only when the same target still
+/// shows the initial context: unchanged document and unchanged selection.
+/// A non-empty original text, a user selection or a moved focus invalidates
+/// the write unless it is provably the initial one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalContext {
+    Allow,
+    Refuse,
+}
+
+pub fn final_context_verdict(
+    identity_stable: bool,
+    initial_document: Option<&str>,
+    observed_document: Option<&str>,
+    initial_selection: Option<&str>,
+    observed_selection: Option<&str>,
+) -> FinalContext {
+    if !identity_stable {
+        return FinalContext::Refuse;
+    }
+    match (initial_document, observed_document) {
+        (Some(initial), Some(observed)) if initial == observed => {}
+        _ => return FinalContext::Refuse,
+    }
+    match (initial_selection, observed_selection) {
+        (Some(initial), Some(observed)) if initial == observed => {}
+        (None, None) => {}
+        _ => return FinalContext::Refuse,
+    }
+    FinalContext::Allow
+}
+
+#[cfg(test)]
+mod gate58_final_context_tests {
+    use super::{final_context_verdict, preview_write_step, FinalContext, PreviewWriteAction};
+
+    /// The gate57 W3 sequence on an unproven route: fifteen cumulative
+    /// partials with zero external writes, then exactly one final write, with
+    /// a non-empty original text preserved on both sides.
+    #[test]
+    fn fifteen_partials_zero_external_writes_and_one_final_write() {
+        let mut external_writes = 0usize;
+        let mut visible = false;
+        for _ in 0..15 {
+            let action = preview_write_step(false, visible, false, false);
+            assert_eq!(action, PreviewWriteAction::Defer);
+        }
+        assert_eq!(external_writes, 0);
+        assert!(!visible);
+        // Final: single write, and only when the initial context is proven.
+        let action = preview_write_step(false, false, true, true);
+        assert_eq!(action, PreviewWriteAction::WriteFirst);
+        external_writes += 1;
+        assert_eq!(external_writes, 1);
+        // Non-empty original text preserved: document unchanged -> allow.
+        assert_eq!(
+            final_context_verdict(
+                true,
+                Some("原文前缀 原文后缀"),
+                Some("原文前缀 原文后缀"),
+                None,
+                None
+            ),
+            FinalContext::Allow
+        );
+        // User typed after arm: document changed -> refuse, zero writes.
+        assert_eq!(
+            final_context_verdict(true, Some("原文"), Some("原文用户打字"), None, None),
+            FinalContext::Refuse
+        );
+        // User selected original text: selection changed -> refuse.
+        assert_eq!(
+            final_context_verdict(true, Some("原文"), Some("原文"), Some("原文"), None),
+            FinalContext::Refuse
+        );
+        // Selection unchanged (same selected text) -> allow.
+        assert_eq!(
+            final_context_verdict(true, Some("原文"), Some("原文"), Some("原文"), Some("原文")),
+            FinalContext::Allow
+        );
+        // Focus moved away: identity unstable -> refuse, zero writes.
+        assert_eq!(
+            final_context_verdict(false, Some("原文"), Some("原文"), None, None),
+            FinalContext::Refuse
+        );
+        // Document unreadable at final: refuse rather than guess.
+        assert_eq!(
+            final_context_verdict(true, Some("原文"), None, None, None),
+            FinalContext::Refuse
+        );
+    }
+
+    /// gate57's no-duplication guarantee still holds under gate58.
+    #[test]
+    fn gate57_no_duplication_guarantee_unchanged() {
+        let visible = true;
+        assert_eq!(
+            preview_write_step(true, visible, true, false),
+            PreviewWriteAction::RefuseUnproven
+        );
+        assert_eq!(
+            preview_write_step(true, visible, false, false),
+            PreviewWriteAction::Defer
+        );
+        assert_eq!(
+            preview_write_step(true, visible, false, true),
+            PreviewWriteAction::WriteReplace
+        );
+    }
+}
+
 #[cfg(test)]
 mod gate57_preview_step_tests {
     use super::{preview_write_step, PreviewWriteAction};

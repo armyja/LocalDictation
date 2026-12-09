@@ -453,10 +453,15 @@ pub struct KeyboardTarget {
     /// at arm time, while the target still holds focus. Every later read,
     /// selection and write resolves through this identity.
     element_identity: Option<crate::uia_metadata::ElementIdentity>,
-    /// gate57: whether the target's replacement capability is provable up
-    /// front (window selection messages or a pinned UIA TextPattern). When
-    /// false, every partial stays inside the product and the final writes once.
+    /// gate57/58: whether the target's replacement capability is demonstrated
+    /// (native window-message route answers selection read-back at arm time,
+    /// or a proven replacement was demonstrated mid-session). When false, every
+    /// partial stays inside the product and the final writes once behind the
+    /// context gate.
     advance_replaceable: bool,
+    /// gate58: arm-time context for the final-write proof.
+    initial_document: Option<String>,
+    initial_selection: Option<String>,
 }
 
 impl KeyboardTarget {
@@ -470,8 +475,18 @@ impl KeyboardTarget {
             Ok((_, start, end)) => (true, Some(start.min(end.max(start)))),
             Err(_) => (false, None),
         };
+        // gate58: replaceability is demonstrated, not predicted. The native
+        // window-message route answers the selection read-back at arm time
+        // (snapshot_bounded succeeded above) and keeps its proven verifiable
+        // preview capability. TextPattern presence alone does not qualify a
+        // route: web controls keep previews inside the product and write the
+        // final once behind the context gate below.
+        let initial_document = crate::uia_metadata::focused_element_pinned_pub(target.active)
+            .and_then(|element| crate::uia_metadata::element_document_text(&element));
         let text_pattern = crate::uia_metadata::observe_text_pattern();
-        let advance_replaceable = document_readable || text_pattern.is_some();
+        let initial_selection = text_pattern
+            .as_ref()
+            .and_then(|observation| observation.selection_text.clone());
         let uia_selection = text_pattern
             .as_ref()
             .and_then(|observation| observation.selection_text.clone());
@@ -538,7 +553,9 @@ impl KeyboardTarget {
             identity,
             uia_selection,
             element_identity,
-            advance_replaceable,
+            advance_replaceable: document_readable,
+            initial_document,
+            initial_selection,
         })
     }
 
@@ -655,6 +672,30 @@ impl KeyboardTarget {
                 crate::app::note("diag final refused: preview written and span unproven");
                 return Err("已写入预览且替换证明丢失，final 未追加也未误删".to_string());
             }
+            ld_core::text_commit_plan::PreviewWriteAction::WriteFirst if is_final => {
+                // gate58: the final of an internal-preview route writes at the
+                // caret only when the same target still shows the initial
+                // context; global focus or an arbitrary text position never
+                // qualifies.
+                let observed_document =
+                    crate::uia_metadata::focused_element_pinned_pub(self.target.active)
+                        .and_then(|element| crate::uia_metadata::element_document_text(&element));
+                let observed_selection = crate::uia_metadata::observe_text_pattern()
+                    .and_then(|observation| observation.selection_text);
+                let context = ld_core::text_commit_plan::final_context_verdict(
+                    self.identity_stable(),
+                    self.initial_document.as_deref(),
+                    observed_document.as_deref(),
+                    self.initial_selection.as_deref(),
+                    observed_selection.as_deref(),
+                );
+                crate::app::note(&format!("diag final context: {context:?}"));
+                if context != ld_core::text_commit_plan::FinalContext::Allow {
+                    return Err(
+                        "定稿上下文不可核验（目标/文档/选区变化），final 未写入".to_string()
+                    );
+                }
+            }
             _ => {}
         }
         // gate31: a dead captured HWND must not force window-message
@@ -746,7 +787,14 @@ impl KeyboardTarget {
                 }
             }
         }
-        self.write_with_delete(session_id, replacement, delete)
+        self.write_with_delete(session_id, replacement, delete)?;
+        // gate58: the write above replaced a proven own span (or made the
+        // first write); record the demonstrated capability only for a proven
+        // replacement, never for a bare first write.
+        if !self.written.is_empty() && delete {
+            self.advance_replaceable = true;
+        }
+        Ok(())
     }
 
     /// gate57: start offset of this session's own written fragment: the
@@ -756,7 +804,10 @@ impl KeyboardTarget {
         if let Some(start) = self.written_start {
             return Some(start);
         }
-        let document = crate::uia_metadata::observe_document_text(self.target.focus)?;
+        // gate58: the fragment is located in the pinned element's own
+        // document, never in a global or window-route read.
+        let document = crate::uia_metadata::focused_element_pinned_pub(self.target.focus)
+            .and_then(|element| crate::uia_metadata::element_document_text(&element))?;
         let fragment = String::from_utf16_lossy(&self.written);
         let first = document.find(fragment.as_str())?;
         if document[first + fragment.len()..].contains(fragment.as_str()) {

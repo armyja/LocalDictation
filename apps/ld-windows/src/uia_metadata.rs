@@ -881,6 +881,12 @@ pub fn format_tree_probe(probe: &TreeProbe) -> String {
 /// while open, and a sibling tab or dialog can hold it with an identical
 /// document; without the binding the fragment anchor could pass on the wrong
 /// control and the write would land there while staying self-consistent.
+/// gate58: the pinned focused element of a window, public for the
+/// same-element final-context proof.
+pub fn focused_element_pinned_pub(window: isize) -> Option<IUIAutomationElement> {
+    focused_element_pinned(window)
+}
+
 fn focused_element_pinned(window: isize) -> Option<IUIAutomationElement> {
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
