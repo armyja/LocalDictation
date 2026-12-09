@@ -90,8 +90,14 @@ ValuePattern/TextPattern 均读回单个换行 len=1 未开录，不推定恢复
 - 候选 C：测试窗期间把全局默认切到 CABLE 再切回——全局路由改动，本轮避免（Lead 指令）。
 - 结论：评估期无现成隔离；W3 下一轮只读核 VB-CABLE 实际默认输入/输出，不匹配不改全局。
 
-## 6. 代表目标选择（本轮后）
+## 6. gate65 最后一轮受控听写（2026-12-10）
 
-- 先用路线 V 在**一个**已验证 A 通道目标（建议 Edge 离线页 textarea）跑通 B 链路；
-- 再按 W3 排期补 Explorer / VS Code / 独立 Electron 的 A 通道正文；
-- 路线 M 留待物理麦克风在场时做，不与路线 V 同轮混跑（避免默认设备误判）。
+- **VS Code 编辑区末尾插入通过。** 隔离编辑器内存原文 `BEFORE|AFTER`，状态栏 `Ln 1, Col 13`
+  证实光标在末尾。录音期间正文未变，停止后得到一份定稿，原文保留。中点未测。
+  转写为「昨天是 monday， today is 礼拜二， the day after tomorrow 是星期三。」，
+  与基线的差异为 Monday 大小写和句末标点。独立录音 `%TEMP%/g65vs-capture.wav`，
+  SHA-256 `4F0E3CE01B20090ABC88B36B1927C94FAE1FEB207129FDEC96F5C7FF81FDE8AA`。
+  正文和日志证据为 `g65vs-after.png`、`g65vs-round-seg.txt`。
+- **标准多行 Edit 未通过。** 初始文档不可读，录音中没有上屏，定稿被安全拒绝。进程指向
+  已存在的捕获路径，因此没有独立 WAV。证据为 `g65hn-after.png`、`g65hn-round-seg.txt`。
+- 路线 M 物理麦克风仍待验。
