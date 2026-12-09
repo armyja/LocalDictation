@@ -62,6 +62,29 @@ pub fn format_focus_diag(
 /// `replacement` (the post-replacement read-back contract for the
 /// correction apply path). Out-of-range bounds clamp instead of panicking so
 /// a stale span fails the comparison loudly rather than crashing.
+/// gate34: verify that the post-set_selection read-back actually shows the
+/// expected slice at the expected span. The read-back tuple carries the
+/// WHOLE document plus the observed selection offsets, so the selection text
+/// must be taken as `document[observed]` - comparing the whole document to
+/// the expected slice (the gate26 defect) mismatches for every non-trivial
+/// document and fails the replacement closed forever.
+pub fn replace_span_selection_verified(
+    document: &[u16],
+    observed_start: usize,
+    observed_end: usize,
+    expected_start: usize,
+    expected_end: usize,
+    expected_slice: &[u16],
+) -> bool {
+    if observed_start != expected_start || observed_end != expected_end {
+        return false;
+    }
+    match document.get(observed_start..observed_end) {
+        Some(slice) => slice == expected_slice,
+        None => false,
+    }
+}
+
 pub fn expected_replaced_document(
     before: &[u16],
     start: usize,
@@ -92,6 +115,33 @@ pub fn send_message_op_name(message: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selection_verification_uses_the_slice_not_the_whole_document() {
+        // Document "不然是记下来，" (7 UTF-16 units), expected slice "不然是".
+        let document: Vec<u16> = "不然是记下来，".encode_utf16().collect();
+        let slice: Vec<u16> = "不然是".encode_utf16().collect();
+        // Correct offsets: verified through the slice.
+        assert!(replace_span_selection_verified(
+            &document, 0, 3, 0, 3, &slice
+        ));
+        // The gate26 defect compared the whole document to the slice; make
+        // sure that shape of comparison would have failed (regression pin).
+        assert!(document != slice);
+        // Wrong observed offsets fail closed.
+        assert!(!replace_span_selection_verified(
+            &document, 1, 4, 0, 3, &slice
+        ));
+        // Out-of-range observed span fails closed.
+        assert!(!replace_span_selection_verified(
+            &document, 0, 99, 0, 3, &slice
+        ));
+        // Mismatching slice content fails closed.
+        let other: Vec<u16> = "记下来".encode_utf16().collect();
+        assert!(!replace_span_selection_verified(
+            &document, 0, 3, 0, 3, &other
+        ));
+    }
+
     use super::*;
 
     #[test]

@@ -8,6 +8,9 @@ touch 接线及其后的「学习暂停时 remember 响亮报错」修正）。�
 
 1. 清理旧实例：任务管理器结束所有 `ld-windows.exe`/`ld-settings.exe`，只留一个待测实例。
 2. 设置隔离目录：`LD_SETTINGS_DIR=%TEMP%\ld-gate20-corr`。
+   **CLI/隐藏控制台调用必须与目标实例使用同一个 `LD_SETTINGS_DIR`**：实例锁与
+   控制通道按该目录定位，缺失时 CLI 报「未找到实例」——这是调用约定，不是产品
+   选区 bug；gate33 W3 首跑即因此误报，设隔离变量后成功。
    `ld-windows` 与 `ld-settings` 都经 `default_settings_path()` 读该变量，因此本次会话的
    `settings.toml` 与 `lexicon.sqlite3` 都落在隔离目录内；`LOCALAPPDATA\LocalDictation`
    下的永久词库完全不被读写。

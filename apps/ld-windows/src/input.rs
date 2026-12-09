@@ -41,11 +41,31 @@ pub fn replace_span_via_control(
     // foreground (the correction bar and any overlay can hold it safely).
     let before: Vec<u16> = snapshot_bounded(control)?.0;
     win32::set_selection(control, start, end)?;
-    let (selected_text, observed_start, observed_end) = snapshot_bounded(control)?;
-    if selected_text != expected_selected.encode_utf16().collect::<Vec<u16>>()
-        || observed_start != start
-        || observed_end != end
-    {
+    let (document, observed_start, observed_end) = snapshot_bounded(control)?;
+    let expected_slice: Vec<u16> = expected_selected.encode_utf16().collect();
+    // gate34: the read-back carries the whole document plus observed
+    // selection offsets; verify the SLICE at the offsets (the gate26 defect
+    // compared the whole document to the slice and always mismatched).
+    // Bounded fixed diagnostics only: lengths, offsets, no text.
+    let verified = ld_core::win32_ops::replace_span_selection_verified(
+        &document,
+        observed_start,
+        observed_end,
+        start,
+        end,
+        &expected_slice,
+    );
+    if !verified {
+        eprintln!(
+            "diag replace span check: span={}..{} observed={}..{} expected_len={} observed_doc_len={} observed_slice_len={}",
+            start,
+            end,
+            observed_start,
+            observed_end,
+            expected_slice.len(),
+            document.len(),
+            observed_end.saturating_sub(observed_start),
+        );
         return Err("无法核对纠错选区，已停止替换".into());
     }
     let next: Vec<u16> = replacement.encode_utf16().collect();
