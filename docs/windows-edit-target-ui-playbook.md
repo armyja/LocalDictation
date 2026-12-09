@@ -111,3 +111,11 @@
 - **修复**：`input.rs::snapshot_bounded`——全部 5 处快照调用点改为 300 ms / 30 ms 有界传输重试（`ld_core::readback::transport_verdict` 纯逻辑 + 测试）；到期仍失败则响亮报错「目标输入框在 300 ms 内未响应 Windows 消息：<原错误>」；不一致判定与 fail-loud 语义不变，真实挂死不被吞。
 - **新诊断**（仅 Debug 日志）：`diag win32 message timeout: op=<消息名> code=<1460> elapsed_ms=… window_alive=… foreground=… target_thread_alive=…` 用于裁决「目标前台/线程仍存活」假设；`diag readback transport retry: <原错误>` 标记每次传输重试。
 - **gate18 验收口径**：D3 隔离 Debug 构建（继续 `LD_CAPTURE_WAV`）；W3 只跑 0.wav；成功路径应无 cancel，或失败路径带 op 标签与存活字段；捕获 WAV 供音节比较。
+
+## VS Code 隔离 profile 启动说明（gate53 排期）
+
+1. 临时空白文件：`type nul > %TEMP%\ld-blank.txt`（不碰真实配置/工作区）。
+2. 隔离 profile 启动：`code.exe --user-data-dir=%TEMP%\ld-vscode-profile --extensions-dir=%TEMP%\ld-vscode-ext --disable-workspace-trust --disable-telemetry %TEMP%\ld-blank.txt`。
+3. 若 Release Notes 窗口抢占焦点：先关闭该窗口再点击编辑器区；以产品 `diag uia focus probe:` 与页内/界面可见状态确认真实焦点后再发输入。
+4. VS Code 不重复计独立 Electron：Electron 通道需另外的独立 Electron 应用实例，VS Code 计入自身目标行。
+5. harness 单行模式：`ld-edit-harness.exe --single-line`（默认多行保留），用于 legacy Notepad 类回归。

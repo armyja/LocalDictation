@@ -1514,9 +1514,13 @@ pub(crate) mod app {
             actual_focus_id.as_deref(),
         );
         note(&format!(
-            "diag fixture child focus: expected_present={} actual_present={} verdict={:?}",
+            "diag fixture child focus: expected_present={} actual_present={} id_matches_expected={} verdict={:?}",
             expected_focus_id.is_some(),
             actual_focus_id.is_some(),
+            match (expected_focus_id.as_deref(), actual_focus_id.as_deref()) {
+                (Some(expected), Some(actual)) => expected == actual,
+                _ => false,
+            },
             child_verdict
         ));
         if child_verdict == ld_core::text_commit_plan::ChildFocusVerdict::Mismatch {

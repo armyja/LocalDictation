@@ -93,11 +93,19 @@ fn main() {
         const ES_MULTILINE: u32 = 0x0004;
         const ES_AUTOVSCROLL: u32 = 0x0040;
         const ES_WANTRETURN: u32 = 0x1000;
+        // gate53: optional single-line mode for the legacy Notepad-class
+        // regression; the default stays multiline.
+        let single_line = std::env::args().any(|a| a == "--single-line");
+        let edit_styles = if single_line {
+            WS_CHILD | WS_VISIBLE
+        } else {
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN
+        };
         let edit = CreateWindowExW(
             0x0000_0200, // WS_EX_CLIENTEDGE
             edit_class.as_ptr(),
             std::ptr::null(),
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+            edit_styles,
             20,
             50,
             860,

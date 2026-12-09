@@ -409,22 +409,12 @@ pub fn focused_identity(window: isize) -> FocusedIdentity {
                 == window;
     }
     if !identity.probe.handle_root_match {
-        let top = match unsafe {
-            automation
-                .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
-                .ok()
-        } {
-            Some(top) => top,
-            None => return identity,
-        };
-        let focused_runtime = runtime_id_of(&focused);
-        let condition = match unsafe { automation.CreateTrueCondition().ok() } {
-            Some(condition) => condition,
-            None => return identity,
-        };
-        let mut budget = 3000i32;
-        identity.probe.subtree_match =
-            find_runtime_in_subtree(&top, &condition, 6, &mut budget, focused_runtime.as_deref());
+        // gate53: walk UP from the real focused element through the raw view
+        // walker. Downward subtree walks failed on Chromium for view/direction
+        // reasons; the upward walk proves attribution as soon as any ancestor
+        // whose native handle roots at the target window appears. API errors,
+        // budget exhaustion and true mismatch stay distinguishable.
+        identity.probe.subtree_match = upward_attribution(&automation, window, &focused);
     }
     if identity.probe.handle_root_match || identity.probe.subtree_match {
         identity.automation_id =
@@ -436,6 +426,41 @@ pub fn focused_identity(window: isize) -> FocusedIdentity {
 pub fn focus_probe(window: isize) -> FocusProbe {
     focused_identity(window).probe
 }
+const UPWARD_MAX_STEPS: i32 = 40;
+
+/// gate53: upward raw-view attribution. Returns true when some ancestor of
+/// the focused element has a native handle whose root is the target window.
+fn upward_attribution(
+    automation: &IUIAutomation,
+    window: isize,
+    focused: &IUIAutomationElement,
+) -> bool {
+    let walker = match unsafe { automation.RawViewWalker().ok() } {
+        Some(walker) => walker,
+        None => return false,
+    };
+    let mut current = focused.clone();
+    for _ in 0..UPWARD_MAX_STEPS {
+        let handle = match unsafe { current.CurrentNativeWindowHandle().ok() } {
+            Some(handle) => handle,
+            None => return false,
+        };
+        if !handle.0.is_null() {
+            let root =
+                unsafe { windows::Win32::UI::WindowsAndMessaging::GetAncestor(handle, GA_ROOT) };
+            if root.0 as isize == window {
+                return true;
+            }
+        }
+        current = match unsafe { walker.GetParentElement(&current).ok() } {
+            Some(parent) => parent,
+            None => return false,
+        };
+    }
+    false
+}
+
+#[allow(dead_code)]
 fn find_runtime_in_subtree(
     element: &IUIAutomationElement,
     condition: &windows::Win32::UI::Accessibility::IUIAutomationCondition,

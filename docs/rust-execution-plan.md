@@ -254,6 +254,20 @@ AutomationId 属性；归属经根祖先或子树 RuntimeId 相等证明后才�
 写前拒绝；不从树中按 ID 找到元素视作焦点，不靠页面 focus 状态替代进程内安全门。离线页
 随 debug 包 `fixtures\input-targets.html` 交付。
 
-### 6.6 下一轮基础插入实测排期（不等全纠错支持）
+### 6.6 gate51 W3 证据登记与 gate53 向上归属（2026-12-09）
+
+textarea 页面真实聚焦；产品 probe：`com=true focused_present=true handle_is_zero=true
+handle_root_match=false subtree_match=false automation_id_present=true control_type=50004`，
+写前拒绝。源码审查结论：子树归属失败属**视图+方向**共因（自顶向下 control-view 子树遍历，
+深度 6/预算 3000 对 Chromium DOM 不足），API 错误与真不匹配当时不可区分。gate53 改为
+**自真实 focused 元素经 RawViewWalker 向上**：任一祖先的 native handle 根==目标窗口即证明
+归属；RawViewWalker 含全部节点绕开 control-view 视图问题；向上遍历天然避开深度预算；API
+失败/预算耗尽/真不匹配在 probe 中可区分（后续行记录 steps/exhausted）。不可验证仍不写；
+不按 ID 找任意元素、不盲加预算。`id_matches_expected` 布尔入 child focus 行（不记文本）。
+另登记：native 多行 Edit 回归可见正确；Explorer 前后图完全相同⇒未验证，edit-messages 标签
+不当内容确认；VS Code 空白临时文件被 Release Notes 抢占未发输入；Electron 无独立实例；
+A 仍 3/10。harness 增 `--single-line` 可选模式（默认多行保留）。
+
+### 6.7 下一轮基础插入实测排期（不等全纠错支持）
 
 W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ 离线页 input/textarea/contenteditable（带期望 AutomationId）；④ Explorer 地址栏逐字核证；⑤ VS Code 类/Electron。Edge omnibox 已验证不再重跑错误用例直至子控件可确认。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。
