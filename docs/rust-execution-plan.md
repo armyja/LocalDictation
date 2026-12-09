@@ -433,3 +433,24 @@ gate59（HEAD `4bbac33`）W3：空白 Edge textarea 经 VB-CABLE 播放受控 `0
 - W3 将以 gate59 本地夹具副本补具可见 DOM 选区偏移的中点测试：不建新包、不改产品。
 - 证据：`%TEMP%\g59s2-round-seg.txt`、`g59s2-switched/after.png`、`g59s-textarea-after.png`。
 - 状态不变：A 9/10；B 空白网页受控音频完整上屏通过；物理麦克风与独立 Electron 未测。
+
+### 6.19 gate59 中点终态登记：代表场景关闭（2026-12-09）
+
+- 中点场景（已有正文网页目标）：DOM activeElement 与 `sel=5..5` 在 start 前和 stop 前
+  均已证实，原文「前缀AAA后缀BBB」不变；写入序列
+  Defer→WriteFirst→final context `Allow same_element=true`→session end。
+- 最终文档精确为「前缀AAA昨天是 Monday， today is 礼拜二， the day after tomorrow 是星期三。后缀BBB」
+  （`sel=59..59`、`len=64`）：确认恰好一份完整 final 插在前缀与后缀之间，不再是 §6.18 的
+  「原文后追加」观察。§6.18「中点未测」至此关闭，本代表场景验证完成。
+- 证据：`%TEMP%\g59mid-before.png`、`g59mid-before-stop.png`、`g59mid-after.png`、
+  `g59mid-round-seg.txt`（105 行）；播放器成功，零实例。本轮无 LD_CAPTURE_WAV 独立录音
+  落盘，不引用旧捕获冒充本轮证据。
+- 与已过的空白网页完整上屏、同窗换字段安全拒绝同列登记；以上仅代表本网页代表目标，
+  不扩为所有浏览器或物理录音通过。A 仍 9/10，B 空白网页受控音频完整上屏通过。
+
+本代表场景收尾后的剩余验收（明确未关项，先不开新 gate）：
+1. 独立 Electron：样本可用性未证——先取得可用独立实例（隔离 profile／真 editable 态）再测 A/B；
+2. 真实听写（B 通道）扩大目标：其它浏览器／网页控件、Explorer 地址栏编辑态、VS Code 类编辑面等
+   逐目标真机上屏（§6.16 基础矩阵剩余项）；
+3. 物理麦克风（路线 M）：人在场念固定脚本 + 目检截图，未测；
+4. Notepad 等目标的纠错（C 通道）：纠错替换与记忆的真机证据未在本轮覆盖。
