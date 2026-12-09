@@ -285,6 +285,15 @@ InsertFixture 两路皆丢。gate54 修复：三种期望命令统一构造+`wir
 不在 staging 内；验收说明以此为准。VS Code 隔离新窗仍停 Welcome/Chat 未发输入；
 独立 Electron 与 Explorer 仍无正文证据；A=7/10。
 
-### 6.8 下一轮基础插入实测排期（不等全纠错支持）
+### 6.8 gate54 W3 专项终态与 B 通道预演文档（2026-12-09）
+
+gate54 专项：官方参数正确透传；dry 正/错两例均不写；真实入口错 ID 明确 Mismatch 无修改；
+正确 ID 仅 textarea 实际正文正确（%TEMP%\g54-round-seg.txt 34 行 + g54-step*.png，零实例）。
+A 保持 7/10：本轮补 fixture 安全门证据，不新增覆盖项。W3 下轮先补 Explorer / VS Code /
+可用的独立 Electron，不为这些目标先开新包。B 通道预演：`docs/virtual-mic-acceptance.md`
+给出路线 V（VB-CABLE 受控基准，MANIFEST 期望转写）与路线 M（物理麦克风，无固定基准、
+人工目检）的最短步骤与判据；应用采集=系统默认录音设备（无选择 UI），路线切换靠改默认。
+
+### 6.9 下一轮基础插入实测排期（不等全纠错支持）
 
 W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ 离线页 input/textarea/contenteditable（带期望 AutomationId）；④ Explorer 地址栏逐字核证；⑤ VS Code 类/Electron。Edge omnibox 已验证不再重跑错误用例直至子控件可确认。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。
