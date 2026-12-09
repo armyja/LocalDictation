@@ -53,6 +53,8 @@ pub struct LexiconState {
     /// `learning_enabled` from the legacy settings file (Python default true).
     pub learning_enabled: bool,
     pub learning_status: String,
+    /// First page index of the windowed lexicon list (large-lexicon node).
+    pub page: usize,
 }
 
 /// Headless-testable state of the read-only 试句预览 card. The preview never
@@ -218,6 +220,9 @@ impl SettingsApp {
             .into_iter()
             .filter(|entry| self.matches_query(entry))
             .collect();
+        // The window is clamped after every mutation because refresh is the
+        // single place all list changes funnel through.
+        self.clamp_lexicon_page();
     }
 
     fn matches_query(&self, entry: &EntryRow) -> bool {
@@ -628,6 +633,57 @@ impl App for SettingsApp {
 }
 
 impl SettingsApp {
+    /// Half-open window `[start, end)` of the current page of entries.
+    pub fn lexicon_window(&self) -> (usize, usize) {
+        ld_core::lexicon_list::page_slice(self.lexicon.entries.len(), self.lexicon.page)
+    }
+
+    pub fn next_page(&mut self) {
+        self.lexicon.page += 1;
+        self.clamp_lexicon_page();
+    }
+
+    pub fn prev_page(&mut self) {
+        self.lexicon.page = self.lexicon.page.saturating_sub(1);
+        self.clamp_lexicon_page();
+    }
+
+    fn clamp_lexicon_page(&mut self) {
+        self.lexicon.page =
+            ld_core::lexicon_list::clamp_page(self.lexicon.entries.len(), self.lexicon.page);
+    }
+
+    /// Live problems of the open edit card; abbreviation mode validates the
+    /// term and the abbreviation flag only (the textareas do not save then).
+    pub fn edit_card_issues(&self) -> ld_core::lexicon_list::EditCardIssues {
+        let Some(term) = self.lexicon.editing.clone() else {
+            return ld_core::lexicon_list::EditCardIssues::default();
+        };
+        let abbreviation = self.lexicon.edit_abbreviation;
+        let existing: Vec<String> = self
+            .lexicon
+            .entries
+            .iter()
+            .filter(|entry| entry.term != term)
+            .map(|entry| entry.term.clone())
+            .collect();
+        ld_core::lexicon_list::validate_edit_card(
+            &term,
+            if abbreviation {
+                ""
+            } else {
+                &self.lexicon.edit_automatic
+            },
+            if abbreviation {
+                ""
+            } else {
+                &self.lexicon.edit_candidates
+            },
+            abbreviation,
+            &existing,
+        )
+    }
+
     fn lexicon_page(&mut self, ui: &mut Ui<'_>) {
         let mut query = self.lexicon.query.clone();
         let mut new_term = self.lexicon.new_term.clone();
@@ -679,7 +735,34 @@ impl SettingsApp {
                     add_clicked = true;
                 }
             });
-            let entries = self.lexicon.entries.clone();
+            let total = self.lexicon.entries.len();
+            let (window_start, window_end) = self.lexicon_window();
+            let mut page_delta = 0i32;
+            ui.card().children(|ui| {
+                ui.row().gap(8).children(|ui| {
+                    if total == 0 {
+                        ui.text("词库为空。");
+                    } else {
+                        ui.text(format_args!(
+                            "第 {}–{} 条，共 {} 条",
+                            window_start + 1,
+                            window_end,
+                            total
+                        ));
+                    }
+                    if ui.button("上一页").clicked() {
+                        page_delta = -1;
+                    }
+                    if ui.button("下一页").clicked() {
+                        page_delta = 1;
+                    }
+                });
+            });
+            self.lexicon.page = ld_core::lexicon_list::clamp_page(
+                total,
+                (self.lexicon.page as i32 + page_delta).max(0) as usize,
+            );
+            let entries: Vec<EntryRow> = self.lexicon.entries[window_start..window_end].to_vec();
             for entry in entries {
                 let term = entry.term.clone();
                 let aliases: Vec<String> = entry.aliases.clone();
@@ -712,6 +795,16 @@ impl SettingsApp {
                 let mut abbreviation = self.lexicon.edit_abbreviation;
                 let mut save_clicked = false;
                 let mut cancel_clicked = false;
+                let issues = self.edit_card_issues();
+                let save_blocked = !issues.is_empty();
+                let issue_lines: Vec<String> = issues
+                    .term
+                    .iter()
+                    .chain(issues.abbreviation.iter())
+                    .chain(issues.automatic.iter())
+                    .chain(issues.candidates.iter())
+                    .cloned()
+                    .collect();
                 ui.card().children(|ui| {
                     ui.column().gap(6).children(|ui| {
                         if abbreviation {
@@ -722,7 +815,14 @@ impl SettingsApp {
                         ui.textarea(&mut automatic).placeholder("每行一个变体");
                         ui.text("只作候选变体（candidates）：");
                         ui.textarea(&mut candidates).placeholder("每行一个候选");
-                        if ui.button("保存编辑").clicked() {
+                        for line in &issue_lines {
+                            ui.text(format_args!("⚠ {line}"));
+                        }
+                        if ui
+                            .button("保存编辑")
+                            .disabled(save_blocked)
+                            .clicked()
+                        {
                             save_clicked = true;
                         }
                         if ui.button("取消").clicked() {
@@ -986,6 +1086,61 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         (SettingsApp::open(&path), path)
+    }
+
+    #[test]
+    fn lexicon_page_window_and_navigation_clamp() {
+        let (mut app, path) = temp_app("page-window");
+        for index in 0..130 {
+            app.add_term(&format!("词{index:04}")).unwrap();
+        }
+        assert_eq!(app.lexicon.entries.len(), 130);
+        assert_eq!(app.lexicon_window(), (0, 60));
+        app.next_page();
+        assert_eq!(app.lexicon_window(), (60, 120));
+        app.next_page();
+        assert_eq!(app.lexicon_window(), (120, 130));
+        app.next_page();
+        assert_eq!(app.lexicon_window(), (120, 130));
+        app.prev_page();
+        assert_eq!(app.lexicon_window(), (60, 120));
+        // Removing entries below the current window clamps instead of
+        // pointing past the end of the list.
+        app.lexicon.page = 2;
+        for index in (0..130).step_by(2) {
+            app.remove_term(&format!("词{index:04}")).unwrap();
+        }
+        assert_eq!(app.lexicon.entries.len(), 65);
+        assert!(app.lexicon.page <= 1);
+        let (start, end) = app.lexicon_window();
+        assert!(end <= 65 && start < end);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edit_card_issues_validate_live_without_saving() {
+        let (mut app, path) = temp_app("edit-card-live");
+        app.add_term("礼拜二").unwrap();
+        app.add_term("Redis").unwrap();
+        app.begin_edit("礼拜二").unwrap();
+        assert!(app.edit_card_issues().is_empty());
+        app.lexicon.edit_automatic = "礼八二".to_string();
+        app.lexicon.edit_candidates = "礼八二".to_string();
+        let issues = app.edit_card_issues();
+        assert_eq!(issues.candidates.len(), 1);
+        app.lexicon.edit_automatic = "礼八二\n\u{7}".to_string();
+        app.lexicon.edit_candidates = String::new();
+        let issues = app.edit_card_issues();
+        assert!(!issues.automatic.is_empty());
+        // Abbreviation mode ignores the textareas (they do not save there).
+        app.add_term("MA").unwrap();
+        app.begin_edit("MA").unwrap();
+        app.lexicon.edit_abbreviation = true;
+        app.lexicon.edit_automatic = "\u{7}\u{7}".to_string();
+        assert!(app.edit_card_issues().is_empty());
+        app.lexicon.edit_abbreviation = false;
+        assert!(!app.edit_card_issues().automatic.is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

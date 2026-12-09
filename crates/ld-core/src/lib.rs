@@ -21,6 +21,7 @@ pub mod formatting;
 pub mod hotkey;
 pub mod hotkey_binding;
 pub mod lexicon_editor;
+pub mod lexicon_list;
 pub mod lexicon_store;
 pub mod phonetic;
 mod pinyin_if_table;
