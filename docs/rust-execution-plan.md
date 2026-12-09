@@ -169,7 +169,8 @@ flowchart TD
   - **Windows 真机/交互验收率 5/30（17%）**。范围=`rust-p2-acceptance.md` 30 条矩阵；仅计具备 Windows 真机或交互桌面证据（人工或交互桌面自动化）者：浏览器后退 hook 拦截（交互桌面）、实时链路（gate18 CLI+VB-CABLE+Edit 活体）、选区（活体+自动集成）、状态机（活体日志）、音频采集（活体）。纯单测 ✅ 项（状态机语义、模型目录缺失、回调不阻塞等）只计入实现口径，不计入本率；CLI TriggerDown 不等同物理热键验收。
 - **仍缺实现（在范围内）**：无——大词库虚拟列表与编辑卡实时校验已完成（`lexicon_list.rs` + 设置窗接线，2026-12-09）；剩余为真机/交互验收项与 P2 边角。已补齐：learning_enabled 运行时门控与 `learn_from_post_voice_edit`/`touch_matched_hotwords` 接线（提交 f1d85e0 及后续门控修正：watch 仅在学习开启且 ≤512 字时 arm，touch 在 FinalAccepted 后计数入日志）；F9/纠错候选 UI 连接（`crates/ld-core/src/correction_protocol.rs` 纯协议 + `ld-settings --correction` cpui 纠错条 + 主进程 apply/remember/suggest 接线，提交 7cb401b）；utterance 奇数长度 PCM 运行时校验（f1d85e0）。
 - **W3/用户手验清单**：物理 MOUSE5 按住/松开与物理麦克风、设置窗交互（IME 组合/候选窗/键盘导航/DPI/滚动/内存）、托盘点击行为（用户自验）、UIPI/密码框/浏览器导航等矩阵 ⬜ 项。
-- **用户暂缓范围维持**：不扩 RichEdit/浏览器自绘输入框；不加 smart_correct HTTP 客户端；托盘点击/菜单项行为不自动化；不做 Release 发布/打包；`--open-settings` 单实例窗口复用保持 backlog。
+- **用户暂缓范围维持（2026-12-08 口径，部分已被 P0 取代）**：~~不扩 RichEdit/浏览器自绘输入框~~（**superseded by 第 6 节 P0 核心能力口径，2026-12-09**：RichEdit/浏览器自绘/现代客户端输入框进入 P0 验收范围；历史标识保留）；不加 smart_correct HTTP 客户端；托盘点击/菜单项行为不自动化；不做 Release 发布/打包；`--open-settings` 单实例窗口复用保持 backlog。
+- **P0 核心能力口径（2026-12-09 新增，详见第 6 节）**：「Windows 尽可能支持所有可编辑输入框的听写输入」为最核心能力与 P0 验收目标。核心指标=听写正确写入目标输入框。三条独立证据通道分别记录：A 合成插入（需目标实际正文）、B 真实麦克风/ASR 端到端（实际正文）、C 可验证替换/纠错（全文与确认记录）。**基础插入验证分母 10，已验证 2（20%）**；纠错 C 通道：多行 Edit 已验证、Store Notepad 待 gate47 最终证据；B 通道 0/10。**原 93%（57/61）为实现节点移植口径，不代表新范围**（见第 6 节说明），不作为新总体完成率。
 
 ## 5. 优先级 Backlog（P0 主流程 / P1 重要功能 / P2 兼容性边角）
 
@@ -177,3 +178,39 @@ flowchart TD
 - **未来可选节点 / 待讨论（用户决定 2026-12-08，现在不实现）**：① Windows 离线首版只支持标准 Edit 输入框——`read_selection` 的 UIA/剪贴板平台扩展（win32/clipboard/subprocess）与浏览器自绘输入框支持降为后续 backlog，标准 Edit 选区路径维持首版范围；② smart_correct 默认 HTTP 客户端（Gemini/OpenAI/Wikipedia/Ollama）暂缓——离线首版只保留现有可注入接口，家庭内网版以后另行决定。③ **低优先级 backlog（gate12 观察，2026-12-09，现不实现）**：`ld-windows.exe --open-settings` 重复调用会再创建一个 `ld-settings` 窗口/进程（W3 记录为非阻塞观察项）；单实例聚焦/窗口复用留待以后决定，当前每次调用独立 spawn 属预期行为。
 - **P1（重要功能）**：托盘人工验收（用户自验）；物理 MOUSE5 交互桌面复测与 W2 的 ignored 测试；UIPI/密码框/IME 组合等矩阵人工项；设置窗后续节点：大词库虚拟列表、编辑卡实时校验（**唯一仍缺实现的在范围节点**）；学习接线与 F9/纠错条 UI 连接已完成（f1d85e0、7cb401b），纠错条待 D3 重建 + W3 交互验收（按住说话→定稿后若命中高置信近音词应弹出纠错条）；缩写分支、试句预览、导入/导出页、配置迁移、learning_enabled 控件/持久化已完成。
 - **P2（兼容性/边角，记录不阻塞）**：jieba 未移植（extract_context_tokens 回退）；phonetic 词组多音字消歧未移植；NFKC 在 phonetic 中为近似实现（error_classify 用精确 NFKC）；casefold≈to_lowercase；Python dict/set 迭代序≈BTreeMap 序；find_longest_match 的 j2len 携带问题已收口（2026-12-09）：当前 CPython 的 j2len 为每调用局部变量，旧移植误做跨调用携带，在 "abba" vs "aaaababa" 上产出 size-4 假块；改为每调用局部后与 CPython 及暴力 LCS 差分一致，并新增边界不变量 + 暴力对照两测试；pron_index 同音键下替换值顺序受 dict 迭代序影响（已按序无关比对，键集合差分一致）；rare-Han 无 pypinyin 条目时 initial/final 回退为 ("") 而 Python 回退为字符本身（边缘，待差分确认）；Python `sqlite3 timeout=0.5` 忙等待未复刻（rusqlite 默认忙超时，单写者场景影响极小）；edit_term 的 entries aliases_json 解析在 Python 为硬失败、Rust 为容错回退（边缘）；utterance save_utterance 奇数长度 PCM 在 Python 报 ValueError("PCM16LE requires whole samples.")、Rust 仅 debug_assert（release 静默写入，边缘，待 IO 节点补运行时校验）；utterance_stats by_status Python 为 dict、Rust 为保序 Vec（差分已按 pair 序列比对一致）；设置窗文件对话框在交互桌面的实际行为（默认目录/过滤器显示/Unavailable 回退路径）待人工验证；`import_bundle` 只经 corrections 重建词条，无纠正规则的独立热词条不过 export→import round-trip（Python 合同，已在测试注释记录）；导出 JSON 为 serde pretty 格式（Python json.load 兼容，已验证），与 Python json.dumps 缩进风格不同（格式合同为 JSON 语义而非字节）。config_migration：清空 [corrections] 时，toml_edit 删键会带走键上附着的注释，Python tomlkit 保留（键/语义全等，仅注释保全差异，差分测试带语义回退）；hotwords 键缺失时 tomlkit 追加到文档尾、toml_edit 插入根键区末尾（语义等）。settings_write：Python `save_boolean_setting` 允许集为 {join_spaced_uppercase, recording_indicator}，无 learning_enabled 写路径（用户手工编辑 TOML）；Rust 侧扩展允许集以支持设置窗控件，写机制不变。
+## 6. P0 核心能力：Windows 支持所有可编辑输入框的听写输入（2026-12-09 新增）
+
+**目标与核心指标**：听写正确写入目标输入框。分别记录、互不替代：
+
+- **A 合成插入**：CLI 合成正文注入目标，需目标**实际正文**读回/截图证明。
+- **B 真实麦克风/ASR 端到端**：物理麦克风→ASR→前台输入框，实际正文证明。
+- **C 可验证替换/纠错**：纠错条 apply/remember，全文精确读回 + 隔离库确认记录。
+
+Notepad 的纠错阻塞（gate38–47 线）**不阻塞**其他输入框的 A/B 基础输入验证。
+
+### 6.1 代表性矩阵（分母 10；安全拒绝单列不宽放）
+
+| # | 目标 | A 合成插入（实际正文） | B 真实 ASR 端到端（实际正文） | C 可验证替换/纠错（全文+确认） |
+|---|------|----------------------|------------------------------|-------------------------------|
+| 1 | Win32 Edit 多行（LDEditHarness） | 已验证（W3 全文截图 g39/g41/g43/g46） | 未测 | 已验证（g41/g43/g46 全文+confirm+关条） |
+| 2 | Win32 Edit 单行（传统 Notepad/搜索框类） | 未测 | 未测 | 未测 |
+| 3 | RichEdit / Store Notepad | 已验证（g40–g46 注入全文截图/读回） | 未测 | 待 gate47 最终证据 |
+| 4 | Explorer 地址栏 | 仅日志、未验实文 | 未测 | 未测 |
+| 5 | 浏览器地址栏（Edge） | 仅日志、未验实文 | 未测 | 未测 |
+| 6 | 网页 input | 仅日志、未验实文 | 未测 | 未测 |
+| 7 | 网页 textarea | 仅日志、未验实文 | 未测 | 未测 |
+| 8 | contenteditable | 仅日志、未验实文 | 未测 | 未测 |
+| 9 | 现代编辑器（VS Code 类） | 未测 | 未测 | 未测 |
+| 10 | Electron 客户端输入框 | 未测 | 未测 | 未测 |
+
+**安全拒绝单列（不宽放安全门）**：密码框、只读文档、无前台/失焦、自有窗口。拒绝判定为单元+日志口径已验证；真机复测（密码框/只读）待排期。
+
+**已验证数量/分母**：A 通道 2/10（20%）；C 通道 1 已验证 + 1 待证据；B 通道 0/10。确有不支持：暂无（尚无目标被证明确不支持；Explorer/Edge/HTML 为未验实文而非确不支持）。
+
+### 6.2 为什么原 93% 不代表新范围
+
+93%（57/61）= 第 2 节实现节点移植口径（Python→Rust 模块移植+门禁绿），分母是**实现节点**；新 P0 范围的分母是**输入目标×证据通道**（10×3），衡量的是机上实际写入。两者不可混用：移植全绿不等于任一目标上写入被正文证明。93% 保留为历史口径，不作新总体完成率。
+
+### 6.3 下一轮基础插入实测排期（不等全纠错支持）
+
+W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ Explorer 地址栏；④ Edge 地址栏；⑤ 网页 input/textarea/contenteditable；⑥ VS Code 类/Electron。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。
