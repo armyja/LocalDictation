@@ -36,11 +36,10 @@ pub fn replace_span_via_control(
     replacement: &str,
     expected_selected: &str,
 ) -> Result<(), String> {
-    // The correction bar holds the foreground while it is open, so SendInput
-    // would type into the bar instead of the document. Restore the target's
-    // top-level window to the foreground and confirm the GUI focus returned
-    // to the Edit child control before injecting (bounded; fails loudly).
-    win32::refocus_target(control)?;
+    // gate26: EM_REPLACESEL through the target Edit's own message queue, so
+    // the replacement no longer depends on which window holds the
+    // foreground (the correction bar and any overlay can hold it safely).
+    let before: Vec<u16> = snapshot_bounded(control)?.0;
     win32::set_selection(control, start, end)?;
     let (selected_text, observed_start, observed_end) = snapshot_bounded(control)?;
     if selected_text != expected_selected.encode_utf16().collect::<Vec<u16>>()
@@ -50,13 +49,14 @@ pub fn replace_span_via_control(
         return Err("无法核对纠错选区，已停止替换".into());
     }
     let next: Vec<u16> = replacement.encode_utf16().collect();
-    win32::send_unicode_replacement(end > start, &next).map_err(|error| {
-        if error == win32::INPUT_REJECTED {
-            "Windows 未接受输入。SendInput 不会绕过 UIPI；如果目标程序以管理员权限运行，请从托盘选择「以管理员身份重新启动」后再试。".to_string()
-        } else {
-            error
-        }
-    })?;
+    win32::replace_selection_em_replace(control, &next)?;
+    // Post-replacement read-back: the document must equal the expected
+    // splice; any mismatch fails loudly and the caller skips the remember.
+    let after: Vec<u16> = snapshot_bounded(control)?.0;
+    let expected_after = ld_core::win32_ops::expected_replaced_document(&before, start, end, &next);
+    if after != expected_after {
+        return Err("替换后读回核对失败，已停止确认".into());
+    }
     Ok(())
 }
 

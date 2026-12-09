@@ -37,6 +37,26 @@ pub fn focus_restore_verdict(
     }
 }
 
+/// The document expected after replacing UTF-16 range `[start, end)` with
+/// `replacement` (the post-replacement read-back contract for the
+/// correction apply path). Out-of-range bounds clamp instead of panicking so
+/// a stale span fails the comparison loudly rather than crashing.
+pub fn expected_replaced_document(
+    before: &[u16],
+    start: usize,
+    end: usize,
+    replacement: &[u16],
+) -> Vec<u16> {
+    let len = before.len();
+    let start = start.min(len);
+    let end = end.min(len).max(start);
+    let mut out = Vec::with_capacity(len - (end - start) + replacement.len());
+    out.extend_from_slice(&before[..start]);
+    out.extend_from_slice(replacement);
+    out.extend_from_slice(&before[end..]);
+    out
+}
+
 pub fn send_message_op_name(message: u32) -> String {
     match message {
         0x000C => "WM_SETTEXT".into(),
@@ -66,6 +86,22 @@ mod tests {
     #[test]
     fn unknown_messages_get_a_stable_hex_label() {
         assert_eq!(send_message_op_name(0x0123), "message-0123");
+    }
+
+    #[test]
+    fn expected_replaced_document_splices_the_replacement_into_the_span() {
+        let before: Vec<u16> = "不然是记下来，".encode_utf16().collect();
+        let replacement: Vec<u16> = "不认识".encode_utf16().collect();
+        let after = expected_replaced_document(&before, 0, 3, &replacement);
+        assert_eq!(String::from_utf16_lossy(&after), "不认识记下来，");
+        // Empty replacement deletes the span; full-range replacement
+        // overwrites everything; out-of-range bounds clamp.
+        let deleted = expected_replaced_document(&before, 0, 3, &[]);
+        assert_eq!(String::from_utf16_lossy(&deleted), "记下来，");
+        let overwritten = expected_replaced_document(&before, 0, before.len(), &replacement);
+        assert_eq!(String::from_utf16_lossy(&overwritten), "不认识");
+        let clamped = expected_replaced_document(&before, 0, 99, &replacement);
+        assert_eq!(String::from_utf16_lossy(&clamped), "不认识");
     }
 
     #[test]

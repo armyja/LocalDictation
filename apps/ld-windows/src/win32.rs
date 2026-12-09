@@ -862,35 +862,30 @@ pub fn top_level_root(hwnd: Hwnd) -> Hwnd {
     current
 }
 
-/// Bounded focus restore for the correction-apply path: put the target's
-/// top-level window back in front and confirm the GUI focus returned to the
-/// target Edit child control. `foreground == control` alone is never success
-/// (GetForegroundWindow is top-level); the pure verdict lives in
-/// `ld_core::win32_ops::focus_restore_verdict`. Fails loudly at the deadline
-/// so the caller stops instead of injecting into the wrong window.
-pub fn refocus_target(control: Hwnd) -> Result<(), String> {
-    let root = top_level_root(control);
-    let deadline = std::time::Instant::now()
-        + std::time::Duration::from_millis(
-            ld_core::readback::READBACK_RETRY_DEADLINE.as_millis() as u64
-        );
-    loop {
-        unsafe { SetForegroundWindow(root) };
-        let foreground = unsafe { GetForegroundWindow() };
-        let gui_focus = gui_thread_focus().map(|(_active, focus)| focus);
-        let expired = std::time::Instant::now() >= deadline;
-        match ld_core::win32_ops::focus_restore_verdict(
-            foreground, root, gui_focus, control, expired,
-        ) {
-            ld_core::win32_ops::FocusRestoreVerdict::Restored => return Ok(()),
-            ld_core::win32_ops::FocusRestoreVerdict::Retry => {
-                std::thread::sleep(ld_core::readback::READBACK_RETRY_INTERVAL);
-            }
-            ld_core::win32_ops::FocusRestoreVerdict::Failed => {
-                return Err("目标输入框焦点恢复失败，已停止替换".into())
-            }
-        }
+/// Replace the current selection of a standard Edit with `text` through
+/// EM_REPLACESEL (gate26). Foreground-independent: the message travels the
+/// target Edit's own input queue, so the correction bar (or an overlay)
+/// holding the foreground no longer changes where the replacement lands -
+/// the gate25 foreground-lock failure mode disappears. `wParam = 1` keeps
+/// the replacement undoable. The wide string is a local null-terminated
+/// buffer that outlives the synchronous call: SendMessageTimeout does not
+/// return until the target thread has consumed `lParam`, the same
+/// cross-process contract the existing WM_GETTEXT/WM_SETTEXT snapshots rely
+/// on. Bounded by `SEND_MESSAGE_TIMEOUT_MS` with the existing loud timeout
+/// diagnostic; UIPI and refusals fail loudly through the same channel.
+pub fn replace_selection_em_replace(hwnd: Hwnd, text: &[u16]) -> Result<(), String> {
+    let mut units: Vec<u16> = text.to_vec();
+    units.push(0);
+    let replaced = send_message(
+        hwnd,
+        0x00B4, /* EM_REPLACESEL */
+        1,
+        units.as_ptr() as isize,
+    )?;
+    if replaced == 0 && !text.is_empty() {
+        return Err("EM_REPLACESEL 未替换任何字符".into());
     }
+    Ok(())
 }
 
 pub fn gui_thread_focus() -> Option<(Hwnd, Hwnd)> {
