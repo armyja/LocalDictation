@@ -17,8 +17,13 @@ use serde_json::Value;
 fn load_ops() -> Vec<Value> {
     let path = std::env::var("LD_LEXICON_EDITOR_OPS")
         .unwrap_or_else(|_| "/tmp/ld-lexicon-editor-diff.jsonl".to_string());
-    let text =
-        std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("missing corpus {path}: {err}"));
+    // gate35: like the other diff corpora, a missing corpus file skips the
+    // replay instead of panicking - the Windows gate sets the env from its
+    // shared runtime-testdata cache, and hosts without it must not fail.
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        eprintln!("skip: missing corpus {path}");
+        return Vec::new();
+    };
     text.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).expect("corpus line is valid JSON"))

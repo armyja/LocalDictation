@@ -90,6 +90,15 @@ try {
   foreach ($d in $dlls) { Copy-Item -LiteralPath (Join-Path $dstLib $d) -Destination $dbg -Force }
   Set-Status 'STEP6b dll copy DONE'
 
+  # gate35: point the diff-corpus env at the shared runtime-testdata cache so
+  # the Windows gate actually replays them instead of skipping or panicking.
+  $cache = Join-Path $Root 'target\runtime-testdata'
+  $env:LD_LEXICON_EDITOR_OPS = Join-Path $cache 'ld-lexicon-editor-diff.jsonl'
+  $env:LD_UTTERANCES_OPS = Join-Path $cache 'ld-utt-ops.jsonl'
+  $env:LD_UTTERANCES_EXPECT = Join-Path $cache 'ld-utt-expected.json'
+  $env:LD_MIGRATE_EXPECT = Join-Path $cache 'ld-migrate-diff-expected.json'
+  $env:LD_RUNTIME_EXPECT = Join-Path $cache 'ld-runtime-diff-expected.json'
+  $env:LD_SUGGEST_EXPECT = Join-Path $cache 'ld-suggest-diff-expected.json'
   Invoke-Capped '07-test' 'cargo test --workspace --no-fail-fast'
   Invoke-Capped '08-doc-tests' 'cargo test --workspace --doc'
 
