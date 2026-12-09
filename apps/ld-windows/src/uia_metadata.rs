@@ -9,9 +9,70 @@ use ld_core::text_target::UiaObservation;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTextPattern2, IUIAutomationValuePattern, UIA_TextPattern2Id, UIA_TextPatternId,
-    UIA_ValuePatternId,
+    IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationValuePattern,
+    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
+    UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
 };
+
+/// gate41: focused-element TextPattern handle, best effort.
+fn focused_text_pattern() -> Option<IUIAutomationTextPattern> {
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+    let element: IUIAutomationElement = unsafe { automation.GetFocusedElement().ok()? };
+    unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .ok()
+    }
+}
+
+/// gate41: whole-document read through TextPattern (`None` when the target
+/// exposes no TextPattern or any call fails - the apply layer then refuses
+/// before any destructive key).
+pub fn observe_document_text() -> Option<String> {
+    let pattern = focused_text_pattern()?;
+    let document = unsafe { pattern.DocumentRange().ok()? };
+    let text = unsafe { document.GetText(-1).ok()? };
+    Some(text.to_string())
+}
+
+/// gate41: select the character span `[start, end)` of the document by moving
+/// the endpoints of a cloned document range - no offset compensation, the
+/// selection is read back through TextPattern and returned for verification.
+pub fn select_document_span(start: usize, end: usize) -> Option<String> {
+    let pattern = focused_text_pattern()?;
+    let document = unsafe { pattern.DocumentRange().ok()? };
+    let document_text = unsafe { document.GetText(-1).ok()? };
+    let len = document_text.len();
+    let mut range: IUIAutomationTextRange = unsafe { document.Clone().ok()? };
+    unsafe {
+        range
+            .MoveEndpointByUnit(
+                TextPatternRangeEndpoint_Start,
+                TextUnit_Character,
+                start as i32,
+            )
+            .ok()?
+    };
+    unsafe {
+        range
+            .MoveEndpointByUnit(
+                TextPatternRangeEndpoint_End,
+                TextUnit_Character,
+                (len as i32) - (end as i32),
+            )
+            .ok()?
+    };
+    unsafe { range.Select().ok()? };
+    let selection = unsafe { pattern.GetSelection().ok()? };
+    let length = unsafe { selection.Length().ok()? };
+    if length < 1 {
+        return None;
+    }
+    let range = unsafe { selection.GetElement(0).ok()? };
+    let text = unsafe { range.GetText(-1).ok()? };
+    Some(text.to_string())
+}
 
 /// Read-only TextPattern observation for the span-verification step of the
 /// `text-pattern-span` commit plan. TextPattern has no `SetText`: selection

@@ -209,6 +209,43 @@ pub fn fixture_preflight_verdict(
     FixturePreflight::Proceed
 }
 
+/// gate41: the pre-write precondition for a keyboard-tier correction apply.
+/// The document must be readable and equal to the captured document, and the
+/// span must carry exactly the expected wrong text; anything else refuses
+/// before any destructive key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyPrecondition {
+    Proceed,
+    CapabilityMissing,
+    DocumentDrifted,
+    SpanMismatch,
+}
+
+pub fn apply_precondition_verdict(
+    document_at_capture: Option<&[u16]>,
+    document_now: Option<&[u16]>,
+    start: usize,
+    end: usize,
+    expected_wrong: &[u16],
+) -> ApplyPrecondition {
+    let (Some(captured), Some(now)) = (document_at_capture, document_now) else {
+        return ApplyPrecondition::CapabilityMissing;
+    };
+    if captured != now {
+        return ApplyPrecondition::DocumentDrifted;
+    }
+    match now.get(start..end) {
+        Some(slice) if slice == expected_wrong => ApplyPrecondition::Proceed,
+        _ => ApplyPrecondition::SpanMismatch,
+    }
+}
+
+/// gate41: the post-write check - the re-read document must equal the expected
+/// splice, otherwise no remember and no success claim.
+pub fn apply_post_verdict(actual: Option<&[u16]>, expected: &[u16]) -> bool {
+    actual.is_some_and(|actual| actual == expected)
+}
+
 /// gate40: the key plan for replacing an interior span when the caret sits at
 /// the end of the own written fragment. Backspacing "toward" the span deletes
 /// instead of moving (gate39 W3 evidence: the suffix vanished and the visible
@@ -349,6 +386,41 @@ pub fn keyboard_span_strategy(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate41_apply_precondition_and_post_verdict_fail_closed() {
+        let wrong: Vec<u16> = "不然是".encode_utf16().collect();
+        let document: Vec<u16> = "不然是记下来，".encode_utf16().collect();
+        // No UIA document at capture: capability missing, refuse before keys.
+        assert_eq!(
+            apply_precondition_verdict(None, None, 0, 3, &wrong),
+            ApplyPrecondition::CapabilityMissing
+        );
+        // Document changed since capture: drifted, refuse before keys.
+        let drifted: Vec<u16> = "不然是记下，".encode_utf16().collect();
+        assert_eq!(
+            apply_precondition_verdict(Some(&document), Some(&drifted), 0, 3, &wrong),
+            ApplyPrecondition::DocumentDrifted
+        );
+        // Actual hit offset mismatch: the span does not carry the wrong text.
+        let shifted: Vec<u16> = "不是然记下来，".encode_utf16().collect();
+        assert_eq!(
+            apply_precondition_verdict(Some(&document), Some(&document), 1, 4, &wrong),
+            ApplyPrecondition::SpanMismatch
+        );
+        // Correct span: proceed.
+        assert_eq!(
+            apply_precondition_verdict(Some(&document), Some(&document), 0, 3, &wrong),
+            ApplyPrecondition::Proceed
+        );
+        // Post-write: missing read-back or mismatched document fails the
+        // verification, so no remember and no success claim.
+        let expected: Vec<u16> = "不认识记下来，".encode_utf16().collect();
+        assert!(apply_post_verdict(Some(&expected), &expected));
+        assert!(!apply_post_verdict(None, &expected));
+        let wrong_tail: Vec<u16> = "不然是不认识来，".encode_utf16().collect();
+        assert!(!apply_post_verdict(Some(&wrong_tail), &expected));
+    }
+
     #[test]
     fn gate40_caret_key_plan_moves_selects_and_deletes_interior_spans() {
         // Wrong word at the fragment head with a punctuated suffix: caret at

@@ -101,6 +101,14 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate41 键盘 apply 改为可核验 UIA 通道：W3 gate40 终态（注入正确、终文「不然是不认识来，」、
+日志自报 replace ok/remember ok）证明按键计划的发键完成不能代替实际选区与正文读回。
+改为：precondition = 捕获文档 == 当前文档 且 span 携带错文（纯 `apply_precondition_verdict`，
++1 测试含偏移不符/能力缺失/后置失败不记忆）；`select_document_span` 以 range 端点移动选区
+并读回核验（无偏移补偿）；发键替换后整文档读回与期望拼接比对（`apply_post_verdict`）；
+任一未证即按键前拒绝或替换后响亮失败、不记忆。能力不足（无 UIA 文档）明确拒绝 apply，
+保留正常听写插入与 native 严格校验。
+
 gate40 键盘 span 按键计划修复：W3 核图证实 Notepad 终文「不然是不认识」（6 字）而日志
 span 0..3/delete=3——`send_unicode_backspaces_then(to_reach_end+delete_len)` 的退格
 朝 span 方向**删除而非移动**，保留后缀计算失效。修复：纯 `caret_key_plan(written_end,

@@ -747,6 +747,10 @@ pub struct KeyboardApplyState {
     pub identity: Option<ld_core::text_commit_plan::FocusIdentity>,
     pub own_fragment: Option<(usize, usize)>,
     pub uia_selection: Option<String>,
+    /// gate41: the whole document read through UIA TextPattern at capture
+    /// time; `None` means the target exposes no verifiable document and the
+    /// apply must refuse before any destructive key.
+    pub document_at_capture: Option<String>,
 }
 
 /// gate35: bounded focus restore. The correction bar is an activating window,
@@ -780,10 +784,6 @@ pub fn apply_keyboard_span(
     expected_wrong: &str,
 ) -> Result<&'static str, String> {
     let own = state.own_fragment;
-    let uia_span = state
-        .uia_selection
-        .as_deref()
-        .is_some_and(|selection| selection == expected_wrong);
     // gate37 ordering: restore the target's foreground FIRST, then evaluate
     // the identity. While the correction bar holds the foreground the target
     // thread's focus field can read 0, so evaluating identity before the
@@ -819,65 +819,82 @@ pub fn apply_keyboard_span(
         None => (false, "diag identity check: expected=none".to_string()),
     };
     crate::app::note(&identity_diag);
-    let mechanism = ld_core::text_commit_plan::corr_apply_mechanism(
-        false,
-        uia_span,
-        identity_stable,
-        focus_restored,
-        own.is_some(),
+    if !identity_stable {
+        return Err("输入焦点身份已变化，已停止替换".into());
+    }
+    // gate41: the keyboard apply now runs on verified UIA TextPattern state
+    // only. The document is read before and after; the span is selected by
+    // moving range endpoints (no offset compensation); the selection and the
+    // post-replacement document are both read back. Anything unproven refuses
+    // before the body changes, and a mismatched post-read claims nothing.
+    let document_now = crate::uia_metadata::observe_document_text();
+    let captured_doc: Option<Vec<u16>> = state
+        .document_at_capture
+        .as_deref()
+        .map(|text| text.encode_utf16().collect());
+    let now_doc: Option<Vec<u16>> = document_now
+        .as_deref()
+        .map(|text| text.encode_utf16().collect());
+    let expected_wrong: Vec<u16> = expected_wrong.encode_utf16().collect();
+    let precondition = ld_core::text_commit_plan::apply_precondition_verdict(
+        captured_doc.as_deref(),
+        now_doc.as_deref(),
+        start,
+        end,
+        &expected_wrong,
     );
     crate::app::note(&format!(
-        "diag corr apply mechanism: tier=keyboard identity_stable={} focus_restored={} uia_span={} mechanism={:?}",
-        identity_stable, focus_restored, uia_span, mechanism
+        "diag corr apply precondition: identity_stable={} focus_restored={} precondition={:?}",
+        identity_stable, focus_restored, precondition
     ));
-    match mechanism {
-        ld_core::text_commit_plan::CorrApplyMechanism::UiATextPatternSpan
-        | ld_core::text_commit_plan::CorrApplyMechanism::KeyboardCaretProof => {
+    match precondition {
+        ld_core::text_commit_plan::ApplyPrecondition::CapabilityMissing => {
+            Err("目标未提供可核验的 UIA 文档，apply 已在按键前停止".into())
+        }
+        ld_core::text_commit_plan::ApplyPrecondition::DocumentDrifted => {
+            Err("文档在捕获后变化，apply 已停止".into())
+        }
+        ld_core::text_commit_plan::ApplyPrecondition::SpanMismatch => {
+            Err("纠错选区与错文不符，apply 已停止".into())
+        }
+        ld_core::text_commit_plan::ApplyPrecondition::Proceed => {
             let (written_start, written_len) =
                 own.ok_or_else(|| "无可核对的自有写入片段，已停止替换".to_string())?;
-            let (to_reach_end, delete_len) = ld_core::text_commit_plan::keyboard_span_deletion(
-                written_start,
-                written_len,
-                start,
-                end,
-            )
-            .ok_or_else(|| "纠错选区不在自有写入片段内，已停止替换".to_string())?;
-            // gate40: caret sits at the fragment end; move LEFT to the span
-            // end, select with Shift+LEFT, delete once, then type. The
-            // backspace-toward-span plan deleted the suffix instead (gate39).
-            let plan =
-                ld_core::text_commit_plan::caret_key_plan(written_start + written_len, start, end)
-                    .ok_or_else(|| "纠错选区不在自有写入片段内，已停止替换".to_string())?;
-            let _ = (to_reach_end, delete_len);
+            let _ = (written_start, written_len);
+            let selected = crate::uia_metadata::select_document_span(start, end)
+                .ok_or_else(|| "UIA 选区不可核验，apply 已停止".to_string())?;
+            if selected.encode_utf16().collect::<Vec<u16>>() != expected_wrong {
+                return Err("选区读回与错文不符，apply 已停止".into());
+            }
             let replacement_utf16: Vec<u16> = replacement.encode_utf16().collect();
-            win32::send_caret_plan_then_text(
-                plan.left_moves,
-                plan.shift_lefts,
-                plan.delete_key,
-                &replacement_utf16,
-            )?;
-            let provenance = match mechanism {
-                ld_core::text_commit_plan::CorrApplyMechanism::UiATextPatternSpan => "text-pattern",
-                _ => "keyboard-caret-proof",
-            };
-            crate::app::note(&format!(
-                "diag corr replace span: provenance={} span={}..{} delete={} replacement_len={}",
-                provenance,
+            // Typing over the verified selection replaces it.
+            win32::send_unicode_backspaces_then(0, &replacement_utf16)?;
+            let after: Option<Vec<u16>> = crate::uia_metadata::observe_document_text()
+                .as_deref()
+                .map(|text| text.encode_utf16().collect());
+            let expected_after = ld_core::win32_ops::expected_replaced_document(
+                captured_doc.as_deref().unwrap_or(&[]),
                 start,
                 end,
-                delete_len,
+                &replacement_utf16,
+            );
+            let post_ok =
+                ld_core::text_commit_plan::apply_post_verdict(after.as_deref(), &expected_after);
+            crate::app::note(&format!(
+                "diag corr apply post: replacement_len={} post_ok={}",
+                replacement.chars().count(),
+                post_ok
+            ));
+            if !post_ok {
+                return Err("替换后读回核对失败，已停止确认".into());
+            }
+            crate::app::note(&format!(
+                "diag corr replace span: provenance=text-pattern-verified span={}..{} replacement_len={}",
+                start,
+                end,
                 replacement.chars().count(),
             ));
-            if !identity_stable {
-                return Err("输入焦点在替换期间变化；已停止替换".into());
-            }
-            Ok(provenance)
-        }
-        ld_core::text_commit_plan::CorrApplyMechanism::ControlMessages => {
-            unreachable!("keyboard-tier apply never takes the control-message path")
-        }
-        ld_core::text_commit_plan::CorrApplyMechanism::LoudFail => {
-            Err("纠错选区证明不足，已停止替换".into())
+            Ok("text-pattern-verified")
         }
     }
 }
@@ -1034,6 +1051,7 @@ impl EditTarget {
                     _ => None,
                 },
                 uia_selection: target.uia_selection.clone(),
+                document_at_capture: crate::uia_metadata::observe_document_text(),
             }),
         }
     }
