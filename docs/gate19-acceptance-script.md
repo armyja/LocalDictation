@@ -36,13 +36,14 @@ Start-Process -FilePath "D:\project\localdictation-rust-check\target\debug\ld-se
 ```
 
 手动步骤（见 `docs/correction-bar-acceptance.md` 第 1 节）：开「启用个人学习」→
-新增词条 `礼拜二` → 编辑 → automatic 填 `礼八二` → 保存 → 关设置窗。
+新增词条 `不认识` → 编辑 → automatic 填 `不然是` → 保存 → 关设置窗。
 
 ## 4. 触发会话（W3）
 
 播放方式与 gate18 相同（VB-CABLE 回环）：源
-`models\sherpa-onnx-x-asr-…-2026-06-05\test_wavs\0.wav` 一次完整会话。
-主触发未弹出时按验收文档第 3 节备用触发（`平凡` + `平凡的` + `2.wav`）。
+`models\sherpa-onnx-x-asr-…-2026-06-05\test_wavs\2.wav` 一次完整会话
+（主触发夹具 = `不然是`→`不认识`，见验收文档第 2 节核算表）。
+主触发未弹出时按验收文档第 3 节备用触发与阻塞声明执行。
 
 ## 5. 日志核对（脚本化部分）
 
