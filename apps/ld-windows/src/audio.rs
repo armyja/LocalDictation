@@ -530,10 +530,10 @@ mod tests {
             return;
         };
         let model_dir = std::path::PathBuf::from(&model_dir);
-        let capture =
-            std::path::Path::new(&std::env::var("LD_GATE16_CAPTURE").unwrap_or_else(|_| {
-                "build/windows-captures/gate16-20261209/0-cable-output.wav".into()
-            }));
+        let capture_path = std::env::var("LD_GATE16_CAPTURE").unwrap_or_else(|_| {
+            "build/windows-captures/gate16-20261209/0-cable-output.wav".to_string()
+        });
+        let capture = std::path::Path::new(&capture_path);
         if !capture.is_file() {
             eprintln!("skipped: gate16 capture absent");
             return;
