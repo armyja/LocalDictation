@@ -193,6 +193,15 @@ pub fn parse_wire_line(line: &str) -> Option<(ControlCommand, Option<TargetExpec
         "dry" => ControlCommand::InsertDry,
         _ => return None,
     };
+    // gate61: the deterministic fixture-apply verb carries no payload by
+    // design - any trailing token refuses the whole line, so the server
+    // replies malformed and dispatches nothing.
+    if command == ControlCommand::CorrApplyFixture {
+        return match words.next() {
+            None => Some((command, None)),
+            Some(_) => None,
+        };
+    }
     // gate54: a bare command word means "no expectation"; a malformed pid
     // token still refuses the whole line.
     let pid = match words.next() {
@@ -343,7 +352,7 @@ pub fn spawn_control_server_over(
                         match words.next() {
                             Some("start") => dispatch(&senders, HotkeyEvent::TriggerDown),
                             Some("stop") => dispatch(&senders, HotkeyEvent::TriggerUp),
-                            Some("corr") | Some("insert") | Some("dry") => {
+                            Some("corr" | "corr-apply" | "insert" | "dry") => {
                                 // gate54: the shared parse refuses malformed
                                 // expectation lines instead of dropping them.
                                 match parse_wire_line(&line) {
@@ -400,7 +409,6 @@ mod tests {
     fn wire_round_trips_every_command_and_expectation() {
         for command in [
             ControlCommand::CorrFixture,
-            ControlCommand::CorrApplyFixture,
             ControlCommand::InsertFixture,
             ControlCommand::InsertDry,
         ] {
@@ -425,6 +433,16 @@ mod tests {
                     Some(expectation) => assert_eq!(got, Some((expected_word, Some(expectation)))),
                 }
             }
+        }
+        // gate61: corr-apply round-trips bare only; any payload line is
+        // refused by the shared parser (the server then dispatches nothing).
+        let line = wire_payload(&ControlCommand::CorrApplyFixture, None);
+        assert_eq!(
+            parse_wire_line(&line),
+            Some((ControlCommand::CorrApplyFixture, None))
+        );
+        for payload in ["corr-apply 42", "corr-apply 42 Notepad", "corr-apply -"] {
+            assert_eq!(parse_wire_line(payload), None, "{payload}");
         }
     }
 
@@ -500,6 +518,7 @@ mod tests {
     // server holds the single instance for the process lifetime while the
     // loser retries CreateNamedPipeW forever until its ready times out.
     const RT2_PIPE: &str = r"\\.\pipe\LocalDictation.ControlTest.RoundTrip2";
+    const CORR_APPLY_PIPE: &str = r"\\.\pipe\LocalDictation.ControlTest.CorrApply";
     const CROSS_A_PIPE: &str = r"\\.\pipe\LocalDictation.ControlTest.CrossA";
     const CROSS_B_PIPE: &str = r"\\.\pipe\LocalDictation.ControlTest.CrossB";
 
@@ -590,6 +609,34 @@ mod tests {
         assert!(
             elapsed < CONTROL_CONNECT_RETRY_DEADLINE + std::time::Duration::from_millis(500),
             "retry hung past its deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn corr_apply_round_trips_through_server_and_payload_is_refused() {
+        // gate61 regression: the resident server's outer dispatch must route
+        // corr-apply through the shared parser like corr/insert/dry - a
+        // verb-only match there silently dropped the deterministic apply
+        // as "unknown command" and no event ever reached the main loop.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<HotkeyEvent>(8);
+        let senders: Arc<Mutex<Option<SyncSender<HotkeyEvent>>>> = Arc::new(Mutex::new(Some(tx)));
+        let (_server, ready) = spawn_control_server_over(Arc::clone(&senders), CORR_APPLY_PIPE);
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("server ready handshake");
+        let (code, message) = send_over(CORR_APPLY_PIPE, ControlCommand::CorrApplyFixture, None);
+        assert_eq!(code, 0, "corr-apply round trip failed: {message}");
+        assert!(matches!(rx.recv(), Ok(HotkeyEvent::CorrApplyFixture)));
+        // Any payload on the corr-apply verb is refused and not delivered.
+        let (code, message) = send_over(
+            CORR_APPLY_PIPE,
+            ControlCommand::CorrApplyFixture,
+            Some((Some(42), Some("Notepad".to_string()), None)),
+        );
+        assert_eq!(code, 1, "corr-apply payload must refuse: {message}");
+        assert_eq!(
+            rx.try_recv().unwrap_err(),
+            std::sync::mpsc::TryRecvError::Empty
         );
     }
 
