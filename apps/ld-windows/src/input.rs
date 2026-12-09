@@ -414,6 +414,7 @@ pub struct KeyboardTarget {
     written_start: Option<usize>,
     document_readable: bool,
     facts: ld_core::text_commit_plan::TargetCommitFacts,
+    identity: Option<ld_core::text_commit_plan::FocusIdentity>,
 }
 
 impl KeyboardTarget {
@@ -445,11 +446,13 @@ impl KeyboardTarget {
             "diag commit facts: edit={} text-pattern={}",
             facts.edit_messages, facts.text_pattern_selection
         ));
+        // gate31: the keyboard tier's control HWND is transient, so the guard
+        // pins the stable top-level window and identity is checked separately.
         let guard = CommitGuard::arm(
             session_id,
             TargetSnapshot {
                 window: target.active,
-                control: target.focus,
+                control: 0,
                 editable: true,
                 password: false,
             },
@@ -463,6 +466,13 @@ impl KeyboardTarget {
         if let CommitDecision::Denied(reason) = guard.allow_commit(session_id, &initial_focus) {
             return Err(denial_message(reason).into());
         }
+        let identity = win32::focus_identity().map(|(foreground, pid, thread)| {
+            ld_core::text_commit_plan::FocusIdentity {
+                foreground,
+                pid,
+                thread,
+            }
+        });
         Ok(Self {
             target,
             tier,
@@ -471,6 +481,7 @@ impl KeyboardTarget {
             written_start,
             document_readable,
             facts,
+            identity,
         })
     }
 
@@ -514,11 +525,35 @@ impl KeyboardTarget {
             .collect())
     }
 
+    /// gate31: the focused child HWND is transient on console-host/Store
+    /// targets; identity is the stable (foreground, pid, thread) triple and
+    /// HWND churn alone must not fail the commit.
+    fn identity_stable(&self) -> bool {
+        let Some(captured) = self.identity else {
+            return false;
+        };
+        let Some((foreground, pid, thread)) = win32::focus_identity() else {
+            return false;
+        };
+        let comparison = ld_core::text_commit_plan::IdentityComparison {
+            captured,
+            current: ld_core::text_commit_plan::FocusIdentity {
+                foreground,
+                pid,
+                thread,
+            },
+            hwnd_stable: focused_target().map_or(false, |target| target.focus == self.target.focus),
+        };
+        matches!(
+            ld_core::text_commit_plan::identity_verdict(&comparison),
+            ld_core::text_commit_plan::IdentityVerdict::Stable
+        )
+    }
+
     pub fn replace_own_text(&mut self, session_id: u64, replacement: &str) -> Result<(), String> {
-        // Focus-identity guard first: the captured pair must still own the
-        // focus and its top-level window the foreground.
-        if focused_target() != Some(self.target) || win32::foreground_window() != self.target.active
-        {
+        // Focus-identity guard first: the stable (foreground, pid, thread)
+        // triple must still match the captured identity.
+        if !self.identity_stable() {
             return Err("输入焦点身份已变化，已停止上屏".into());
         }
         if win32::modifier_key_down() {
@@ -536,6 +571,14 @@ impl KeyboardTarget {
         if replacement.is_empty() && self.written.is_empty() {
             return Ok(());
         }
+        // gate31: a dead captured HWND must not force window-message
+        // readback/selection; the keyboard contract (focus identity +
+        // foreground stability + SendInput) carries the commit instead.
+        let window_alive = win32::is_window(self.target.focus);
+        crate::app::note(&format!(
+            "diag window liveness: hwnd={} is_window={}",
+            self.target.focus, window_alive
+        ));
         // Plan the commit mechanism from observed facts; a requested span
         // replacement without any span mechanism is a loud refusal, never a
         // silent downgrade to append or whole-value.
@@ -551,6 +594,7 @@ impl KeyboardTarget {
             })?;
         crate::app::note(&format!("diag commit plan: {}", plan.as_str()));
         let mut delete = false;
+        let mut backspaces = 0usize;
         match plan {
             ld_core::text_commit_plan::CommitPlan::WholeValue => {
                 return Err("整值替换语义不适用于聚焦键盘目标，已停止上屏".into())
@@ -571,9 +615,23 @@ impl KeyboardTarget {
                 delete = true;
             }
             _ => {
+                // gate31: dead or non-message-answering window falls back to
+                // keyboard span deletion (backspaces) or caret insertion.
+                let strategy = ld_core::text_commit_plan::keyboard_span_strategy(
+                    window_alive && self.document_readable,
+                    !self.written.is_empty(),
+                    self.written.len(),
+                );
+                match strategy {
+                    ld_core::text_commit_plan::SpanStrategy::BackspaceSpan(count) => {
+                        backspaces = count;
+                    }
+                    ld_core::text_commit_plan::SpanStrategy::CaretInsert => {}
+                    ld_core::text_commit_plan::SpanStrategy::SelectSpan => {}
+                }
                 // Replace only this session's own written span when the target
                 // answers the selection messages and the span still matches.
-                if self.document_readable {
+                if backspaces == 0 && self.document_readable {
                     if let Some(start) = self.written_start {
                         let end = start + self.written.len();
                         if win32::set_selection(self.target.focus, start, end).is_ok() {
@@ -589,7 +647,12 @@ impl KeyboardTarget {
         }
         self.check_guard(session_id)?;
         let next: Vec<u16> = replacement.encode_utf16().collect();
-        win32::send_unicode_replacement(delete, &next).map_err(|error| {
+        let injected = if backspaces > 0 {
+            win32::send_unicode_backspaces_then(backspaces, &next)
+        } else {
+            win32::send_unicode_replacement(delete, &next)
+        };
+        injected.map_err(|error| {
             if error == win32::INPUT_REJECTED {
                 "Windows 未接受输入。SendInput 不会绕过 UIPI；如果目标程序以管理员权限运行，请从托盘选择“以管理员身份重新启动”后再试。".to_string()
             } else {
@@ -598,6 +661,9 @@ impl KeyboardTarget {
         })?;
         // Focus stability after injection (bounded watchdog, gate30).
         focus_watchdog_wait(&self.target)?;
+        if !self.identity_stable() {
+            return Err("输入焦点身份已变化，已停止上屏".into());
+        }
         self.guard
             .confirm_own_write(0, 0)
             .map_err(|reason| denial_message(reason).to_string())?;
@@ -609,14 +675,23 @@ impl KeyboardTarget {
         let current_target = focused_target();
         let current = FocusState {
             window: current_target.map_or(0, |target| target.active),
-            control: current_target.map_or(0, |target| target.focus),
+            control: 0,
             document_version: 0,
         };
         match self.guard.allow_commit(session_id, &current) {
             CommitDecision::Denied(reason) => Err(denial_message(reason).into()),
-            CommitDecision::Allow if win32::foreground_window() == self.target.active => Ok(()),
+            CommitDecision::Allow
+                if win32::foreground_window() == self.target.active && self.identity_stable() =>
+            {
+                Ok(())
+            }
             CommitDecision::Allow => Err("当前前台窗口已变化；已停止上屏".into()),
         }
+    }
+
+    /// Identity-based match for the transient-HWND keyboard tier.
+    pub fn matches(&mut self, _session_id: u64) -> Result<bool, String> {
+        Ok(self.identity_stable() && win32::foreground_window() == self.target.active)
     }
 }
 
@@ -710,10 +785,9 @@ impl EditTarget {
     pub fn matches(&mut self, session_id: u64) -> Result<bool, String> {
         match self {
             Self::Native(target) => target.matches(session_id),
-            // The keyboard tier claims no document verification; the focus
-            // identity guard inside replace_own_text is its safety check.
-            Self::Keyboard(target) => Ok(focused_target() == Some(target.target)
-                && win32::foreground_window() == target.target.active),
+            // The keyboard tier claims no document verification; the stable
+            // focus-identity guard is its safety check (gate31).
+            Self::Keyboard(target) => target.matches(session_id),
         }
     }
 

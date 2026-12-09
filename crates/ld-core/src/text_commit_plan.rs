@@ -120,6 +120,68 @@ pub fn plan_commit(
     }
 }
 
+/// Captured focus identity for the keyboard tier. W3 gate31 evidence: the
+/// focused control HWND can be transient (console-host / Store-app input-site
+/// windows are recreated within milliseconds), so identity is the stable
+/// triple (foreground top-level window, focused process, focused thread);
+/// the HWND churn alone must not fail the commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusIdentity {
+    pub foreground: isize,
+    pub pid: u32,
+    pub thread: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdentityComparison {
+    pub captured: FocusIdentity,
+    pub current: FocusIdentity,
+    pub hwnd_stable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityVerdict {
+    Stable,
+    Changed,
+}
+
+pub fn identity_verdict(comparison: &IdentityComparison) -> IdentityVerdict {
+    if comparison.captured == comparison.current {
+        IdentityVerdict::Stable
+    } else {
+        IdentityVerdict::Changed
+    }
+}
+
+/// How a keyboard-tier replacement deletes its own previous text when the
+/// captured control HWND no longer answers messages: span re-selection needs
+/// window messages, so fall back to the keyboard's own delete keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanStrategy {
+    /// The window answers messages: re-select the span and verify.
+    SelectSpan,
+    /// The window is dead: send `backspaces` delete keys first.
+    BackspaceSpan(usize),
+    /// First write over a live selection: typing replaces it.
+    CaretInsert,
+}
+
+pub fn keyboard_span_strategy(
+    window_alive: bool,
+    has_written: bool,
+    written_len: usize,
+) -> SpanStrategy {
+    if !window_alive {
+        if has_written {
+            SpanStrategy::BackspaceSpan(written_len)
+        } else {
+            SpanStrategy::CaretInsert
+        }
+    } else {
+        SpanStrategy::SelectSpan
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +259,57 @@ mod tests {
         assert_eq!(
             plan_commit(&facts(false, false, true), ReplacementKind::FirstWrite),
             Ok(CommitPlan::KeyboardInsertOnly)
+        );
+    }
+
+    #[test]
+    fn hwnd_churn_alone_does_not_change_identity() {
+        let captured = FocusIdentity {
+            foreground: 0x100,
+            pid: 7,
+            thread: 9,
+        };
+        let comparison = IdentityComparison {
+            captured,
+            current: captured,
+            hwnd_stable: false,
+        };
+        assert_eq!(identity_verdict(&comparison), IdentityVerdict::Stable);
+        let changed = IdentityComparison {
+            captured,
+            current: FocusIdentity {
+                foreground: 0x100,
+                pid: 7,
+                thread: 11,
+            },
+            hwnd_stable: false,
+        };
+        assert_eq!(identity_verdict(&changed), IdentityVerdict::Changed);
+        let moved = IdentityComparison {
+            captured,
+            current: FocusIdentity {
+                foreground: 0x200,
+                pid: 7,
+                thread: 9,
+            },
+            hwnd_stable: false,
+        };
+        assert_eq!(identity_verdict(&moved), IdentityVerdict::Changed);
+    }
+
+    #[test]
+    fn dead_windows_fall_back_to_keyboard_span_deletion() {
+        assert_eq!(
+            keyboard_span_strategy(false, true, 4),
+            SpanStrategy::BackspaceSpan(4)
+        );
+        assert_eq!(
+            keyboard_span_strategy(false, false, 0),
+            SpanStrategy::CaretInsert
+        );
+        assert_eq!(
+            keyboard_span_strategy(true, true, 4),
+            SpanStrategy::SelectSpan
         );
     }
 

@@ -92,6 +92,18 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate31 共享失败路径收口（transient HWND）：W3 终态证据（g31-round-seg.txt）显示
+标准 Edit harness 与 Store Notepad 前台均 3 次同形态失败：捕获的 focused HWND
+（InputSite.WindowClass，控制台宿主/Store 输入站点窗口）**在捕获后毫秒级被重建**，
+`WM_GETTEXTLENGTH/EM_GETSEL code=1400 window_alive=false` ⇒ 任何对捕获 HWND 的
+消息读回与原始句柄身份比较都会失败。修正：keyboard 档身份改为稳定三元组
+（前台顶层窗口 + 进程 + 线程，`win32::focus_identity` + 纯
+`text_commit_plan::identity_verdict`），HWND 变化单独不失败；CommitGuard 只钉顶层
+窗口；捕获 HWND 死亡时（`is_window=false`，记 `diag window liveness:` 行）不再强制
+消息读回/选区核对，自有文本替换退化为 N 个退格键 + Unicode 注入（纯
+`keyboard_span_strategy`），首写仍由打字语义覆盖选区。密码/只读/no-focus/own-app/
+修饰键/UIPI/前台漂移安全门不变；类名仍不单独构成拒绝。
+
 gate28b W3 字段缺口收口（Store Notepad）：W3 在 16:57–16:59 看到的旧拒绝文案
 （`安全垂直切片目前只支持可核对的标准 Windows Edit 输入框（…InputSite…）`）**不可能**
 由 gate28b 包（README Build HEAD=bbafd23，含 3 exe）对 InputSite 类发出——新分派下

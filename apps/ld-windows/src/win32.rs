@@ -1146,9 +1146,37 @@ pub fn ime_composition_active(hwnd: Hwnd) -> Result<bool, String> {
     Ok(composition > 0 || result > 0)
 }
 
-pub fn send_unicode_replacement(delete_selected: bool, text: &[u16]) -> Result<(), String> {
-    let mut events = Vec::with_capacity(text.len() * 2 + if delete_selected { 2 } else { 0 });
-    if delete_selected {
+/// gate31 follow-up: keyboard-tier span deletion when the captured control
+/// HWND is dead: N backspace events carry the delete, the Unicode run types.
+pub fn send_unicode_backspaces_then(backspaces: usize, text: &[u16]) -> Result<(), String> {
+    send_unicode_events(backspaces, text)
+}
+
+/// Liveness of a captured HWND (IsWindow); false means messages cannot be sent
+/// and window-message readback/selection must not be forced.
+pub fn is_window(hwnd: Hwnd) -> bool {
+    (unsafe { IsWindow(hwnd) }) != 0
+}
+
+/// Stable focus identity: the foreground top-level window plus its owning
+/// process and thread. W3 gate31: the focused child HWND (console-host /
+/// Store input-site) is transient; the triple is not.
+pub fn focus_identity() -> Option<(Hwnd, u32, u32)> {
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground == 0 {
+        return None;
+    }
+    let mut pid = 0u32;
+    let thread = unsafe { GetWindowThreadProcessId(foreground, &mut pid) };
+    if thread == 0 {
+        return None;
+    }
+    Some((foreground, pid, thread))
+}
+
+fn send_unicode_events(delete_events: usize, text: &[u16]) -> Result<(), String> {
+    let mut events = Vec::with_capacity(text.len() * 2 + delete_events * 2);
+    for _ in 0..delete_events {
         events.push(key_input(0x08, 0, 0));
         events.push(key_input(0x08, 0, KEYEVENTF_KEYUP));
     }
@@ -1183,6 +1211,10 @@ pub fn send_unicode_replacement(delete_selected: bool, text: &[u16]) -> Result<(
     } else {
         Err("Windows 未接受完整键盘输入；为避免重复写入，未重试".into())
     }
+}
+
+pub fn send_unicode_replacement(delete_selected: bool, text: &[u16]) -> Result<(), String> {
+    send_unicode_events(if delete_selected { 1 } else { 0 }, text)
 }
 
 fn key_input(vk: u16, scan: u16, flags: u32) -> Input {
