@@ -790,37 +790,52 @@ impl SettingsApp {
                 }
             }
             if self.lexicon.editing.is_some() {
-                let mut automatic = self.lexicon.edit_automatic.clone();
-                let mut candidates = self.lexicon.edit_candidates.clone();
-                let mut abbreviation = self.lexicon.edit_abbreviation;
+                // cpui edits the referenced `String` in place, so the text
+                // fields point straight at state: typing survives every
+                // redraw instead of being cloned into a frame-local copy
+                // that is only written back on save/cancel (the settings-page
+                // draft defect). Live issues are computed from this frame's
+                // draft after the textareas, and the save button gates on it.
+                let existing_terms: Vec<String> = self
+                    .lexicon
+                    .entries
+                    .iter()
+                    .filter(|entry| Some(entry.term.as_str()) != self.lexicon.editing.as_deref())
+                    .map(|entry| entry.term.clone())
+                    .collect();
                 let mut save_clicked = false;
                 let mut cancel_clicked = false;
-                let issues = self.edit_card_issues();
-                let save_blocked = !issues.is_empty();
-                let issue_lines: Vec<String> = issues
-                    .term
-                    .iter()
-                    .chain(issues.abbreviation.iter())
-                    .chain(issues.automatic.iter())
-                    .chain(issues.candidates.iter())
-                    .cloned()
-                    .collect();
                 ui.card().children(|ui| {
                     ui.column().gap(6).children(|ui| {
+                        let abbreviation = self.lexicon.edit_abbreviation;
                         if abbreviation {
                             ui.text("缩写模式：变体由正确写法派生（spaced 形式进入 automatic），下方输入框不参与保存。");
                         }
-                        ui.checkbox(&mut abbreviation, "缩写（2–32 个英文字母，如 MA 或 MAVE）");
+                        ui.checkbox(
+                            &mut self.lexicon.edit_abbreviation,
+                            "缩写（2–32 个英文字母，如 MA 或 MAVE）",
+                        );
                         ui.text("整句替换变体（automatic）：");
-                        ui.textarea(&mut automatic).placeholder("每行一个变体");
+                        ui.textarea(&mut self.lexicon.edit_automatic)
+                            .placeholder("每行一个变体");
                         ui.text("只作候选变体（candidates）：");
-                        ui.textarea(&mut candidates).placeholder("每行一个候选");
-                        for line in &issue_lines {
+                        ui.textarea(&mut self.lexicon.edit_candidates)
+                            .placeholder("每行一个候选");
+                        let issues = ld_core::lexicon_list::validate_edit_card(
+                            self.lexicon.editing.as_deref().unwrap_or(""),
+                            &self.lexicon.edit_automatic,
+                            &self.lexicon.edit_candidates,
+                            self.lexicon.edit_abbreviation,
+                            &existing_terms,
+                        );
+                        for line in issues.term.iter().chain(
+                            issues.abbreviation.iter(),
+                        ).chain(issues.automatic.iter()).chain(issues.candidates.iter()) {
                             ui.text(format_args!("⚠ {line}"));
                         }
                         if ui
                             .button("保存编辑")
-                            .disabled(save_blocked)
+                            .disabled(!issues.is_empty())
                             .clicked()
                         {
                             save_clicked = true;
@@ -830,15 +845,12 @@ impl SettingsApp {
                         }
                     });
                 });
-                self.lexicon.edit_abbreviation = abbreviation;
-                if save_clicked || cancel_clicked {
-                    self.lexicon.edit_automatic = automatic;
-                    self.lexicon.edit_candidates = candidates;
-                    if save_clicked {
-                        let _ = self.save_edit();
-                    } else {
-                        self.cancel_edit();
-                    }
+                if save_clicked {
+                    // save_edit consumes the draft straight from state.
+                    let _ = self.save_edit();
+                } else if cancel_clicked {
+                    // cancel discards the draft; reopening reloads from the db.
+                    self.cancel_edit();
                 }
             }
             if !self.lexicon.status.is_empty() {
@@ -1140,6 +1152,85 @@ mod tests {
         assert!(app.edit_card_issues().is_empty());
         app.lexicon.edit_abbreviation = false;
         assert!(!app.edit_card_issues().automatic.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edit_draft_issues_update_per_draft_change_without_saving() {
+        let (mut app, path) = temp_app("draft-live");
+        app.add_term("礼拜二").unwrap();
+        app.begin_edit("礼拜二").unwrap();
+        assert!(app.edit_card_issues().is_empty());
+        // Draft changes are what cpui's in-place text edits leave in state;
+        // the live issues must follow them without any save.
+        app.lexicon.edit_automatic = "礼八二".to_string();
+        assert!(app.edit_card_issues().is_empty());
+        app.lexicon.edit_candidates = "礼八二".to_string();
+        assert!(!app.edit_card_issues().candidates.is_empty());
+        app.lexicon.edit_candidates = String::new();
+        app.lexicon.edit_automatic = "礼八二\u{7}".to_string();
+        assert!(!app.edit_card_issues().automatic.is_empty());
+        app.lexicon.edit_automatic = String::new();
+        assert!(app.edit_card_issues().is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_consumes_latest_draft_and_reopen_reloads_from_db() {
+        let (mut app, path) = temp_app("draft-save");
+        app.add_term("礼拜二").unwrap();
+        app.lexicon.learning_enabled = true;
+        app.begin_edit("礼拜二").unwrap();
+        app.lexicon.edit_automatic = "礼八二".to_string();
+        let _ = app.save_edit();
+        assert_eq!(app.lexicon.editing, None);
+        app.refresh();
+        app.begin_edit("礼拜二").unwrap();
+        assert_eq!(app.lexicon.edit_automatic, "礼八二");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cancel_discards_draft_and_reopen_reloads_from_db() {
+        let (mut app, path) = temp_app("draft-cancel");
+        app.add_term("礼拜二").unwrap();
+        app.lexicon.learning_enabled = true;
+        app.begin_edit("礼拜二").unwrap();
+        app.lexicon.edit_automatic = "礼八二".to_string();
+        app.cancel_edit();
+        assert_eq!(app.lexicon.editing, None);
+        assert!(app.lexicon.edit_automatic.is_empty());
+        app.begin_edit("礼拜二").unwrap();
+        assert!(app.lexicon.edit_automatic.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edit_draft_typed_in_one_frame_survives_the_next_redraw() {
+        // The edit card's textareas reference the state strings in place, so
+        // characters typed in one frame are still there in the next redraw
+        // (the old frame-local clone only wrote back on save/cancel). This
+        // renders two frames and pins the draft + live-issue contract.
+        let (mut app, path) = temp_app("draft-frames");
+        app.add_term("礼拜二").unwrap();
+        app.begin_edit("礼拜二").unwrap();
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(app));
+        for frame in 0..2 {
+            let holder = std::rc::Rc::clone(&holder);
+            cpui::doctest::show(move |ui| {
+                let mut app = holder.borrow_mut();
+                if frame == 0 && app.lexicon.edit_automatic.is_empty() {
+                    // cpui edits the referenced String in place during the
+                    // frame; emulate one burst of typed characters landing in
+                    // state exactly once.
+                    app.lexicon.edit_automatic.push_str("礼八");
+                }
+                app.ui(ui);
+            });
+        }
+        let draft = holder.borrow().lexicon.edit_automatic.clone();
+        assert_eq!(draft, "礼八");
+        assert!(holder.borrow().edit_card_issues().is_empty());
         let _ = std::fs::remove_file(&path);
     }
 
