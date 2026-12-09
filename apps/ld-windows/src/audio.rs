@@ -1,0 +1,736 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{Device, SampleFormat, SampleRate, Stream, StreamConfig};
+
+pub struct CapturePacket(pub Vec<f32>);
+
+pub struct Capture {
+    packets: Option<Receiver<CapturePacket>>,
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub sample_format: SampleFormat,
+    pub native_16k_mono: bool,
+    pub overflowed: Arc<AtomicBool>,
+    pub consumer_gone: Arc<AtomicBool>,
+    pub error: Arc<Mutex<Option<String>>>,
+    stream: Stream,
+}
+
+impl Capture {
+    pub fn take_packets(&mut self) -> Receiver<CapturePacket> {
+        self.packets
+            .take()
+            .expect("capture packet receiver can only be moved once")
+    }
+
+    pub fn stop(self) {
+        drop(self.stream);
+    }
+}
+
+trait ToF32: Copy + Send + 'static {
+    fn to_f32(self) -> f32;
+}
+
+impl ToF32 for f32 {
+    fn to_f32(self) -> f32 {
+        self
+    }
+}
+impl ToF32 for f64 {
+    fn to_f32(self) -> f32 {
+        self as f32
+    }
+}
+impl ToF32 for i16 {
+    fn to_f32(self) -> f32 {
+        self as f32 / 32768.0
+    }
+}
+impl ToF32 for u16 {
+    fn to_f32(self) -> f32 {
+        (self as f32 - 32768.0) / 32768.0
+    }
+}
+impl ToF32 for i8 {
+    fn to_f32(self) -> f32 {
+        self as f32 / 128.0
+    }
+}
+impl ToF32 for u8 {
+    fn to_f32(self) -> f32 {
+        (self as f32 - 128.0) / 128.0
+    }
+}
+impl ToF32 for i32 {
+    fn to_f32(self) -> f32 {
+        self as f32 / 2147483648.0
+    }
+}
+impl ToF32 for i64 {
+    fn to_f32(self) -> f32 {
+        (self as f64 / 9223372036854775808.0) as f32
+    }
+}
+impl ToF32 for u32 {
+    fn to_f32(self) -> f32 {
+        (self as f64 / 2147483648.0 - 1.0) as f32
+    }
+}
+
+fn build_stream<T: ToF32 + cpal::SizedSample>(
+    device: &Device,
+    config: &StreamConfig,
+    sender: SyncSender<CapturePacket>,
+    overflowed: Arc<AtomicBool>,
+    consumer_gone: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+) -> Result<Stream, String> {
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _| {
+                let packet = CapturePacket(data.iter().map(|sample| sample.to_f32()).collect());
+                enqueue_packet(&sender, packet, &overflowed, &consumer_gone);
+            },
+            move |stream_error| {
+                if let Ok(mut slot) = error.lock() {
+                    *slot = Some(stream_error.to_string());
+                }
+            },
+            None,
+        )
+        .map_err(|e| format!("cannot create WASAPI microphone stream: {e}"))
+}
+
+fn build_typed_stream(
+    device: &Device,
+    config: &StreamConfig,
+    sample_format: SampleFormat,
+    sender: SyncSender<CapturePacket>,
+    overflowed: Arc<AtomicBool>,
+    consumer_gone: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+) -> Result<Stream, String> {
+    macro_rules! build {
+        ($sample:ty) => {
+            build_stream::<$sample>(device, config, sender, overflowed, consumer_gone, error)
+        };
+    }
+    match sample_format {
+        SampleFormat::F32 => build!(f32),
+        SampleFormat::F64 => build!(f64),
+        SampleFormat::I16 => build!(i16),
+        SampleFormat::U16 => build!(u16),
+        SampleFormat::I8 => build!(i8),
+        SampleFormat::U8 => build!(u8),
+        SampleFormat::I32 => build!(i32),
+        SampleFormat::I64 => build!(i64),
+        SampleFormat::U32 => build!(u32),
+        other => Err(format!("unsupported microphone sample format: {other:?}")),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InputFormatCandidate {
+    channels: u16,
+    min_sample_rate: u32,
+    max_sample_rate: u32,
+    sample_format: SampleFormat,
+}
+
+impl InputFormatCandidate {
+    fn from_range(range: &cpal::SupportedStreamConfigRange) -> Self {
+        Self {
+            channels: range.channels(),
+            min_sample_rate: range.min_sample_rate().0,
+            max_sample_rate: range.max_sample_rate().0,
+            sample_format: range.sample_format(),
+        }
+    }
+
+    fn supports_native_16k_mono(self) -> bool {
+        self.channels == 1
+            && self.min_sample_rate <= 16_000
+            && self.max_sample_rate >= 16_000
+            && is_supported_sample_format(self.sample_format)
+    }
+}
+
+fn is_supported_sample_format(sample_format: SampleFormat) -> bool {
+    matches!(
+        sample_format,
+        SampleFormat::F32
+            | SampleFormat::F64
+            | SampleFormat::I8
+            | SampleFormat::I16
+            | SampleFormat::I32
+            | SampleFormat::I64
+            | SampleFormat::U8
+            | SampleFormat::U16
+            | SampleFormat::U32
+    )
+}
+
+fn select_native_16k_mono(candidates: &[InputFormatCandidate]) -> Option<usize> {
+    candidates
+        .iter()
+        .position(|candidate| candidate.supports_native_16k_mono())
+}
+
+pub fn start() -> Result<Capture, String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| "Windows has no default microphone device".to_string())?;
+    // Prefer a native 16 kHz mono endpoint so the common path needs no
+    // resampling. Otherwise use the device default and the filtered converter.
+    let supported_configs: Vec<_> = device
+        .supported_input_configs()
+        .map_err(|e| format!("cannot enumerate microphone formats: {e}"))?
+        .collect();
+    let candidates: Vec<_> = supported_configs
+        .iter()
+        .map(InputFormatCandidate::from_range)
+        .collect();
+    let exact = select_native_16k_mono(&candidates)
+        .map(|index| supported_configs[index].with_sample_rate(SampleRate(16_000)));
+    let native_16k_mono = exact.is_some();
+    let supported = match exact {
+        Some(config) => config,
+        None => device
+            .default_input_config()
+            .map_err(|e| format!("cannot open the default microphone configuration: {e}"))?,
+    };
+    let sample_rate = supported.sample_rate().0;
+    let channels = supported.channels() as usize;
+    let sample_format = supported.sample_format();
+    if channels == 0 || sample_rate == 0 {
+        return Err("microphone reported an invalid channel count or sample rate".into());
+    }
+    let stream_config: StreamConfig = supported.clone().into();
+    let (sender, receiver) = sync_channel(AUDIO_QUEUE_CAPACITY);
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let consumer_gone = Arc::new(AtomicBool::new(false));
+    let error = Arc::new(Mutex::new(None));
+    let stream = build_typed_stream(
+        &device,
+        &stream_config,
+        supported.sample_format(),
+        sender,
+        overflowed.clone(),
+        consumer_gone.clone(),
+        error.clone(),
+    )?;
+    stream
+        .play()
+        .map_err(|e| format!("cannot start WASAPI microphone capture: {e}"))?;
+    Ok(Capture {
+        packets: Some(receiver),
+        sample_rate,
+        channels,
+        sample_format,
+        native_16k_mono,
+        overflowed,
+        consumer_gone,
+        error,
+        stream,
+    })
+}
+
+/// Bounded capacity of the capture → decoder audio queue, in packets.
+/// 96 packets filled in ~1.65 s on gate12 while the decoder lagged; 240
+/// keeps the loud overflow cancel as the failure mode but gives slow-decode
+/// machines several seconds of headroom. Overflow still cancels the session
+/// with a bubble — audio is never dropped silently.
+pub const AUDIO_QUEUE_CAPACITY: usize = 240;
+
+fn enqueue_packet(
+    sender: &SyncSender<CapturePacket>,
+    packet: CapturePacket,
+    overflowed: &AtomicBool,
+    consumer_gone: &AtomicBool,
+) {
+    match sender.try_send(packet) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            // First overflow wins: exactly one diagnostic line, then the
+            // loud cancel path owns the failure.
+            if overflowed
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                eprintln!(
+                    "ld-windows: diag audio overflow: queue capacity {AUDIO_QUEUE_CAPACITY} full; producer dropping"
+                );
+            }
+        }
+        Err(TrySendError::Disconnected(_)) => consumer_gone.store(true, Ordering::Release),
+    }
+}
+
+/// Streaming Blackman-windowed sinc low-pass plus linear rate conversion.
+/// Channel averaging occurs before filtering; the source is normalized CPAL f32 PCM.
+const FILTER_TAPS: usize = 63;
+
+#[derive(Debug)]
+pub struct MonoResampler {
+    input_rate: f64,
+    output_rate: f64,
+    next_sample: f64,
+    previous: Option<f32>,
+    taps: Vec<f32>,
+    history: Vec<f32>,
+    history_cursor: usize,
+}
+
+impl MonoResampler {
+    pub fn new(input_rate: u32) -> Result<Self, String> {
+        if input_rate == 0 {
+            return Err("invalid microphone sample rate".into());
+        }
+        let taps = if input_rate == 16_000 {
+            vec![1.0]
+        } else {
+            lowpass_taps(input_rate, 16_000)
+        };
+        let history_len = taps.len();
+        Ok(Self {
+            input_rate: input_rate as f64,
+            output_rate: 16_000.0,
+            next_sample: 0.0,
+            previous: None,
+            taps,
+            history: vec![0.0; history_len],
+            history_cursor: 0,
+        })
+    }
+
+    pub fn push(&mut self, interleaved: &[f32], channels: usize) -> Vec<i16> {
+        if channels == 0 {
+            return Vec::new();
+        }
+        let step = self.input_rate / self.output_rate;
+        let mut output = Vec::new();
+        for frame in interleaved.chunks_exact(channels) {
+            let mixed = frame.iter().copied().sum::<f32>() / channels as f32;
+            self.history[self.history_cursor] = mixed;
+            let current = self.filter_sample();
+            self.history_cursor = (self.history_cursor + 1) % self.history.len();
+            match self.previous {
+                None => {
+                    output.push(to_i16(current));
+                    self.next_sample = step;
+                }
+                Some(previous) => {
+                    while self.next_sample <= 1.0 {
+                        let fraction = self.next_sample.clamp(0.0, 1.0) as f32;
+                        output.push(to_i16(previous + (current - previous) * fraction));
+                        self.next_sample += step;
+                    }
+                    self.next_sample -= 1.0;
+                }
+            }
+            self.previous = Some(current);
+        }
+        output
+    }
+
+    fn filter_sample(&self) -> f32 {
+        if self.taps.len() == 1 {
+            return self.history[self.history_cursor];
+        }
+        let mut sum = 0.0;
+        let mut index = self.history_cursor;
+        for tap in &self.taps {
+            sum += *tap * self.history[index];
+            index = if index == 0 {
+                self.history.len() - 1
+            } else {
+                index - 1
+            };
+        }
+        sum
+    }
+}
+
+fn lowpass_taps(input_rate: u32, output_rate: u32) -> Vec<f32> {
+    let cutoff = 0.45 * output_rate.min(input_rate) as f64 / input_rate as f64;
+    let middle = (FILTER_TAPS - 1) as f64 / 2.0;
+    let mut taps = Vec::with_capacity(FILTER_TAPS);
+    for n in 0..FILTER_TAPS {
+        let x = n as f64 - middle;
+        let ideal = if x == 0.0 {
+            2.0 * cutoff
+        } else {
+            (2.0 * cutoff * (std::f64::consts::PI * 2.0 * cutoff * x).sin())
+                / (std::f64::consts::PI * 2.0 * cutoff * x)
+        };
+        let phase = n as f64 / (FILTER_TAPS - 1) as f64;
+        let window = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * phase).cos()
+            + 0.08 * (4.0 * std::f64::consts::PI * phase).cos();
+        taps.push((ideal * window) as f32);
+    }
+    let sum: f32 = taps.iter().sum();
+    for tap in &mut taps {
+        *tap /= sum;
+    }
+    taps
+}
+
+fn to_i16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * 32768.0).round() as i16
+}
+
+/// Pure fault-message selection for a capture failure. Order matters and is
+/// pinned by tests: buffer overflow first, then a gone consumer, then the
+/// raw WASAPI error text. `main::capture_fault` feeds this from the capture's
+/// shared atomics; keeping it pure makes the priority Mac-testable.
+pub fn fault_message(overflowed: bool, consumer_gone: bool, error: Option<&str>) -> Option<String> {
+    if overflowed {
+        return Some("麦克风缓冲已满；已取消以避免静默丢音".to_string());
+    }
+    if consumer_gone {
+        return Some("音频处理线程已断开；已取消听写".to_string());
+    }
+    error.map(|error| format!("WASAPI 麦克风错误：{error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn slow_consumer_overflows_loudly_and_fast_consumer_drops_nothing() {
+        let (sender, receiver) = sync_channel(AUDIO_QUEUE_CAPACITY);
+        let overflowed = AtomicBool::new(false);
+        let consumer_gone = AtomicBool::new(false);
+        // Producer outruns the consumer by 3x the capacity.
+        for index in 0..(AUDIO_QUEUE_CAPACITY * 3) {
+            enqueue_packet(
+                &sender,
+                CapturePacket(vec![index as f32; 16]),
+                &overflowed,
+                &consumer_gone,
+            );
+        }
+        assert!(overflowed.load(Ordering::Acquire));
+        assert_eq!(
+            fault_message(true, false, None),
+            Some("麦克风缓冲已满；已取消以避免静默丢音".to_string())
+        );
+        // Exactly the capacity survived; the rest were dropped loudly.
+        let mut received = 0;
+        while receiver.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, AUDIO_QUEUE_CAPACITY);
+
+        // A consumer that keeps up loses nothing and never overflows.
+        let (sender, receiver) = sync_channel(AUDIO_QUEUE_CAPACITY);
+        let overflowed = AtomicBool::new(false);
+        let consumer_gone = AtomicBool::new(false);
+        let mut received = 0;
+        for index in 0..400 {
+            enqueue_packet(
+                &sender,
+                CapturePacket(vec![index as f32; 16]),
+                &overflowed,
+                &consumer_gone,
+            );
+            while receiver.try_recv().is_ok() {
+                received += 1;
+            }
+        }
+        assert!(!overflowed.load(Ordering::Acquire));
+        assert_eq!(received, 400);
+    }
+
+    /// gate16 narrow comparison: replay 0.wav through the product Windows
+    /// audio path (44.1 kHz capture → `MonoResampler` → 16 kHz mono) against
+    /// the native 16 kHz baseline, attributing the 礼拜二/礼八二 divergence.
+    #[test]
+    fn resampled_44k_path_replay_of_zero_wav_matches_native() {
+        let Ok(model_dir) = std::env::var("LD_MODEL_DIR") else {
+            return;
+        };
+        let model_dir = std::path::PathBuf::from(&model_dir);
+        let wav_path = model_dir.join("test_wavs").join("0.wav");
+        if !wav_path.is_file() {
+            return;
+        }
+        let audio = ld_core::load_wav(&wav_path).expect("0.wav is valid");
+        let engine = ld_asr_sherpa::XasrEngine::new(&ld_asr_sherpa::EngineConfig {
+            model_dir,
+            threads: 2,
+            hotwords_score: 1.5,
+            bpe_vocab: None,
+        })
+        .expect("engine loads");
+        let native = {
+            let mut session = engine.open(&[]);
+            ld_core::replay::replay_session_default(&mut session, &audio.samples, &mut |_| {})
+                .expect("native replay")
+                .final_text
+        };
+        // Emulate the Windows capture: 16 kHz → 44.1 kHz (linear
+        // interpolation), then the product resampler back to 16 kHz mono.
+        let ratio = 44_100.0_f64 / 16_000.0_f64;
+        let out_len = ((audio.samples.len() as f64) * ratio).ceil() as usize;
+        let mut upsampled = Vec::with_capacity(out_len);
+        for index in 0..out_len {
+            let position = index as f64 / ratio;
+            let left = position.floor() as usize;
+            let right = (left + 1).min(audio.samples.len() - 1);
+            let fraction = (position - left as f64) as f32;
+            let a = audio.samples[left] as f32 / 32768.0;
+            let b = audio.samples[right] as f32 / 32768.0;
+            upsampled.push(a + (b - a) * fraction);
+        }
+        let mut replay_via = |channels: usize| -> String {
+            let mut resampler = MonoResampler::new(44_100).expect("resampler");
+            let mut resampled: Vec<i16> = Vec::new();
+            for chunk in upsampled.chunks(4_410 / channels) {
+                if channels == 1 {
+                    resampled.extend(resampler.push(chunk, 1));
+                } else {
+                    // The Windows capture arrives as interleaved stereo;
+                    // duplicate each sample to both channels so the product's
+                    // channel averaging runs exactly as in production.
+                    let interleaved: Vec<f32> =
+                        chunk.iter().flat_map(|sample| [*sample, *sample]).collect();
+                    resampled.extend(resampler.push(&interleaved, channels));
+                }
+            }
+            let mut session = engine.open(&[]);
+            ld_core::replay::replay_session_default(&mut session, &resampled, &mut |_| {})
+                .expect("resampled replay")
+                .final_text
+        };
+        let mono_text = replay_via(1);
+        let stereo_text = replay_via(2);
+        eprintln!("gate16 native={native:?} mono={mono_text:?} stereo={stereo_text:?}");
+        assert_eq!(
+            mono_text, native,
+            "the product mono resampler path must not change the 0.wav transcript"
+        );
+        assert_eq!(
+            stereo_text, native,
+            "the product stereo-averaging resampler path must not change the 0.wav transcript"
+        );
+    }
+
+    /// gate16 follow-up: does the real CABLE capture flip 礼拜二 → 礼八二 when
+    /// the streaming chunk boundaries misalign (as the live product path can
+    /// via resampler-sized packets), or is alignment irrelevant here?
+    #[test]
+    fn cable_capture_chunk_alignment_sensitivity() {
+        let Ok(model_dir) = std::env::var("LD_MODEL_DIR") else {
+            return;
+        };
+        let model_dir = std::path::PathBuf::from(&model_dir);
+        let capture = std::path::Path::new(
+            "/Users/armyja/projects/localdictation/build/windows-captures/gate16-20261209/0-cable-output.wav",
+        );
+        if !capture.is_file() {
+            eprintln!("skipped: gate16 capture absent");
+            return;
+        }
+        let audio = ld_core::load_wav(capture).expect("capture is valid");
+        let engine = ld_asr_sherpa::XasrEngine::new(&ld_asr_sherpa::EngineConfig {
+            model_dir,
+            threads: 2,
+            hotwords_score: 1.5,
+            bpe_vocab: None,
+        })
+        .expect("engine loads");
+        let mut results: Vec<String> = Vec::new();
+        let mut probe = |label: &str, pcm: &[i16], chunk_bytes: usize| {
+            let mut session = engine.open(&[]);
+            let outcome =
+                ld_core::replay::replay_session(&mut session, pcm, chunk_bytes, &mut |_| {})
+                    .expect("replay");
+            results.push(format!("{label}: {}", outcome.final_text));
+        };
+        probe("default-1280", &audio.samples, ld_core::CHUNK_BYTES);
+        probe("default-1280", &audio.samples, ld_core::CHUNK_BYTES);
+        for delta in [64usize, 128, 256] {
+            probe(
+                &format!("chunk+{delta}"),
+                &audio.samples,
+                ld_core::CHUNK_BYTES + delta,
+            );
+            probe(
+                &format!("chunk-{delta}"),
+                &audio.samples,
+                ld_core::CHUNK_BYTES - delta,
+            );
+        }
+        // Misaligned start: a few samples of lead silence shift every block
+        // boundary relative to the speech, like real-time packet arrival.
+        for offset in [80usize, 160, 320] {
+            let mut shifted = vec![0i16; offset];
+            shifted.extend_from_slice(&audio.samples);
+            probe(&format!("lead+{offset}"), &shifted, ld_core::CHUNK_BYTES);
+        }
+        for line in &results {
+            eprintln!("gate16-capture {line}");
+        }
+        assert_eq!(
+            results[0],
+            "default-1280: 昨天是 Monday， today is 礼拜二， the day after tomorrow 是星期三",
+            "default replay must match the earlier capture replay"
+        );
+        assert_eq!(
+            results[1], results[0],
+            "repeated default replay must be deterministic"
+        );
+    }
+
+    #[test]
+    fn fault_message_prefers_overflow_then_consumer_then_wasapi_error() {
+        assert_eq!(
+            fault_message(true, true, Some("e")),
+            Some("麦克风缓冲已满；已取消以避免静默丢音".to_string())
+        );
+        assert_eq!(
+            fault_message(false, true, Some("e")),
+            Some("音频处理线程已断开；已取消听写".to_string())
+        );
+        assert_eq!(
+            fault_message(false, false, Some("device lost")),
+            Some("WASAPI 麦克风错误：device lost".to_string())
+        );
+        assert_eq!(fault_message(false, false, None), None);
+    }
+
+    use super::*;
+
+    fn candidate(
+        channels: u16,
+        min_rate: u32,
+        max_rate: u32,
+        format: SampleFormat,
+    ) -> InputFormatCandidate {
+        InputFormatCandidate {
+            channels,
+            min_sample_rate: min_rate,
+            max_sample_rate: max_rate,
+            sample_format: format,
+        }
+    }
+
+    #[test]
+    fn native_config_selection_skips_an_unsupported_first_format() {
+        let configs = [
+            candidate(1, 16_000, 16_000, SampleFormat::U64),
+            candidate(1, 16_000, 48_000, SampleFormat::I16),
+            candidate(1, 16_000, 48_000, SampleFormat::F32),
+        ];
+        assert_eq!(select_native_16k_mono(&configs), Some(1));
+    }
+
+    #[test]
+    fn native_config_selection_falls_back_when_no_compatible_16k_mono_exists() {
+        let configs = [
+            candidate(1, 16_000, 16_000, SampleFormat::U64),
+            candidate(2, 16_000, 48_000, SampleFormat::F32),
+            candidate(1, 44_100, 48_000, SampleFormat::F32),
+        ];
+        assert_eq!(select_native_16k_mono(&configs), None);
+    }
+
+    #[test]
+    fn downmixes_stereo_and_converts_48khz_to_16khz() {
+        let mut resampler = MonoResampler::new(48_000).unwrap();
+        let input: Vec<f32> = (0..12)
+            .flat_map(|n| {
+                let sample = n as f32 / 12.0;
+                [sample, sample]
+            })
+            .collect();
+        let output = resampler.push(&input, 2);
+        assert_eq!(output.len(), 4);
+        assert!(output.iter().any(|sample| *sample > 0));
+    }
+
+    #[test]
+    fn downsampling_suppresses_tones_above_output_nyquist() {
+        fn rms(samples: &[i16]) -> f64 {
+            (samples.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / samples.len() as f64).sqrt()
+        }
+        let input_rate = 48_000.0;
+        let tone = |hz: f64| {
+            (0..48_000)
+                .map(|n| {
+                    (0.7 * (2.0 * std::f64::consts::PI * hz * n as f64 / input_rate).sin()) as f32
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut passband = MonoResampler::new(48_000).unwrap();
+        let low = passband.push(&tone(1_000.0), 1);
+        let mut stopband = MonoResampler::new(48_000).unwrap();
+        let high = stopband.push(&tone(12_000.0), 1);
+        assert_eq!(low.len(), 16_000);
+        assert_eq!(high.len(), 16_000);
+        assert!(rms(&low[256..]) > 13_000.0);
+        assert!(rms(&high[256..]) < 500.0);
+    }
+
+    #[test]
+    fn converts_44_1_khz_independently_of_packet_boundaries() {
+        let input: Vec<f32> = (0..44_100)
+            .map(|n| 0.4 * (2.0 * std::f32::consts::PI * 220.0 * n as f32 / 44_100.0).sin())
+            .collect();
+        let mut one_packet = MonoResampler::new(44_100).unwrap();
+        let expected = one_packet.push(&input, 1);
+        let mut split_packets = MonoResampler::new(44_100).unwrap();
+        let mut actual = Vec::new();
+        for packet in input.chunks(137) {
+            actual.extend(split_packets.push(packet, 1));
+        }
+        assert_eq!(expected.len(), 16_000);
+        assert_eq!(actual, expected);
+        assert!(actual.iter().any(|sample| *sample > 10_000));
+    }
+
+    #[test]
+    fn disconnected_capture_consumer_is_reported_to_the_owner() {
+        let (sender, receiver) = sync_channel(1);
+        drop(receiver);
+        let overflowed = AtomicBool::new(false);
+        let consumer_gone = AtomicBool::new(false);
+        enqueue_packet(
+            &sender,
+            CapturePacket(vec![0.0]),
+            &overflowed,
+            &consumer_gone,
+        );
+        assert!(consumer_gone.load(Ordering::Acquire));
+        assert!(!overflowed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn bounded_capture_queue_overflow_is_reported_to_the_owner() {
+        let (sender, _receiver) = sync_channel(1);
+        assert!(sender.send(CapturePacket(vec![0.0])).is_ok());
+        let overflowed = AtomicBool::new(false);
+        let consumer_gone = AtomicBool::new(false);
+        enqueue_packet(
+            &sender,
+            CapturePacket(vec![1.0]),
+            &overflowed,
+            &consumer_gone,
+        );
+        assert!(overflowed.load(Ordering::Acquire));
+        assert!(!consumer_gone.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn preserves_16khz_mono_samples_across_packet_boundaries() {
+        let mut resampler = MonoResampler::new(16_000).unwrap();
+        assert_eq!(resampler.push(&[0.25, 0.5], 1), vec![8192, 16384]);
+        assert_eq!(resampler.push(&[-0.5], 1), vec![-16384]);
+    }
+}
