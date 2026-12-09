@@ -66,7 +66,10 @@ try {
   Invoke-Capped '05-test-no-run' 'cargo test --workspace --no-run'
 
   Set-Status 'STEP5b OOM retry RUNNING'
-  $oom = Select-String -Path (Join-Path $Logs '05-test-no-run.err.log') -Pattern '0xc0000409|LNK1102|1455|rust_oom' -Quiet
+  $oomLog = Join-Path $Logs '05-test-no-run.out.log'
+  $oom = if (Test-Path $oomLog) {
+    Select-String -Path $oomLog -Pattern '0xc0000409|LNK1102|1455|rust_oom' -Quiet
+  } else { $false }
   if ($oom) {
     Invoke-Capped '05b-test-no-run' 'cargo test --workspace --no-run'
   } else { Set-Status 'STEP5b no-OOM skip' }
