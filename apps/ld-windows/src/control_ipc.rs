@@ -146,12 +146,23 @@ fn read_line(handle: isize) -> Option<String> {
 }
 
 /// Sends one command over the production pipe and maps the reply to an exit code.
-pub fn send_to_pipe(command: ControlCommand) -> (i32, String) {
-    send_over(CONTROL_PIPE_NAME, command)
+/// gate35: the expected target identity travels on the wire after the
+/// command word (`corr <pid> <class>`); `None` entries are omitted.
+pub type TargetExpectation = (Option<u32>, Option<String>);
+
+pub fn send_to_pipe(
+    command: ControlCommand,
+    expectation: Option<TargetExpectation>,
+) -> (i32, String) {
+    send_over(CONTROL_PIPE_NAME, command, expectation)
 }
 
 /// Sends one command over `pipe_name` with a bounded connect retry.
-pub fn send_over(pipe_name: &str, command: ControlCommand) -> (i32, String) {
+pub fn send_over(
+    pipe_name: &str,
+    command: ControlCommand,
+    expectation: Option<TargetExpectation>,
+) -> (i32, String) {
     let deadline = std::time::Instant::now() + CONTROL_CONNECT_RETRY_DEADLINE;
     let handle = loop {
         if let Some(handle) = connect_pipe_over(pipe_name) {
@@ -166,7 +177,22 @@ pub fn send_over(pipe_name: &str, command: ControlCommand) -> (i32, String) {
         std::thread::sleep(CONTROL_CONNECT_RETRY_INTERVAL);
     };
     let response = {
-        let line = format!("{}\n", command.as_text());
+        let mut line = String::from(command.as_text());
+        if command == ControlCommand::CorrFixture {
+            if let Some((pid, class)) = expectation {
+                if let Some(pid) = pid {
+                    line.push(' ');
+                    line.push_str(&pid.to_string());
+                } else {
+                    line.push_str(" -");
+                }
+                if let Some(class) = class {
+                    line.push(' ');
+                    line.push_str(&class);
+                }
+            }
+        }
+        line.push('\n');
         if !write_all(handle, line.as_bytes()) {
             ControlResponse::Err("写入控制管道失败".to_string())
         } else {
@@ -181,9 +207,13 @@ pub fn send_over(pipe_name: &str, command: ControlCommand) -> (i32, String) {
 }
 
 /// One-shot client: unique-instance selection, then one pipe round trip.
-pub fn run_client(command: ControlCommand, instances_dir: &std::path::Path) -> (i32, String) {
+pub fn run_client(
+    command: ControlCommand,
+    instances_dir: &std::path::Path,
+    expectation: Option<TargetExpectation>,
+) -> (i32, String) {
     match select_resident_instance(instances_dir) {
-        InstanceSelection::Unique(_) => send_to_pipe(command),
+        InstanceSelection::Unique(_) => send_to_pipe(command, expectation),
         selection => {
             let message = client_selection_message(&selection);
             (1, format!("控制命令 {} 失败：{message}", command.as_text()))
@@ -249,11 +279,27 @@ pub fn spawn_control_server_over(
                     continue;
                 }
                 if let Some(line) = read_line(pipe as isize) {
-                    let response = match line.as_str() {
-                        "start" => dispatch(&senders, HotkeyEvent::TriggerDown),
-                        "stop" => dispatch(&senders, HotkeyEvent::TriggerUp),
-                        "corr" => dispatch(&senders, HotkeyEvent::CorrFixture),
-                        other => ControlResponse::Err(format!("unknown command: {other}")),
+                    // gate35: `corr [pid] [class]` carries the fixture's
+                    // intended-target expectation; `-` means "no pid".
+                    let response = {
+                        let mut words = line.split_whitespace();
+                        match words.next() {
+                            Some("start") => dispatch(&senders, HotkeyEvent::TriggerDown),
+                            Some("stop") => dispatch(&senders, HotkeyEvent::TriggerUp),
+                            Some("corr") => {
+                                let pid = match words.next() {
+                                    Some("-") => None,
+                                    Some(value) => value.parse::<u32>().ok(),
+                                    None => None,
+                                };
+                                let class = words.next().map(|value| value.to_string());
+                                dispatch(&senders, HotkeyEvent::CorrFixture(pid, class))
+                            }
+                            other => ControlResponse::Err(format!(
+                                "unknown command: {}",
+                                other.unwrap_or("<empty>")
+                            )),
+                        }
                     };
                     write_all(pipe as isize, format_control_response(&response).as_bytes());
                     unsafe {
@@ -312,10 +358,10 @@ mod tests {
         ready
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("server ready handshake");
-        let (code, message) = send_over(RT_PIPE, ControlCommand::Start);
+        let (code, message) = send_over(RT_PIPE, ControlCommand::Start, None);
         assert_eq!(code, 0, "start round trip failed: {message}");
         assert!(matches!(rx.recv(), Ok(HotkeyEvent::TriggerDown)));
-        let (code, message) = send_over(RT_PIPE, ControlCommand::Stop);
+        let (code, message) = send_over(RT_PIPE, ControlCommand::Stop, None);
         assert_eq!(code, 0, "stop round trip failed: {message}");
         assert!(matches!(rx.recv(), Ok(HotkeyEvent::TriggerUp)));
     }
@@ -332,10 +378,10 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("server ready handshake");
         for round in 0..3 {
-            let (code, message) = send_over(RT2_PIPE, ControlCommand::Start);
+            let (code, message) = send_over(RT2_PIPE, ControlCommand::Start, None);
             assert_eq!(code, 0, "round {round} start failed: {message}");
             assert!(matches!(rx.recv(), Ok(HotkeyEvent::TriggerDown)));
-            let (code, message) = send_over(RT2_PIPE, ControlCommand::Stop);
+            let (code, message) = send_over(RT2_PIPE, ControlCommand::Stop, None);
             assert_eq!(code, 0, "round {round} stop failed: {message}");
             assert!(matches!(rx.recv(), Ok(HotkeyEvent::TriggerUp)));
         }
@@ -360,7 +406,7 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("server B ready");
         for pipe in [CROSS_A_PIPE, CROSS_B_PIPE, CROSS_A_PIPE] {
-            let (code, message) = send_over(pipe, ControlCommand::Start);
+            let (code, message) = send_over(pipe, ControlCommand::Start, None);
             assert_eq!(code, 0, "cross talk failed on {pipe}: {message}");
         }
         assert!(matches!(rx_a.recv(), Ok(HotkeyEvent::TriggerDown)));

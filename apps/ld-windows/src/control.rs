@@ -43,6 +43,22 @@ impl ControlCommand {
 
 /// Pulls the first control flag out of the argument list; a second occurrence
 /// of either flag stays in the remaining arguments verbatim.
+/// gate35: the fixture's intended-target expectation, parsed from the
+/// remaining control args (`--test-target-class=<class>`,
+/// `--test-target-pid=<pid>`). Names and numbers only.
+pub fn parse_test_target_expectation(remaining: &[String]) -> (Option<String>, Option<u32>) {
+    let mut class = None;
+    let mut pid = None;
+    for arg in remaining {
+        if let Some(value) = arg.strip_prefix("--test-target-class=") {
+            class = Some(value.to_string());
+        } else if let Some(value) = arg.strip_prefix("--test-target-pid=") {
+            pid = value.parse::<u32>().ok();
+        }
+    }
+    (class, pid)
+}
+
 pub fn split_control_command(
     args: impl IntoIterator<Item = String>,
 ) -> (Option<ControlCommand>, Vec<String>) {
@@ -188,6 +204,18 @@ mod tests {
 
         let (command, remaining) =
             split_control_command(["--test-corr-fixture".to_string()].into_iter());
+        assert_eq!(
+            parse_test_target_expectation(&[
+                "--test-target-class=LDEditHarnessWindowClass".to_string(),
+                "--test-target-pid=332620".to_string(),
+                "--unrelated".to_string(),
+            ]),
+            (Some("LDEditHarnessWindowClass".to_string()), Some(332620))
+        );
+        assert_eq!(
+            parse_test_target_expectation(&["--test-target-pid=not-a-pid".to_string()]),
+            (None, None)
+        );
         assert_eq!(command, Some(ControlCommand::CorrFixture));
         assert!(remaining.is_empty());
 

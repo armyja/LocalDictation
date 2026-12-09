@@ -120,6 +120,95 @@ pub fn plan_commit(
     }
 }
 
+/// gate35: the correction bar's apply must pick its mechanism from the
+/// verified tier, never from the request alone. Control messages stay the
+/// native Edit's strict path; UIA may only use a verifiable TextPattern
+/// selection; a focused keyboard target may only replace a span when the
+/// caret provably still sits at the end of its own written fragment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorrApplyMechanism {
+    /// Native Edit: EM_SETSEL/EM_REPLACESEL with strict selection and
+    /// post-replacement read-back verification.
+    ControlMessages,
+    /// UIA TextPattern selection matched the expected wrong text; re-apply
+    /// the span through the verified keyboard injection.
+    UiATextPatternSpan,
+    /// Focused keyboard with a provable caret/span: identity stable, target
+    /// focus restored and verified, own write is the last write.
+    KeyboardCaretProof,
+    /// Nothing provable: fail loudly, no blind write, no remember, bar stays.
+    LoudFail,
+}
+
+pub fn corr_apply_mechanism(
+    native_edit: bool,
+    uia_text_pattern_span: bool,
+    identity_stable: bool,
+    focus_restored: bool,
+    own_write_is_last: bool,
+) -> CorrApplyMechanism {
+    if native_edit {
+        return CorrApplyMechanism::ControlMessages;
+    }
+    if uia_text_pattern_span {
+        return CorrApplyMechanism::UiATextPatternSpan;
+    }
+    if identity_stable && focus_restored && own_write_is_last {
+        return CorrApplyMechanism::KeyboardCaretProof;
+    }
+    CorrApplyMechanism::LoudFail
+}
+
+/// gate35: the keyboard span deletion offsets. The caret sits at the end of
+/// the own written fragment; to replace `span_start..span_end` inside it,
+/// backspace to the span end, then delete the wrong span. `None` when the
+/// span is not inside the own fragment - the proof fails, loudly.
+pub fn keyboard_span_deletion(
+    written_start: usize,
+    written_len: usize,
+    span_start: usize,
+    span_end: usize,
+) -> Option<(usize, usize)> {
+    let written_end = written_start + written_len;
+    if written_start <= span_start && span_end <= written_end {
+        Some((written_end - span_end, span_end - span_start))
+    } else {
+        None
+    }
+}
+
+/// gate35: fixture preflight. The intended target must be confirmable before
+/// any SendInput: foreground zero stops, a pid/class mismatch stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixturePreflight {
+    Proceed,
+    StopForegroundUnavailable,
+    StopTargetMismatch,
+}
+
+pub fn fixture_preflight_verdict(
+    expected_class: Option<&str>,
+    expected_pid: Option<u32>,
+    foreground_zero: bool,
+    observed_class: Option<&str>,
+    observed_pid: Option<u32>,
+) -> FixturePreflight {
+    if foreground_zero {
+        return FixturePreflight::StopForegroundUnavailable;
+    }
+    if let Some(expected) = expected_class {
+        if observed_class != Some(expected) {
+            return FixturePreflight::StopTargetMismatch;
+        }
+    }
+    if let Some(expected) = expected_pid {
+        if observed_pid != Some(expected) {
+            return FixturePreflight::StopTargetMismatch;
+        }
+    }
+    FixturePreflight::Proceed
+}
+
 /// Captured focus identity for the keyboard tier. W3 gate31 evidence: the
 /// focused control HWND can be transient (console-host / Store-app input-site
 /// windows are recreated within milliseconds), so identity is the stable
@@ -184,6 +273,86 @@ pub fn keyboard_span_strategy(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate35_apply_mechanism_dispatches_on_verified_facts() {
+        // Native keeps the strict control-message path regardless of the rest.
+        assert_eq!(
+            corr_apply_mechanism(true, true, true, true, true),
+            CorrApplyMechanism::ControlMessages
+        );
+        // UIA span only when the TextPattern selection is verifiable.
+        assert_eq!(
+            corr_apply_mechanism(false, true, false, false, false),
+            CorrApplyMechanism::UiATextPatternSpan
+        );
+        // Keyboard caret proof needs all three facts.
+        assert_eq!(
+            corr_apply_mechanism(false, false, true, true, true),
+            CorrApplyMechanism::KeyboardCaretProof
+        );
+        // Any missing proof fails loudly, never a blind write.
+        assert_eq!(
+            corr_apply_mechanism(false, false, true, true, false),
+            CorrApplyMechanism::LoudFail
+        );
+        assert_eq!(
+            corr_apply_mechanism(false, false, false, true, true),
+            CorrApplyMechanism::LoudFail
+        );
+    }
+
+    #[test]
+    fn gate35_keyboard_span_deletion_only_inside_the_own_fragment() {
+        // Own fragment covers 0..7; wrong span 2..5 inside it.
+        assert_eq!(keyboard_span_deletion(0, 7, 2, 5), Some((2, 3)));
+        // Span at the fragment start and end.
+        assert_eq!(keyboard_span_deletion(3, 4, 3, 7), Some((0, 4)));
+        // Span outside the fragment: proof fails.
+        assert_eq!(keyboard_span_deletion(0, 3, 2, 5), None);
+        assert_eq!(keyboard_span_deletion(4, 3, 2, 5), None);
+    }
+
+    #[test]
+    fn gate35_fixture_preflight_stops_on_unavailable_or_mismatched_foreground() {
+        // No expected identity and a live foreground: proceed.
+        assert_eq!(
+            fixture_preflight_verdict(None, None, false, Some("Edit"), Some(7)),
+            FixturePreflight::Proceed
+        );
+        // Foreground zero: stop before any SendInput.
+        assert_eq!(
+            fixture_preflight_verdict(None, None, true, None, None),
+            FixturePreflight::StopForegroundUnavailable
+        );
+        // Class mismatch: stop.
+        assert_eq!(
+            fixture_preflight_verdict(
+                Some("LDEditHarnessWindowClass"),
+                None,
+                false,
+                Some("CASCADIA_HOSTING_WINDOW_CLASS"),
+                Some(9)
+            ),
+            FixturePreflight::StopTargetMismatch
+        );
+        // Pid mismatch: stop.
+        assert_eq!(
+            fixture_preflight_verdict(None, Some(332620), false, Some("Edit"), Some(333456)),
+            FixturePreflight::StopTargetMismatch
+        );
+        // Matching pid and class: proceed.
+        assert_eq!(
+            fixture_preflight_verdict(
+                Some("Edit"),
+                Some(332620),
+                false,
+                Some("Edit"),
+                Some(332620)
+            ),
+            FixturePreflight::Proceed
+        );
+    }
+
     use super::*;
 
     fn facts(edit: bool, pattern: bool, value: bool) -> TargetCommitFacts {

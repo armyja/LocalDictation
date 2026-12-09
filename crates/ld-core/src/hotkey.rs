@@ -16,7 +16,7 @@
 //! discarded) by id.
 
 /// Raw trigger events delivered by the OS hook layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyEvent {
     /// The dictation key was pressed.
     TriggerDown,
@@ -30,7 +30,9 @@ pub enum HotkeyEvent {
     /// fixed post-format fixture through the production final-commit path
     /// without ASR or a physical hotkey. The machine deliberately ignores it;
     /// the integration layer intercepts it before `handle` (see main.rs).
-    CorrFixture,
+    /// gate35: the fixture's intended-target expectation (pid, class) from
+    /// the control client; `None` entries skip the corresponding check.
+    CorrFixture(Option<u32>, Option<String>),
 }
 
 /// Actions the integration layer must carry out.
@@ -134,7 +136,7 @@ impl HoldHotkeyMachine {
             }
             // The fixture entry never enters the machine: it is intercepted
             // by the integration layer before `handle` is called.
-            HotkeyEvent::CorrFixture => None,
+            HotkeyEvent::CorrFixture(..) => None,
         }
     }
 }
@@ -154,7 +156,7 @@ mod tests {
     #[test]
     fn corr_fixture_event_is_ignored_and_leaves_the_machine_idle() {
         let mut machine = HoldHotkeyMachine::new();
-        assert_eq!(machine.handle(HotkeyEvent::CorrFixture), None);
+        assert_eq!(machine.handle(HotkeyEvent::CorrFixture(None, None)), None);
         // The fixture must not consume a session id or change state: the
         // next physical press still starts session 1.
         assert_eq!(

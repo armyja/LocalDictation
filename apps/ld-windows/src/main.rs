@@ -295,7 +295,15 @@ pub(crate) mod app {
                     .parent()
                     .unwrap_or(std::path::Path::new(".")),
             );
-            let (code, message) = ld_windows::control_ipc::run_client(command, &instances_dir);
+            let expectation = match command {
+                ld_windows::control::ControlCommand::CorrFixture => {
+                    let (class, pid) = ld_windows::control::parse_test_target_expectation(&ignored);
+                    Some((pid, class))
+                }
+                _ => None,
+            };
+            let (code, message) =
+                ld_windows::control_ipc::run_client(command, &instances_dir, expectation);
             if code == 0 {
                 println!("{message}");
             } else {
@@ -826,12 +834,14 @@ pub(crate) mod app {
             let mut corr_session_counter: u64 = 0;
             while let Ok(event) = hotkey_events.try_recv() {
                 note(&format!("diag loop recv {event:?}"));
-                if event == HotkeyEvent::CorrFixture {
+                if let HotkeyEvent::CorrFixture(expected_pid, expected_class) = &event {
                     run_corr_fixture(
                         &mut session,
                         &settings_path,
                         &mut window,
                         &mut corr_session_counter,
+                        *expected_pid,
+                        expected_class.clone(),
                     );
                     continue;
                 }
@@ -1357,6 +1367,9 @@ pub(crate) mod app {
         let (start, end) = ld_core::correction_protocol::wrong_span_utf16(text, &suggestion);
         let (active, control) = live.target_ids();
         let _ = active;
+        // gate35: the keyboard tier's apply state is captured once, after the
+        // commit write, and travels owned into the correction-bar thread.
+        let apply_state = live.target.capture_apply_state();
         let init = ld_core::correction_protocol::CorrectionInit {
             wrong: suggestion.wrong.clone(),
             right: String::new(),
@@ -1377,6 +1390,7 @@ pub(crate) mod app {
             start,
             end,
             suggestion.wrong.clone(),
+            apply_state,
         );
         note(&format!(
             "diag correction bar: offered wrong_len={} candidates={}",
@@ -1400,12 +1414,59 @@ pub(crate) mod app {
         settings_path: &Path,
         window: &mut NativeWindow,
         corr_counter: &mut u64,
+        expected_pid: Option<u32>,
+        expected_class: Option<String>,
     ) {
         if session.is_some() {
             note_error("diag corr fixture: busy");
             window.set_status("纠错夹具未注入 · 上一会话未结束", false);
             window.notify("纠错夹具未注入", "上一会话尚未结束，请先完成或取消");
             return;
+        }
+        // gate35: intended-target preflight before any SendInput. The
+        // intended target must be confirmable: foreground zero or a pid/class
+        // mismatch stops the fixture loudly instead of typing the test string
+        // into whatever happens to hold the foreground (gate34 W3 round:
+        // the text landed in the test terminal).
+        let foreground = win32::foreground_window();
+        let observed_class = win32::window_class(foreground).ok();
+        let observed_pid = win32::window_process_id(foreground);
+        let preflight = ld_core::text_commit_plan::fixture_preflight_verdict(
+            expected_class.as_deref(),
+            expected_pid,
+            foreground == 0,
+            observed_class.as_deref(),
+            observed_pid,
+        );
+        note(&format!(
+            "diag fixture preflight: foreground={} class_match={} pid_match={} verdict={:?}",
+            foreground != 0,
+            match (&expected_class, &observed_class) {
+                (Some(expected), Some(observed)) => expected == observed,
+                (None, _) => true,
+                _ => false,
+            },
+            match (expected_pid, observed_pid) {
+                (Some(expected), Some(observed)) => expected == observed,
+                (None, _) => true,
+                _ => false,
+            },
+            preflight
+        ));
+        match preflight {
+            ld_core::text_commit_plan::FixturePreflight::Proceed => {}
+            ld_core::text_commit_plan::FixturePreflight::StopForegroundUnavailable => {
+                note_error("diag corr fixture: preflight stop foreground unavailable");
+                window.set_status("纠错夹具未注入 · 前台窗口不可确认", false);
+                window.notify("纠错夹具未注入", "前台窗口不可确认（foreground=0），已停止");
+                return;
+            }
+            ld_core::text_commit_plan::FixturePreflight::StopTargetMismatch => {
+                note_error("diag corr fixture: preflight stop target mismatch");
+                window.set_status("纠错夹具未注入 · 前台目标与期望不符", false);
+                window.notify("纠错夹具未注入", "前台目标与期望 HWND/PID/类不符，已停止");
+                return;
+            }
         }
         *corr_counter += 1;
         let target = match EditTarget::open(*corr_counter) {
@@ -1439,9 +1500,13 @@ pub(crate) mod app {
             return;
         }
         // Length only: the fixture text itself never reaches the log.
+        // gate35: `injected_len` is the requested/injected length; the
+        // read-back provenance states whether the document was verified, so
+        // an injected length never reads as a verified success.
         note(&format!(
-            "diag corr fixture: committed_len={}",
-            text.chars().count()
+            "diag corr fixture: injected_len={} readback={}",
+            text.chars().count(),
+            live.target.readback_provenance()
         ));
         offer_post_final_correction(&mut live, text, settings_path);
         *session = None;
@@ -1460,6 +1525,7 @@ pub(crate) mod app {
         start: usize,
         end: usize,
         expected_wrong: String,
+        apply_state: Option<crate::input::KeyboardApplyState>,
     ) {
         use std::io::{BufRead, Write};
         use std::process::{Command, Stdio};
@@ -1544,13 +1610,28 @@ pub(crate) mod app {
                         right,
                         remember,
                     } => {
-                        let applied = crate::input::replace_span_via_control(
-                            control,
-                            start,
-                            end,
-                            &right,
-                            &expected_wrong,
-                        );
+                        // gate35: the mechanism follows the verified tier.
+                        // Native keeps the strict control-message path; the
+                        // keyboard tier proves the span through identity,
+                        // focus restore and the own written fragment, and
+                        // never sends EM_* messages to the opaque handle.
+                        let applied: Result<(), String> = match &apply_state {
+                            Some(state) => crate::input::apply_keyboard_span(
+                                state,
+                                start,
+                                end,
+                                &right,
+                                &expected_wrong,
+                            )
+                            .map(|_provenance| ()),
+                            None => crate::input::replace_span_via_control(
+                                control,
+                                start,
+                                end,
+                                &right,
+                                &expected_wrong,
+                            ),
+                        };
                         note(&format!(
                             "diag corr replace: {}",
                             match &applied {

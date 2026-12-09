@@ -95,6 +95,19 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate35 按已验证 tier 分派 apply + 夹具前置：apply 不再无条件走 EM 控制路径——
+native 保持严格选区/读回校验；keyboard 档经 `KeyboardApplyState`（身份三元组 +
+自有写入片段 + UIA 选区）走纯 `corr_apply_mechanism` 分派：UIA TextPattern 选区
+等于期望错文时用 text-pattern 证明，否则需 identity 稳定 + 有界焦点恢复经
+GetForegroundWindow 验证 + 自有写为最后写，三者齐备才退格+Unicode 替换自有片段内
+的错文；任一证明缺失响亮失败、不记忆、不关条。keyboard 档不再对不透明句柄发
+EM_SETSEL/WM_GETTEXT/EM_REPLACESEL。夹具增加 intended-target 前置
+（`--test-target-class=`/`--test-target-pid=` 经控制线 `corr <pid> <class>` 传递）：
+foreground=0 或 pid/class 不符在任何 SendInput 前停止并响亮报错；`diag fixture
+preflight:` 行只记布尔与 verdict。committed_len 改名 `injected_len` 并附
+`readback=none|edit-messages|text-pattern`，无读回不表示成功。span-check 诊断改
+note() 进文件日志。
+
 gate32 W3 终态分支判定：五次拒绝（harness/Store Notepad/Explorer/Edge textarea/omnibox
 未输入）的产品侧根因是 **CommitGuard 的 control==0 零值检查**：gate31 把 keyboard 档
 guard 钉成 control=0 后，`allow_commit` 的 `self.target.control == 0` 分支恒拒

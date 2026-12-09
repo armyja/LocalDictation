@@ -56,7 +56,7 @@ pub fn replace_span_via_control(
         &expected_slice,
     );
     if !verified {
-        eprintln!(
+        crate::app::note(&format!(
             "diag replace span check: span={}..{} observed={}..{} expected_len={} observed_doc_len={} observed_slice_len={}",
             start,
             end,
@@ -65,7 +65,7 @@ pub fn replace_span_via_control(
             expected_slice.len(),
             document.len(),
             observed_end.saturating_sub(observed_start),
-        );
+        ));
         return Err("无法核对纠错选区，已停止替换".into());
     }
     let next: Vec<u16> = replacement.encode_utf16().collect();
@@ -435,6 +435,9 @@ pub struct KeyboardTarget {
     document_readable: bool,
     facts: ld_core::text_commit_plan::TargetCommitFacts,
     identity: Option<ld_core::text_commit_plan::FocusIdentity>,
+    /// gate35: the UIA TextPattern selection text observed at arm time, kept
+    /// for the apply-time span proof. Names/lengths only in diagnostics.
+    uia_selection: Option<String>,
 }
 
 impl KeyboardTarget {
@@ -449,6 +452,9 @@ impl KeyboardTarget {
             Err(_) => (false, None),
         };
         let text_pattern = crate::uia_metadata::observe_text_pattern();
+        let uia_selection = text_pattern
+            .as_ref()
+            .and_then(|observation| observation.selection_text.clone());
         let text_pattern_selection = text_pattern
             .as_ref()
             .map_or(false, |observation| observation.supported_selection);
@@ -502,6 +508,7 @@ impl KeyboardTarget {
             document_readable,
             facts,
             identity,
+            uia_selection,
         })
     }
 
@@ -715,6 +722,116 @@ impl KeyboardTarget {
     }
 }
 
+/// gate35: owned, sendable snapshot of everything the correction bar's apply
+/// needs to prove a keyboard-tier span replacement without touching the live
+/// session: the stable identity, the own written fragment, the UIA selection
+/// and the target's top-level window for the focus restore.
+#[derive(Debug, Clone)]
+pub struct KeyboardApplyState {
+    pub active: isize,
+    pub identity: Option<ld_core::text_commit_plan::FocusIdentity>,
+    pub own_fragment: Option<(usize, usize)>,
+    pub uia_selection: Option<String>,
+}
+
+/// gate35: bounded focus restore. The correction bar is an activating window,
+/// so SendInput needs the target back in the foreground; the restore is
+/// verified against GetForegroundWindow, never assumed.
+fn restore_foreground_bounded(hwnd: isize) -> bool {
+    for attempt in 0..10 {
+        if win32::set_foreground_window(hwnd) {
+            if win32::foreground_window() == hwnd {
+                return true;
+            }
+        }
+        if attempt == 9 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    win32::foreground_window() == hwnd
+}
+
+/// gate35: keyboard-tier correction apply. No EM_SETSEL/WM_GETTEXT/
+/// EM_REPLACESEL against the opaque handle: the mechanism comes from the
+/// pure [`ld_core::text_commit_plan::corr_apply_mechanism`] dispatch, the
+/// span deletion from [`ld_core::text_commit_plan::keyboard_span_deletion`],
+/// and anything unproven fails loudly without a blind write.
+pub fn apply_keyboard_span(
+    state: &KeyboardApplyState,
+    start: usize,
+    end: usize,
+    replacement: &str,
+    expected_wrong: &str,
+) -> Result<&'static str, String> {
+    let identity_stable = match state.identity {
+        Some(captured) => match win32::focus_identity() {
+            Some((foreground, pid, thread)) => {
+                captured.foreground == foreground
+                    && captured.pid == pid
+                    && captured.thread == thread
+            }
+            None => false,
+        },
+        None => false,
+    };
+    let own = state.own_fragment;
+    let uia_span = state
+        .uia_selection
+        .as_deref()
+        .is_some_and(|selection| selection == expected_wrong);
+    let focus_restored = restore_foreground_bounded(state.active);
+    let mechanism = ld_core::text_commit_plan::corr_apply_mechanism(
+        false,
+        uia_span,
+        identity_stable,
+        focus_restored,
+        own.is_some(),
+    );
+    crate::app::note(&format!(
+        "diag corr apply mechanism: tier=keyboard identity_stable={} focus_restored={} uia_span={} mechanism={:?}",
+        identity_stable, focus_restored, uia_span, mechanism
+    ));
+    match mechanism {
+        ld_core::text_commit_plan::CorrApplyMechanism::UiATextPatternSpan
+        | ld_core::text_commit_plan::CorrApplyMechanism::KeyboardCaretProof => {
+            let (written_start, written_len) =
+                own.ok_or_else(|| "无可核对的自有写入片段，已停止替换".to_string())?;
+            let (to_reach_end, delete_len) = ld_core::text_commit_plan::keyboard_span_deletion(
+                written_start,
+                written_len,
+                start,
+                end,
+            )
+            .ok_or_else(|| "纠错选区不在自有写入片段内，已停止替换".to_string())?;
+            let replacement_utf16: Vec<u16> = replacement.encode_utf16().collect();
+            win32::send_unicode_backspaces_then(to_reach_end + delete_len, &replacement_utf16)?;
+            let provenance = match mechanism {
+                ld_core::text_commit_plan::CorrApplyMechanism::UiATextPatternSpan => "text-pattern",
+                _ => "keyboard-caret-proof",
+            };
+            crate::app::note(&format!(
+                "diag corr replace span: provenance={} span={}..{} delete={} replacement_len={}",
+                provenance,
+                start,
+                end,
+                delete_len,
+                replacement.chars().count(),
+            ));
+            if !identity_stable {
+                return Err("输入焦点在替换期间变化；已停止替换".into());
+            }
+            Ok(provenance)
+        }
+        ld_core::text_commit_plan::CorrApplyMechanism::ControlMessages => {
+            unreachable!("keyboard-tier apply never takes the control-message path")
+        }
+        ld_core::text_commit_plan::CorrApplyMechanism::LoudFail => {
+            Err("纠错选区证明不足，已停止替换".into())
+        }
+    }
+}
+
 /// gate28: the commit backend chosen by [`ld_core::text_target::classify`].
 /// `Native` keeps the existing safe slice untouched; `Keyboard` is the general
 /// focused-window + Unicode injection path for every other admitted target.
@@ -829,6 +946,49 @@ impl EditTarget {
         match self {
             Self::Native(target) => target.replace_own_text(session_id, replacement),
             Self::Keyboard(target) => target.replace_own_text(session_id, replacement),
+        }
+    }
+
+    /// gate35: owned apply-state snapshot for the correction bar thread.
+    /// Native targets keep the control-message path and need no snapshot.
+    pub fn capture_apply_state(&self) -> Option<KeyboardApplyState> {
+        match self {
+            Self::Native(_) => None,
+            Self::Keyboard(target) => Some(KeyboardApplyState {
+                active: target.target.active,
+                identity: target.identity,
+                own_fragment: match target.written_start {
+                    Some(start) if !target.written.is_empty() => {
+                        Some((start, target.written.len()))
+                    }
+                    _ => None,
+                },
+                uia_selection: target.uia_selection.clone(),
+            }),
+        }
+    }
+
+    /// gate35: read-back provenance for bounded diagnostics; `none` when no
+    /// document read is possible, so an injected length must not read as a
+    /// verified success.
+    pub fn readback_provenance(&self) -> &'static str {
+        match self {
+            Self::Native(_) => {
+                if snapshot_bounded(self.target_ids().1).is_ok() {
+                    "edit-messages"
+                } else {
+                    "none"
+                }
+            }
+            Self::Keyboard(target) => {
+                if target.facts.text_pattern_selection && target.uia_selection.is_some() {
+                    "text-pattern"
+                } else if target.facts.edit_messages {
+                    "edit-messages"
+                } else {
+                    "none"
+                }
+            }
         }
     }
 }

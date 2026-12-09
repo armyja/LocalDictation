@@ -1154,6 +1154,12 @@ pub fn send_unicode_backspaces_then(backspaces: usize, text: &[u16]) -> Result<(
 
 /// Liveness of a captured HWND (IsWindow); false means messages cannot be sent
 /// and window-message readback/selection must not be forced.
+/// gate35: raw SetForegroundWindow for the correction-apply focus restore;
+/// the caller verifies the result against GetForegroundWindow.
+pub fn set_foreground_window(hwnd: Hwnd) -> bool {
+    (unsafe { SetForegroundWindow(hwnd) }) != 0
+}
+
 pub fn is_window(hwnd: Hwnd) -> bool {
     (unsafe { IsWindow(hwnd) }) != 0
 }
