@@ -468,14 +468,28 @@ impl KeyboardTarget {
         self.guard.cancel();
     }
 
-    /// Best-effort nearby context: the bounded document read when the target
-    /// answers the Edit messages, otherwise empty (the tier diagnostic already
-    /// says the target is unverified).
+    /// Nearby context with explicit provenance (gate29 candidate 2): the
+    /// bounded Edit-message read when the target answers it, otherwise the
+    /// read-only UIA TextPattern selection, otherwise empty. The provenance
+    /// tag is logged so a context-less suggestion is diagnosable.
     pub fn verified_nearby_context(&mut self, _session_id: u64) -> Result<String, String> {
-        match snapshot_bounded(self.target.focus) {
-            Ok((text, _, _)) => Ok(String::from_utf16_lossy(&text).chars().take(512).collect()),
-            Err(_) => Ok(String::new()),
-        }
+        let edit = snapshot_bounded(self.target.focus)
+            .ok()
+            .map(|(text, start, end)| (start, end, String::from_utf16_lossy(&text)));
+        let text_pattern = if self.facts.text_pattern_selection {
+            crate::uia_metadata::observe_text_pattern()
+                .and_then(|observation| observation.selection_text)
+        } else {
+            None
+        };
+        let reading = ld_core::selection_read::select_reading(edit, text_pattern);
+        crate::app::note(&format!("diag selection source: {}", reading.provenance()));
+        Ok(reading
+            .text()
+            .unwrap_or_default()
+            .chars()
+            .take(512)
+            .collect())
     }
 
     pub fn replace_own_text(&mut self, session_id: u64, replacement: &str) -> Result<(), String> {

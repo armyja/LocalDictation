@@ -30,6 +30,7 @@ pub mod readback;
 pub mod replay;
 pub mod runtime_profile;
 pub mod selection;
+pub mod selection_read;
 pub mod session;
 pub mod settings_read;
 pub mod settings_write;
