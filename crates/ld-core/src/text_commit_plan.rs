@@ -977,11 +977,21 @@ pub fn preview_write_step(
     }
 }
 
-/// gate58: final-write context verdict for targets whose previews stayed
-/// inside the product. The final may write only when the same target still
-/// shows the initial context: unchanged document and unchanged selection.
-/// A non-empty original text, a user selection or a moved focus invalidates
-/// the write unless it is provably the initial one.
+/// gate59: final-write context verdict for targets whose previews stayed
+/// inside the product. The final may write only when every layer of the
+/// arm-time context is proven again at the final:
+/// - the window/pid/thread identity is stable;
+/// - the focused element is the *same* element as at arm time (caller
+///   passes `same_element` from the RuntimeId binding; an equally empty or
+///   equally worded sibling field in the same window is not the same
+///   element);
+/// - the whole document text is unchanged;
+/// - the selection *position* (character offsets) is unchanged. Equal
+///   selected text never proves position: the same word may occur several
+///   times in one document, and a collapsed caret carries no text at all.
+/// The one trivial position is an empty document in the proven same
+/// element, whose only insertion point is offset 0. Anything unproven -
+/// including an unavailable position in a non-empty document - refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinalContext {
     Allow,
@@ -990,24 +1000,26 @@ pub enum FinalContext {
 
 pub fn final_context_verdict(
     identity_stable: bool,
-    initial_document: Option<&str>,
-    observed_document: Option<&str>,
-    initial_selection: Option<&str>,
-    observed_selection: Option<&str>,
+    same_element: bool,
+    initial_document: &str,
+    observed_document: &str,
+    initial_position: Option<(usize, usize)>,
+    observed_position: Option<(usize, usize)>,
 ) -> FinalContext {
-    if !identity_stable {
+    if !identity_stable || !same_element {
         return FinalContext::Refuse;
     }
-    match (initial_document, observed_document) {
-        (Some(initial), Some(observed)) if initial == observed => {}
-        _ => return FinalContext::Refuse,
+    if initial_document != observed_document {
+        return FinalContext::Refuse;
     }
-    match (initial_selection, observed_selection) {
-        (Some(initial), Some(observed)) if initial == observed => {}
-        (None, None) => {}
-        _ => return FinalContext::Refuse,
+    // Empty document in the proven same element: unique insertion point.
+    if initial_document.is_empty() {
+        return FinalContext::Allow;
     }
-    FinalContext::Allow
+    match (initial_position, observed_position) {
+        (Some(initial), Some(observed)) if initial == observed => FinalContext::Allow,
+        _ => FinalContext::Refuse,
+    }
 }
 
 #[cfg(test)]
@@ -1032,40 +1044,101 @@ mod gate58_final_context_tests {
         assert_eq!(action, PreviewWriteAction::WriteFirst);
         external_writes += 1;
         assert_eq!(external_writes, 1);
-        // Non-empty original text preserved: document unchanged -> allow.
+        // Empty control, proven same element: unique insertion point -> allow.
+        assert_eq!(
+            final_context_verdict(true, true, "", "", None, None),
+            FinalContext::Allow
+        );
+        // Non-empty document, same element, same selection position -> allow.
         assert_eq!(
             final_context_verdict(
                 true,
-                Some("原文前缀 原文后缀"),
-                Some("原文前缀 原文后缀"),
-                None,
-                None
+                true,
+                "原文前缀 原文后缀",
+                "原文前缀 原文后缀",
+                Some((0, 2)),
+                Some((0, 2))
             ),
             FinalContext::Allow
         );
-        // User typed after arm: document changed -> refuse, zero writes.
+        // Collapsed caret at the proven position -> allow.
         assert_eq!(
-            final_context_verdict(true, Some("原文"), Some("原文用户打字"), None, None),
-            FinalContext::Refuse
-        );
-        // User selected original text: selection changed -> refuse.
-        assert_eq!(
-            final_context_verdict(true, Some("原文"), Some("原文"), Some("原文"), None),
-            FinalContext::Refuse
-        );
-        // Selection unchanged (same selected text) -> allow.
-        assert_eq!(
-            final_context_verdict(true, Some("原文"), Some("原文"), Some("原文"), Some("原文")),
+            final_context_verdict(
+                true,
+                true,
+                "原文前缀",
+                "原文前缀",
+                Some((2, 2)),
+                Some((2, 2))
+            ),
             FinalContext::Allow
         );
-        // Focus moved away: identity unstable -> refuse, zero writes.
+        // Position unavailable in a non-empty document -> refuse, no guess.
         assert_eq!(
-            final_context_verdict(false, Some("原文"), Some("原文"), None, None),
+            final_context_verdict(true, true, "原文", "原文", None, None),
             FinalContext::Refuse
         );
-        // Document unreadable at final: refuse rather than guess.
+        // Focus identity unstable -> refuse, zero writes.
         assert_eq!(
-            final_context_verdict(true, Some("原文"), None, None, None),
+            final_context_verdict(false, true, "原文", "原文", Some((0, 2)), Some((0, 2))),
+            FinalContext::Refuse
+        );
+    }
+
+    /// gate59 regressions: neither an equally empty sibling field, nor
+    /// changed document text behind an unchanged selection, nor the same
+    /// selected word at a different offset may pass for the arm context.
+    #[test]
+    fn sibling_field_document_change_and_duplicate_word_are_refused() {
+        // Same window, other blank field: both documents empty, but the
+        // element identity differs - empty/empty alone proves nothing.
+        assert_eq!(
+            final_context_verdict(true, false, "", "", None, None),
+            FinalContext::Refuse
+        );
+        // Document changed while the selection still sits at the same
+        // offsets over the same word: the whole-text equality fails.
+        assert_eq!(
+            final_context_verdict(
+                true,
+                true,
+                "原文前缀",
+                "改动前缀",
+                Some((0, 2)),
+                Some((0, 2))
+            ),
+            FinalContext::Refuse
+        );
+        // Duplicate word: same document, same selected text "原文", but a
+        // different selection position - text equality is not a position
+        // proof.
+        assert_eq!(
+            final_context_verdict(
+                true,
+                true,
+                "原文和原文",
+                "原文和原文",
+                Some((0, 2)),
+                Some((3, 5))
+            ),
+            FinalContext::Refuse
+        );
+        // Caret moved to another offset in the unchanged document.
+        assert_eq!(
+            final_context_verdict(
+                true,
+                true,
+                "原文前缀",
+                "原文前缀",
+                Some((2, 2)),
+                Some((5, 5))
+            ),
+            FinalContext::Refuse
+        );
+        // Selection replaced by different text at the same offsets is a
+        // document change first - refused by whole-text equality.
+        assert_eq!(
+            final_context_verdict(true, true, "原文", "别的", Some((0, 2)), Some((0, 2))),
             FinalContext::Refuse
         );
     }

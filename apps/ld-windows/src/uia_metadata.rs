@@ -887,6 +887,130 @@ pub fn focused_element_pinned_pub(window: isize) -> Option<IUIAutomationElement>
     focused_element_pinned(window)
 }
 
+/// gate59: one sample of the real focused element after the gate53
+/// attribution proof (root-ancestor handle, or the upward raw-view walk
+/// proven on HWND=0 Chromium fields). Document, selection text, selection
+/// character offsets and RuntimeId all come from this single element
+/// instance, so the final verdict can bind the arm-time element to the
+/// final-time element instead of trusting a global focused-element read.
+/// Collapsed selections yield `Some("")` text; a ValuePattern-only or
+/// selection-unreadable element yields `None` selection fields (never an
+/// invented selection); an unattributed or unreadable element yields
+/// `None` for the whole observation.
+pub struct FocusedDocumentObservation {
+    pub runtime_id: Option<Vec<i32>>,
+    pub document: String,
+    pub selection_text: Option<String>,
+    pub selection_position: Option<(usize, usize)>,
+    pub text_pattern_selection: bool,
+}
+
+pub fn focused_document_observation(window: isize) -> Option<FocusedDocumentObservation> {
+    ensure_com();
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+    let focused: IUIAutomationElement = unsafe { automation.GetFocusedElement().ok()? };
+    let handle_root_match = {
+        let handle = unsafe { focused.CurrentNativeWindowHandle().ok() };
+        match handle {
+            Some(handle) if !handle.0.is_null() => {
+                unsafe { windows::Win32::UI::WindowsAndMessaging::GetAncestor(handle, GA_ROOT) }.0
+                    as isize
+                    == window
+            }
+            _ => false,
+        }
+    };
+    // gate53 proven route for HWND=0 Chromium fields: walk UP from the real
+    // focused element through the raw view. The downward subtree walk
+    // failed there (control view + direction) and is not retried here -
+    // one attribution sample, upward only, as in `focused_identity`.
+    if !handle_root_match && !upward_attribution(&automation, window, &focused) {
+        return None;
+    }
+    let runtime_id = runtime_id_of(&focused);
+    let document = element_document_text(&focused)?;
+    // gate59: selection evidence only from this same attributed element's
+    // own TextPattern. A ValuePattern-only element keeps its document but
+    // carries no invented selection; a failed selection read likewise
+    // degrades to `None` fields instead of discarding the document.
+    let (selection_text, selection_position, text_pattern_selection) = match pattern_of(&focused) {
+        Some(pattern) => {
+            let supported = unsafe { pattern.SupportedTextSelection().ok() }
+                .map_or(false, |value| value.0 != 0);
+            let mut text = None;
+            let mut position = None;
+            if let Ok(selection) = unsafe { pattern.GetSelection() } {
+                let length = unsafe { selection.Length() }.unwrap_or(0);
+                if length < 1 {
+                    text = Some(String::new());
+                }
+                if let Ok(range) = unsafe { selection.GetElement(0) } {
+                    if text.is_none() {
+                        text = unsafe { range.GetText(-1) }.ok().map(|t| t.to_string());
+                    }
+                    position = selection_offsets(&pattern, &range, &document);
+                }
+            }
+            (text, position, supported)
+        }
+        None => (None, None, false),
+    };
+    Some(FocusedDocumentObservation {
+        runtime_id,
+        document,
+        selection_text,
+        selection_position,
+        text_pattern_selection,
+    })
+}
+
+/// gate59: selection (start, end) character offsets measured inside this
+/// same sample: clone the pattern's document range, move an endpoint to
+/// the selection range's endpoint, then measure the covered text. The same
+/// selected word at different offsets yields different positions; any COM
+/// failure yields `None` (the verdict then refuses non-empty documents).
+fn selection_offsets(
+    pattern: &IUIAutomationTextPattern,
+    selection_range: &IUIAutomationTextRange,
+    document: &str,
+) -> Option<(usize, usize)> {
+    let document_range = unsafe { pattern.DocumentRange().ok()? };
+    let to_end = unsafe { document_range.Clone().ok()? };
+    unsafe {
+        to_end
+            .MoveEndpointByRange(
+                TextPatternRangeEndpoint_End,
+                selection_range,
+                TextPatternRangeEndpoint_End,
+            )
+            .ok()?
+    };
+    let end = unsafe { to_end.GetText(-1).ok()? }
+        .to_string()
+        .chars()
+        .count();
+    let to_start = unsafe { document_range.Clone().ok()? };
+    unsafe {
+        to_start
+            .MoveEndpointByRange(
+                TextPatternRangeEndpoint_Start,
+                selection_range,
+                TextPatternRangeEndpoint_Start,
+            )
+            .ok()?
+    };
+    let suffix = unsafe { to_start.GetText(-1).ok()? }
+        .to_string()
+        .chars()
+        .count();
+    let start = document.chars().count().checked_sub(suffix)?;
+    if start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
 fn focused_element_pinned(window: isize) -> Option<IUIAutomationElement> {
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
