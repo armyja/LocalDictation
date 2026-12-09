@@ -937,3 +937,74 @@ mod tests {
         );
     }
 }
+
+/// gate56: preview body-write policy. Cumulative ASR snapshots must only ever
+/// replace a provably-own span; when the target cannot prove span replacement,
+/// partials are deferred and the final text is written once instead of
+/// appending every snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewWritePolicy {
+    FirstWrite,
+    ReplaceSpan,
+    Defer,
+    SingleFinal,
+}
+
+pub fn preview_write_policy(
+    written_empty: bool,
+    replaceable: Option<bool>,
+    is_final: bool,
+) -> PreviewWritePolicy {
+    if written_empty {
+        return PreviewWritePolicy::FirstWrite;
+    }
+    match replaceable {
+        Some(false) => {
+            if is_final {
+                PreviewWritePolicy::SingleFinal
+            } else {
+                PreviewWritePolicy::Defer
+            }
+        }
+        _ => PreviewWritePolicy::ReplaceSpan,
+    }
+}
+
+#[cfg(test)]
+mod gate56_preview_policy_tests {
+    use super::{preview_write_policy, PreviewWritePolicy};
+
+    #[test]
+    fn cumulative_snapshots_replace_proven_spans_and_never_first_write_again() {
+        // From empty: first write; every cumulative snapshot replaces.
+        assert_eq!(
+            preview_write_policy(true, None, false),
+            PreviewWritePolicy::FirstWrite
+        );
+        for is_final in [false, true] {
+            assert_eq!(
+                preview_write_policy(false, None, is_final),
+                PreviewWritePolicy::ReplaceSpan
+            );
+        }
+        // Mid-word change is still a span replacement, not an append.
+        assert_eq!(
+            preview_write_policy(false, Some(true), false),
+            PreviewWritePolicy::ReplaceSpan
+        );
+        // Unreplaceable: partials defer, final writes once.
+        assert_eq!(
+            preview_write_policy(false, Some(false), false),
+            PreviewWritePolicy::Defer
+        );
+        assert_eq!(
+            preview_write_policy(false, Some(false), true),
+            PreviewWritePolicy::SingleFinal
+        );
+        // Non-empty original text is never treated as a first write.
+        assert_ne!(
+            preview_write_policy(false, None, false),
+            PreviewWritePolicy::FirstWrite
+        );
+    }
+}

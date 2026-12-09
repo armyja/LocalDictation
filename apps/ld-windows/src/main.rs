@@ -1378,7 +1378,7 @@ pub(crate) mod app {
         let previous = live.preview.visible().to_string();
         let now = live.started_at.elapsed().as_secs_f64();
         if let Some(next) = live.preview.offer(formatted, now, is_final) {
-            apply_preview(live, &previous, &next)?;
+            apply_preview(live, &previous, &next, is_final)?;
         }
         Ok(())
     }
@@ -1899,15 +1899,23 @@ pub(crate) mod app {
         let previous = live.preview.visible().to_string();
         let now = live.started_at.elapsed().as_secs_f64();
         if let Some(next) = live.preview.flush(now) {
-            apply_preview(live, &previous, &next)?;
+            // gate56: the idle flush is not the final write; an unreplaceable
+            // target defers here and the real final writes once.
+            apply_preview(live, &previous, &next, false)?;
         }
         Ok(())
     }
 
-    fn apply_preview(live: &mut LiveSession, previous: &str, next: &str) -> Result<(), String> {
+    fn apply_preview(
+        live: &mut LiveSession,
+        previous: &str,
+        next: &str,
+        is_final: bool,
+    ) -> Result<(), String> {
         ld_core::typing_delta(previous, next)
             .map_err(|error| format!("{error}；已停止修改输入框"))?;
-        live.target.replace_own_text(live.session_id, next)
+        live.target
+            .replace_own_text(live.session_id, next, is_final)
     }
 
     fn spawn_recognizer(

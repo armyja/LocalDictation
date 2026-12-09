@@ -453,6 +453,9 @@ pub struct KeyboardTarget {
     /// at arm time, while the target still holds focus. Every later read,
     /// selection and write resolves through this identity.
     element_identity: Option<crate::uia_metadata::ElementIdentity>,
+    /// gate56: set when a span replacement could not be proven for this
+    /// target; partials then defer and the final text is written once.
+    preview_unreplaceable: bool,
 }
 
 impl KeyboardTarget {
@@ -533,6 +536,7 @@ impl KeyboardTarget {
             identity,
             uia_selection,
             element_identity,
+            preview_unreplaceable: false,
         })
     }
 
@@ -603,7 +607,12 @@ impl KeyboardTarget {
         )
     }
 
-    pub fn replace_own_text(&mut self, session_id: u64, replacement: &str) -> Result<(), String> {
+    pub fn replace_own_text(
+        &mut self,
+        session_id: u64,
+        replacement: &str,
+        is_final: bool,
+    ) -> Result<(), String> {
         // Focus-identity guard first: the stable (foreground, pid, thread)
         // triple must still match the captured identity.
         if !self.identity_stable() {
@@ -623,6 +632,44 @@ impl KeyboardTarget {
         }
         if replacement.is_empty() && self.written.is_empty() {
             return Ok(());
+        }
+        // gate56: cumulative-snapshot policy. An unreplaceable target defers
+        // partials and writes the final once; a proven span always replaces.
+        let policy = ld_core::text_commit_plan::preview_write_policy(
+            self.written.is_empty(),
+            if self.preview_unreplaceable {
+                Some(false)
+            } else {
+                None
+            },
+            is_final,
+        );
+        crate::app::note(&format!("diag preview policy: {policy:?}"));
+        match policy {
+            ld_core::text_commit_plan::PreviewWritePolicy::Defer => {
+                crate::app::note("diag preview deferred: span unproven, waiting for final");
+                return Ok(());
+            }
+            ld_core::text_commit_plan::PreviewWritePolicy::SingleFinal => {
+                if let Some(start) = self.written_start {
+                    let end = start + self.written.len();
+                    if let Some(selected) =
+                        crate::uia_metadata::select_document_span(self.target.focus, start, end)
+                    {
+                        if selected == String::from_utf16_lossy(&self.written) {
+                            // Proven span: single final write replaces it.
+                            self.write_with_delete(session_id, replacement, true)?;
+                            return Ok(());
+                        }
+                    }
+                }
+                // Already written and unconfirmable: one final append, never
+                // a whole-document rewrite.
+                crate::app::note("diag final single write: span unproven, appended once");
+                self.write_with_delete(session_id, replacement, false)?;
+                return Ok(());
+            }
+            _ => {}
         }
         // gate31: a dead captured HWND must not force window-message
         // readback/selection; the keyboard contract (focus identity +
@@ -696,8 +743,37 @@ impl KeyboardTarget {
                         }
                     }
                 }
+                // gate56: web controls do not answer window selection
+                // messages; prove the own span through the UIA TextPattern
+                // selection before falling back to an append.
+                if !delete && !self.written.is_empty() {
+                    if let Some(start) = self.written_start {
+                        let end = start + self.written.len();
+                        if let Some(selected) =
+                            crate::uia_metadata::select_document_span(self.target.focus, start, end)
+                        {
+                            if selected == String::from_utf16_lossy(&self.written) {
+                                delete = true;
+                            }
+                        }
+                    }
+                    if !delete {
+                        self.preview_unreplaceable = true;
+                    }
+                }
             }
         }
+        self.write_with_delete(session_id, replacement, delete)
+    }
+
+    /// gate56: shared injection tail (guard, SendInput, watchdog, confirm).
+    fn write_with_delete(
+        &mut self,
+        session_id: u64,
+        replacement: &str,
+        delete: bool,
+    ) -> Result<(), String> {
+        let backspaces = 0usize;
         self.check_guard(session_id)?;
         let next: Vec<u16> = replacement.encode_utf16().collect();
         let injected = if backspaces > 0 {
@@ -1158,10 +1234,15 @@ impl EditTarget {
         }
     }
 
-    pub fn replace_own_text(&mut self, session_id: u64, replacement: &str) -> Result<(), String> {
+    pub fn replace_own_text(
+        &mut self,
+        session_id: u64,
+        replacement: &str,
+        is_final: bool,
+    ) -> Result<(), String> {
         match self {
             Self::Native(target) => target.replace_own_text(session_id, replacement),
-            Self::Keyboard(target) => target.replace_own_text(session_id, replacement),
+            Self::Keyboard(target) => target.replace_own_text(session_id, replacement, is_final),
         }
     }
 
@@ -1521,3 +1602,5 @@ mod tests {
         Ok(())
     }
 }
+
+// gate56 fingerprint bump

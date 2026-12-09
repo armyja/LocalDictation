@@ -349,6 +349,26 @@ gate55：独立 WinMM VB-CABLE 波形验证完整（g55-cable-loopback.wav SHA
 2. 播放器准备在先（READY 后再发 start），发 start 瞬间核目标焦点未被终端抢占。
 3. 若下一轮仍有明确产品缺口再集中处理（一轮一缺口）。
 
-### 6.13 下一轮基础插入实测排期（不等全纠错支持）
+### 6.13 gate55b 正文缺陷登记与 gate56 预览替换策略（2026-12-09）
+
+gate55b：受控 0.wav 经默认 CABLE Output 播放全 0、PLAYED_OK 160850 帧；产品捕获 16k mono
+408192 帧/25.512s peak10526；正常 session end；目标全程 Edge textarea。**正文缺陷**：每次
+预览更新把累积 partial 全文重复追加（昨/昨天/…/整句再追加一次）；`to morrow` 差异。
+Mac 只读分流：同模型离线解码本次捕获（SHA `4F6F55C5…3D53` 先核）→ final 含 to morrow、
+17 partials ⇒ 事件为正常累积快照，差异属识别侧（无证据不改识别）；追加缺陷在 commit 侧：
+web 目标不应 window selection 消息，set_selection/snapshot 核对失败后 delete=false ⇒ 光标处
+追加累积快照。
+gate56 修复（原则：只更新自身可证明的预览片段；部分重叠/回改/final 正确处理；不可安全替换
+则一次定稿写入；已写入且不可确认不整篇补写；保留原文/焦点漂移保护/纠错护栏）：
+- `preview_write_policy(written_empty, replaceable, is_final)`：FirstWrite/ReplaceSpan/Defer/
+  SingleFinal 四态纯函数 + 回归测试（空起步、连续累积快照、中途改词、final 不重复、非空原文保留）。
+- 不可证明跨度时 UIA TextPattern 选区证明（select_document_span+选区文本==自身片段）作为
+  web 目标替换通道；证明失败标记 preview_unreplaceable：partial 延写（Defer），final 一次
+  定稿写入（SingleFinal：再证一次，不证则光标处单次追加，不整篇补写）。
+- `diag preview policy:` 与延写/单次写入日志行；idle flush 传 is_final=false。
+**B 分列：链路通（捕获含言语、识别出非空 final）、正文正确性失败（gate55b 追加缺陷，gate56
+修）、物理未测。A 仍 9/10。** W3 只复测该真实音频代表目标。
+
+### 6.14 下一轮基础插入实测排期（不等全纠错支持）
 
 W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ 离线页 input/textarea/contenteditable（带期望 AutomationId）；④ Explorer 地址栏逐字核证；⑤ VS Code 类/Electron。Edge omnibox 已验证不再重跑错误用例直至子控件可确认。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。
