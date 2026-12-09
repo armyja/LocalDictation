@@ -841,6 +841,7 @@ pub fn apply_keyboard_span(
     // post-read accepts same-element evidence only.
     let probe = crate::uia_metadata::tree_probe(state.active);
     crate::app::note(&crate::uia_metadata::format_tree_probe(&probe));
+    crate::app::note(&crate::uia_metadata::staged_probe(state.active));
     let saved_runtime = state
         .element_identity
         .as_ref()

@@ -101,6 +101,15 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate44 阶段化只读诊断 + 子控件句柄定点修复：W3 gate43 终态（树探针全 none、
+candidates=0、写前拒绝；native 实拍通过）要求先实证定位探针全 none 的原因。gate44：
+`staged_probe` 记 CoInitializeEx/CoCreateInstance/ElementFromHandle/GetFocusedElement
+各阶段 HRESULT（数字）、线程 id 与定点匹配布尔，不记文本；`focused_element_pinned`
+改用 `GetAncestor(handle, GA_ROOT)` 比较根祖先——子编辑控件的 CurrentNativeWindowHandle
+是子 HWND 而非顶层窗口，旧比较恒假（疑似探针全 none 与 candidates=0 的根因之一）。
+对照外部 CUA 同目标可读 Document value：其客户端自初始化 COM 且走句柄/树遍历。
+同元素绑定、写前校验与误记忆阻断保留。
+
 gate43 同元素安全绑定 + 只读树探针：W3 gate42 终态（真实 Store Notepad 两路
 TextPattern 均 false → anchor=NoDocument 写前安全拒绝）证明窗口树方案在真实 Notepad
 未提供 TextPattern，固定身份修复不等于 Notepad 替换已具备能力。gate43：arm 时保存

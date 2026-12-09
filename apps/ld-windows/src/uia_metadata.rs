@@ -14,6 +14,7 @@ use windows::Win32::UI::Accessibility::{
     TextUnit_Character, TreeScope_Children, UIA_TextPattern2Id, UIA_TextPatternId,
     UIA_ValuePatternId,
 };
+use windows::Win32::UI::WindowsAndMessaging::GA_ROOT;
 
 /// gate43: the verifiable element identity saved when the edit target was
 /// first confirmed (target focused). `RuntimeId` plus window attribution is
@@ -398,11 +399,100 @@ fn focused_element_pinned(window: isize) -> Option<IUIAutomationElement> {
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
     let element: IUIAutomationElement = unsafe { automation.GetFocusedElement().ok()? };
     let handle = unsafe { element.CurrentNativeWindowHandle().ok()? };
-    if handle.0 as isize == window {
+    // gate44: a child edit control reports its own HWND, not the top-level
+    // window's, so the pin compares the root ancestor of the element handle.
+    let root = unsafe { windows::Win32::UI::WindowsAndMessaging::GetAncestor(handle, GA_ROOT) };
+    if root.0 as isize == window || handle.0 as isize == window {
         Some(element)
     } else {
         None
     }
+}
+
+/// gate44: staged read-only diagnostics for the UIA route: COM apartment
+/// initialization, client creation, handle-to-element and focused-element
+/// lookups, each with its HRESULT as a number, plus thread identity. No
+/// document text is recorded.
+pub fn staged_probe(window: isize) -> String {
+    let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    let init = unsafe {
+        windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+    };
+    let create =
+        unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) };
+    let create_code: i32 = match &create {
+        Ok(_) => 0,
+        Err(error) => error.code().0,
+    };
+    let element_code;
+    let element_control;
+    match &create {
+        Ok(automation) => {
+            let element: Result<IUIAutomationElement, _> = unsafe {
+                automation.ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
+            };
+            element_code = match &element {
+                Ok(_) => 0,
+                Err(error) => error.code().0,
+            };
+            element_control = match element {
+                Ok(element) => unsafe { element.CurrentControlType().ok() }
+                    .map(|id| id.0)
+                    .unwrap_or(-1),
+                Err(_) => -1,
+            };
+        }
+        Err(_) => {
+            element_code = 0;
+            element_control = -1;
+        }
+    }
+    let focused_code;
+    let focused_root_match;
+    match &create {
+        Ok(automation) => {
+            let focused: Result<IUIAutomationElement, _> =
+                unsafe { automation.GetFocusedElement() };
+            focused_code = match &focused {
+                Ok(_) => 0,
+                Err(error) => error.code().0,
+            };
+            focused_root_match = match focused {
+                Ok(element) => {
+                    let handle = unsafe { element.CurrentNativeWindowHandle().ok() };
+                    match handle {
+                        Some(handle) => {
+                            let root = unsafe {
+                                windows::Win32::UI::WindowsAndMessaging::GetAncestor(
+                                    handle, GA_ROOT,
+                                )
+                            };
+                            root.0 as isize == window
+                        }
+                        None => false,
+                    }
+                }
+                Err(_) => false,
+            };
+        }
+        Err(_) => {
+            focused_code = 0;
+            focused_root_match = false;
+        }
+    }
+    format!(
+        "diag uia staged probe: thread={} init_hr={} create_hr={} element_hr={} element_control={} focused_hr={} focused_root_match={}",
+        thread,
+        init.0,
+        create_code,
+        element_code,
+        element_control,
+        focused_code,
+        focused_root_match
+    )
 }
 
 fn pattern_of(element: &IUIAutomationElement) -> Option<IUIAutomationTextPattern> {
