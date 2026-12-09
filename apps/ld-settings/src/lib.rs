@@ -1,0 +1,1575 @@
+//! CPUI settings app for LocalDictation (P3 slice, Lead assignment
+//! 2026-12-08): one unified settings window with sidebar navigation; the
+//! first page is the personal lexicon (list / add / edit / delete) backed by
+//! [`ld_core::LexiconDb`] (offline SQLite). No WebView/Python/Node, no cloud
+//! dependency, and nothing from the dictation runtime (audio/hotkey/tray) is
+//! bound into the UI event loop — closing settings does not stop dictation
+//! because dictation lives in a separate process.
+//!
+//! The pure actions (`refresh`, `add_term`, `begin_edit`, `save_edit`,
+//! `remove_term`) are window-free and unit-tested; `impl App` only renders
+//! them. The edit validation/apply path reuses
+//! [`ld_core::lexicon_editor::save_entry`], which is differential-tested
+//! against `lexicon_editor.py`.
+//!
+//! The 试句预览 (sentence preview) card reuses the same `settings.toml` +
+//! lexicon DB → `RuntimeProfile` → `finalize_text` path as live dictation and
+//! is strictly read-only (no learning events, no lexicon writes).
+//!
+//! Not in this slice (P2 backlog): abbreviation branch, virtual list for very
+//! large lexicons.
+
+use std::path::{Path, PathBuf};
+
+pub mod correction;
+
+use cpui::{App, FileDialog, Ui};
+use ld_core::lexicon_store::EntryRow;
+use ld_core::{EditGroup, LexiconDb, RuntimeProfile, SaveOutcome, SaveRequest, StoreError};
+
+/// Sidebar pages. Only the lexicon page is implemented; `About` keeps the
+/// unified-window + sidebar structure honest until more pages migrate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Lexicon,
+    Transfer,
+    General,
+    About,
+}
+
+/// Headless-testable state of the personal-lexicon page.
+#[derive(Debug, Default)]
+pub struct LexiconState {
+    pub query: String,
+    pub entries: Vec<EntryRow>,
+    pub editing: Option<String>,
+    pub edit_automatic: String,
+    pub edit_candidates: String,
+    pub previous: Option<EditGroup>,
+    pub new_term: String,
+    pub status: String,
+    /// Abbreviation mode of the open edit (Python `request.abbreviation`).
+    pub edit_abbreviation: bool,
+    /// `learning_enabled` from the legacy settings file (Python default true).
+    pub learning_enabled: bool,
+    pub learning_status: String,
+}
+
+/// Headless-testable state of the read-only 试句预览 card. The preview never
+/// writes: `output`/`matches`/`status` are rebuilt from the current
+/// `settings.toml` + lexicon on every 查看结果 click.
+#[derive(Debug, Default)]
+pub struct PreviewState {
+    /// The user's raw input sentence.
+    pub input: String,
+    /// Processed output of the last preview (empty until 查看结果 runs).
+    pub output: String,
+    /// Deduplicated `a → b` match descriptions (Python `dict.fromkeys` order).
+    pub matches: Vec<String>,
+    /// Status/label line: 本句未命中词库规则 / 命中 … / error messages.
+    pub status: String,
+}
+
+/// Headless-testable state of the general page (dictation key binding).
+#[derive(Debug, Default)]
+pub struct GeneralState {
+    /// Raw text of the binding input box.
+    pub binding_input: String,
+    /// Canonical form of the live binding, for display.
+    pub current: String,
+    /// Status line: save confirmations or validation errors.
+    pub status: String,
+}
+
+/// The settings application: one window, sidebar navigation, lexicon page.
+pub struct SettingsApp {
+    pub db: LexiconDb,
+    pub page: Page,
+    pub lexicon: LexiconState,
+    pub preview: PreviewState,
+    pub transfer: TransferState,
+    pub general: GeneralState,
+    /// Legacy settings file (`settings.toml`/`settings.json`) the migration
+    /// reads from; derived from the lexicon location when not given.
+    pub settings_path: Option<PathBuf>,
+    /// Debug-only file log (separate file in the shared logs directory).
+    pub debug_log: ld_core::debug_log::DebugLog,
+}
+
+impl SettingsApp {
+    /// Open (or create) the lexicon at `db_path` and load the page state.
+    pub fn open(db_path: impl Into<PathBuf>) -> Self {
+        let db_path = db_path.into();
+        let derived = db_path
+            .parent()
+            .map(|parent| parent.join("settings.toml"))
+            .unwrap_or_else(|| PathBuf::from("settings.toml"));
+        Self::open_with_settings(db_path, derived)
+    }
+
+    /// Open the lexicon at `db_path` and wire the legacy settings file at
+    /// `settings_path` for migration. On first open, an existing old config
+    /// with personal entries is reported so the user can migrate it.
+    pub fn open_with_settings(
+        db_path: impl Into<PathBuf>,
+        settings_path: impl Into<PathBuf>,
+    ) -> Self {
+        let db = LexiconDb::new(db_path);
+        let settings_path = settings_path.into();
+        let mut app = Self {
+            db,
+            page: Page::Lexicon,
+            lexicon: LexiconState::default(),
+            preview: PreviewState::default(),
+            transfer: TransferState::default(),
+            general: GeneralState::default(),
+            settings_path: Some(settings_path.clone()),
+            debug_log: ld_core::debug_log::DebugLog::open("ld-settings-debug.log"),
+        };
+        app.refresh();
+        app.refresh_general();
+        // Load the learning switch (Python: absent means enabled).
+        match ld_core::read_learning_enabled(&settings_path) {
+            Ok(value) => app.lexicon.learning_enabled = value,
+            Err(error) => {
+                app.lexicon.learning_status =
+                    format_args!("学习设置读取失败：{}", error).to_string();
+            }
+        }
+        // First-open detection: surface an old config that still carries
+        // personal entries (Python's migrate_config is an explicit action, so
+        // we only report here and migrate from the transfer page).
+        match ld_core::parse_old_config(&settings_path) {
+            Ok(Some(config)) => {
+                if !config.corrections.is_empty() || !config.hotwords.is_empty() {
+                    app.lexicon.status = format_args!(
+                        "检测到旧配置：纠正 {} 条、热词 {} 个；可在「导入/导出」页迁移。",
+                        config.corrections.len(),
+                        config.hotwords.len()
+                    )
+                    .to_string();
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                app.lexicon.status = format_args!("旧配置解析失败：{}", error).to_string();
+            }
+        }
+        app
+    }
+
+    /// Reload the dictation key binding from `settings.toml` for display.
+    /// A missing file shows the runtime default (MOUSE5); an invalid value
+    /// surfaces verbatim in the status line without clobbering the input.
+    pub fn refresh_general(&mut self) {
+        let Some(path) = self.settings_path.as_ref() else {
+            self.general.current = ld_core::DEFAULT_HOTKEY.to_string();
+            return;
+        };
+        match ld_core::read_hotkey_binding(path) {
+            Ok(binding) => {
+                let canonical = binding.canonical();
+                self.general.current = canonical.clone();
+                if self.general.binding_input.is_empty() {
+                    self.general.binding_input = canonical;
+                }
+            }
+            Err(error) => {
+                self.general.current = ld_core::DEFAULT_HOTKEY.to_string();
+                self.general.status = format!("听写键读取失败：{error}");
+            }
+        }
+    }
+
+    /// Validate and persist the binding input; on success the file is updated
+    /// in canonical form and the displayed binding refreshes.
+    pub fn save_hotkey(&mut self) {
+        let raw = self.general.binding_input.trim().to_string();
+        let Some(path) = self.settings_path.clone() else {
+            self.general.status = "没有设置文件路径，无法保存听写键。".to_string();
+            return;
+        };
+        match ld_core::save_hotkey_setting(&path, &raw) {
+            Ok(()) => {
+                self.debug_log.log(
+                    "INFO",
+                    &format!("settings save hotkey ok path={}", path.display()),
+                );
+                self.general.status = match ld_core::read_hotkey_binding(&path) {
+                    Ok(binding) => format!("听写键已保存：{}", binding.canonical()),
+                    Err(error) => format!("保存后读取失败：{error}"),
+                };
+                self.refresh_general();
+            }
+            Err(error) => {
+                self.debug_log
+                    .log("ERROR", &format!("settings save hotkey failed: {error}"));
+                self.general.status = format!("{error}");
+            }
+        }
+    }
+
+    /// Reload the entry list and re-apply the search filter.
+    pub fn refresh(&mut self) {
+        self.lexicon.entries = self
+            .db
+            .list_entries()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| self.matches_query(entry))
+            .collect();
+    }
+
+    fn matches_query(&self, entry: &EntryRow) -> bool {
+        let query = self.lexicon.query.trim().to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        entry.term.to_lowercase().contains(&query)
+            || entry
+                .aliases
+                .iter()
+                .any(|alias| alias.to_lowercase().contains(&query))
+    }
+
+    /// Add one term (no aliases) through `add_hotword`.
+    pub fn add_term(&mut self, term: &str) -> Result<(), StoreError> {
+        let term = term.trim();
+        if term.is_empty() {
+            self.lexicon.status = "词条不能为空。".to_string();
+            return Ok(());
+        }
+        if !ld_core::valid_alias(term) {
+            self.lexicon.status = "正确写法不能为空，最多 64 字。".to_string();
+            return Ok(());
+        }
+        self.db
+            .add_hotword(term, "", "", "", "settings", "", "", "")?;
+        self.lexicon.new_term.clear();
+        self.lexicon.status = format!("已新增「{term}」。");
+        self.refresh();
+        Ok(())
+    }
+
+    /// Start editing `term`: snapshot the current group as `previous` and
+    /// fill the editor buffers from it.
+    pub fn begin_edit(&mut self, term: &str) -> Result<(), StoreError> {
+        let rules = self.db.load_corrections()?;
+        let rule_map: std::collections::BTreeMap<String, String> = rules.into_iter().collect();
+        let entries: std::collections::BTreeMap<String, EntryRow> = self
+            .db
+            .list_entries()?
+            .into_iter()
+            .map(|entry| (entry.term.clone(), entry))
+            .collect();
+        let group = ld_core::editor_group(&rule_map, &entries, term);
+        self.lexicon.editing = Some(term.to_string());
+        self.lexicon.previous = group.clone();
+        self.lexicon.edit_abbreviation = false;
+        self.lexicon.edit_automatic = group
+            .as_ref()
+            .map(|group| group.automatic.join("\n"))
+            .unwrap_or_default();
+        self.lexicon.edit_candidates = group
+            .as_ref()
+            .map(|group| group.candidates.join("\n"))
+            .unwrap_or_default();
+        self.lexicon.status = format!("正在编辑「{term}」。");
+        Ok(())
+    }
+
+    pub fn cancel_edit(&mut self) {
+        self.lexicon.editing = None;
+        self.lexicon.previous = None;
+        self.lexicon.edit_automatic.clear();
+        self.lexicon.edit_candidates.clear();
+        self.lexicon.edit_abbreviation = false;
+        self.lexicon.status = String::new();
+    }
+
+    /// Apply the editor through `save_entry`; conflicts and errors become
+    /// status messages (mirroring the Python editor's request results).
+    pub fn save_edit(&mut self) -> Result<(), StoreError> {
+        let Some(term) = self.lexicon.editing.clone() else {
+            return Ok(());
+        };
+        // Python `LexiconEditor.request` gates the save path on learning.
+        if !self.lexicon.learning_enabled {
+            self.lexicon.status = "本地学习已暂停，请先在设置中开启。".to_string();
+            return Ok(());
+        }
+        let manual_corrections = std::collections::BTreeMap::new();
+        let outcome = ld_core::save_entry(
+            &self.db,
+            SaveRequest {
+                term: &term,
+                automatic_text: &self.lexicon.edit_automatic,
+                candidates_text: &self.lexicon.edit_candidates,
+                previous: self.lexicon.previous.clone(),
+                remove: false,
+                abbreviation: self.lexicon.edit_abbreviation,
+                manual_corrections: &manual_corrections,
+            },
+        )?;
+        match outcome {
+            SaveOutcome::Saved => {
+                self.cancel_edit();
+                self.lexicon.status = "已保存".to_string();
+            }
+            SaveOutcome::Conflicts(conflicts) => {
+                let owners: Vec<String> = conflicts
+                    .iter()
+                    .map(|(alias, owner)| format!("{alias}→{owner}"))
+                    .collect();
+                self.lexicon.status = format!(
+                    "同一个变体只能放在一个分组。已被占用：{}",
+                    owners.join("、")
+                );
+            }
+        }
+        self.refresh();
+        Ok(())
+    }
+
+    /// Delete a whole term (entry + its correction rules).
+    pub fn remove_term(&mut self, term: &str) -> Result<(), StoreError> {
+        let removed = self.db.remove_entry(term, "", "", "settings")?;
+        if removed {
+            self.lexicon.status = format!("已移除「{term}」。");
+            if self.lexicon.editing.as_deref() == Some(term) {
+                self.cancel_edit();
+            }
+        } else {
+            self.lexicon.status = format!("未找到「{term}」。");
+        }
+        self.refresh();
+        Ok(())
+    }
+
+    /// 试句预览: run the user's sentence through the same deterministic
+    /// runtime path as live dictation — `settings.toml` + the already-open
+    /// lexicon DB → [`RuntimeProfile`] → the `finalize_text` final path
+    /// (format + offline contextual stage, no HTTP disambiguator).
+    /// Read-only: no learning events, no lexicon writes, no persisted
+    /// candidates. Mirrors Python `lexicon_editor._preview` (1000-char limit,
+    /// `a → b` match strings, dedup preserving first occurrence) and the Go
+    /// GUI labels (本句未命中词库规则 / 命中).
+    pub fn run_preview(&mut self) {
+        let text = self.preview.input.clone();
+        if text.trim().is_empty() {
+            self.preview.output = String::new();
+            self.preview.matches = Vec::new();
+            self.preview.status = "请输入试句文本。".to_string();
+            return;
+        }
+        if text.chars().count() > 1000 {
+            self.preview.output = String::new();
+            self.preview.matches = Vec::new();
+            self.preview.status = "试句最多 1000 字。".to_string();
+            return;
+        }
+        let Some(settings_path) = self.settings_path.clone() else {
+            self.preview.status = "没有设置文件路径，无法预览。".to_string();
+            return;
+        };
+        let (settings, corrections) = match ld_core::read_runtime_settings(&settings_path) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                self.preview.status = format!("预览失败：{error}");
+                return;
+            }
+        };
+        let profile = match RuntimeProfile::build(settings, &self.db, &corrections) {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.preview.status = format!("预览失败：无法打开本地词库或建立识别配置：{error}");
+                return;
+            }
+        };
+        // Python `_preview`: collect `a → b` from the format stage.
+        let mut matches: Vec<String> = Vec::new();
+        let formatted = profile.format(
+            &text,
+            true,
+            Some(&mut |wrong: &str, right: &str| {
+                matches.push(format!("{wrong} → {right}"));
+            }),
+        );
+        // The runtime's finalize tail: the offline contextual stage
+        // (`disambiguator: None` — no HTTP), exactly what `finalize_text`
+        // runs for final text.
+        let (output, applied) =
+            ld_core::disambiguate_formatted_text(&profile, &formatted, None, None, &[], "");
+        for correction in &applied {
+            matches.push(format!("{} → {}", correction.wrong, correction.right));
+        }
+        // Python `list(dict.fromkeys(matches))`: dedup, first occurrence kept.
+        let mut seen = std::collections::HashSet::new();
+        self.preview.matches = matches
+            .into_iter()
+            .filter(|item| seen.insert(item.clone()))
+            .collect();
+        self.preview.output = output;
+        self.preview.status = if self.preview.matches.is_empty() {
+            "本句未命中词库规则".to_string()
+        } else {
+            format!("命中  {}", self.preview.matches.join("、"))
+        };
+    }
+}
+
+/// Pre-import summary of one bundle section (counts only; the bundle itself
+/// keeps the existing `lexicon_store` format — no new schema).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub schema_version: serde_json::Value,
+    pub corrections: usize,
+    pub personal_entries: usize,
+    pub correction_events: usize,
+    pub ignored_apps: usize,
+    pub context_evidence: usize,
+    pub candidate_suppression: usize,
+}
+
+/// A parsed bundle waiting for the user's confirmation.
+#[derive(Debug)]
+pub struct PendingImport {
+    pub path: PathBuf,
+    pub bundle: serde_json::Value,
+    pub summary: ImportSummary,
+}
+
+/// Headless-testable state of the import/export page.
+#[derive(Debug, Default)]
+pub struct TransferState {
+    pub export_status: String,
+    pub import_status: String,
+    pub migration_status: String,
+    pub pending: Option<PendingImport>,
+    pub replace_existing: bool,
+}
+
+fn section_len(bundle: &serde_json::Value, key: &str) -> usize {
+    bundle
+        .get(key)
+        .map(|value| match value {
+            serde_json::Value::Array(items) => items.len(),
+            serde_json::Value::Object(map) => map.len(),
+            _ => 0,
+        })
+        .unwrap_or(0)
+}
+
+impl SettingsApp {
+    /// Current lexicon counts shown next to the import summary so nothing is
+    /// overwritten silently.
+    /// Port of the `migrate_config` action: move `[corrections]` and
+    /// `hotwords` from the legacy settings file into the SQLite lexicon and
+    /// clear them there (idempotent; the settings file keeps everything else).
+    pub fn migrate_old_config(&mut self) {
+        let Some(path) = self.settings_path.clone() else {
+            self.transfer.migration_status = "没有旧配置文件路径。".to_string();
+            return;
+        };
+        match ld_core::migrate_config(&path, &self.db) {
+            Ok(outcome) => {
+                self.transfer.migration_status = format_args!(
+                    "已统一 {} 条配置词条到个人词库（清除配置项 {} 条）。",
+                    outcome.migrated, outcome.removed
+                )
+                .to_string();
+                self.refresh();
+            }
+            Err(error) => {
+                self.transfer.migration_status = format_args!("迁移失败：{}", error).to_string();
+            }
+        }
+    }
+
+    /// Persist the `learning_enabled` switch to the settings file (Python
+    /// `save_boolean_setting` mechanism) and report the result.
+    pub fn set_learning_enabled(&mut self, value: bool) {
+        self.lexicon.learning_enabled = value;
+        match self.settings_path.clone() {
+            Some(path) => match ld_core::save_boolean_setting(&path, "learning_enabled", value) {
+                Ok(()) => {
+                    self.lexicon.learning_status = format_args!(
+                        "已保存：个人学习{}。",
+                        if value { "已启用" } else { "已暂停" }
+                    )
+                    .to_string();
+                }
+                Err(error) => {
+                    self.lexicon.learning_status = format_args!("保存失败：{}", error).to_string();
+                }
+            },
+            None => {
+                self.lexicon.learning_status = "没有配置文件路径，未保存。".to_string();
+            }
+        }
+    }
+
+    pub fn current_counts(&self) -> Result<(usize, usize), StoreError> {
+        Ok((
+            self.db.load_corrections()?.len(),
+            self.db.list_entries()?.len(),
+        ))
+    }
+
+    /// `export_bundle` -> JSON file (pretty-printed; any valid JSON parses
+    /// back with `import_bundle` and with CPython `json.load`).
+    pub fn export_to(&mut self, path: &Path) -> Result<(), StoreError> {
+        let bundle = self.db.export_bundle()?;
+        let corrections = section_len(&bundle, "corrections");
+        let entries = section_len(&bundle, "personal_entries");
+        let text = serde_json::to_string_pretty(&bundle)
+            .map_err(|err| StoreError(format!("导出序列化失败：{err}")))?;
+        std::fs::write(path, text)?;
+        self.transfer.export_status = format!(
+            "已导出 {corrections} 条纠正、{entries} 个词条到 {}",
+            path.display()
+        );
+        Ok(())
+    }
+
+    /// Read + parse a bundle and stage it for confirmation (no DB write yet).
+    pub fn begin_import(&mut self, path: &Path) -> Result<(), StoreError> {
+        self.transfer.replace_existing = false;
+        let text = std::fs::read_to_string(path)
+            .map_err(|err| StoreError(format!("导入文件读取失败：{}（{err}）", path.display())))?;
+        let bundle: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|err| StoreError(format!("导入文件不是有效 JSON：{err}")))?;
+        if !bundle.is_object() {
+            self.transfer.pending = None;
+            self.transfer.import_status = "Bundle must be a JSON object".to_string();
+            return Ok(());
+        }
+        let summary = ImportSummary {
+            schema_version: bundle
+                .get("schema_version")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+            corrections: section_len(&bundle, "corrections"),
+            personal_entries: section_len(&bundle, "personal_entries"),
+            correction_events: section_len(&bundle, "correction_events"),
+            ignored_apps: section_len(&bundle, "ignored_apps"),
+            context_evidence: section_len(&bundle, "context_evidence"),
+            candidate_suppression: section_len(&bundle, "candidate_suppression"),
+        };
+        self.transfer.import_status = format!(
+            "待确认导入 {}：纠正 {} 条、词条 {} 个（当前 {} 条、{} 个；默认合并，不静默覆盖）。",
+            path.display(),
+            summary.corrections,
+            summary.personal_entries,
+            self.current_counts()?.0,
+            self.current_counts()?.1,
+        );
+        self.transfer.pending = Some(PendingImport {
+            path: path.to_path_buf(),
+            bundle,
+            summary,
+        });
+        Ok(())
+    }
+
+    /// Apply the staged bundle with the existing merge/replace semantics.
+    pub fn confirm_import(&mut self) -> Result<(), StoreError> {
+        let Some(pending) = self.transfer.pending.take() else {
+            return Ok(());
+        };
+        let replace = self.transfer.replace_existing;
+        self.db.import_bundle(&pending.bundle, replace)?;
+        self.transfer.replace_existing = false;
+        self.transfer.import_status = if replace {
+            format!(
+                "已导入（替换）{}：纠正 {} 条、词条 {} 个。",
+                pending.path.display(),
+                pending.summary.corrections,
+                pending.summary.personal_entries
+            )
+        } else {
+            format!(
+                "已导入（合并）{}：纠正 {} 条、词条 {} 个。",
+                pending.path.display(),
+                pending.summary.corrections,
+                pending.summary.personal_entries
+            )
+        };
+        self.refresh();
+        Ok(())
+    }
+
+    pub fn cancel_import(&mut self) {
+        self.transfer.pending = None;
+        self.transfer.replace_existing = false;
+        self.transfer.import_status = "已取消导入。".to_string();
+    }
+}
+
+impl App for SettingsApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.set_title("LocalDictation 设置");
+        ui.row().fill().children(|ui| {
+            ui.column().w(180).h_fill().p(8).gap(2).children(|ui| {
+                ui.sidebar_label("LocalDictation");
+                ui.sidebar_item(&mut self.page, Page::Lexicon, "个人词库");
+                ui.sidebar_item(&mut self.page, Page::Transfer, "导入/导出");
+                ui.sidebar_item(&mut self.page, Page::General, "通用");
+                ui.sidebar_item(&mut self.page, Page::About, "关于");
+            });
+            match self.page {
+                Page::Lexicon => self.lexicon_page(ui),
+                Page::Transfer => self.transfer_page(ui),
+                Page::General => self.general_page(ui),
+                Page::About => self.about_page(ui),
+            };
+        });
+    }
+}
+
+impl SettingsApp {
+    fn lexicon_page(&mut self, ui: &mut Ui<'_>) {
+        let mut query = self.lexicon.query.clone();
+        let mut new_term = self.lexicon.new_term.clone();
+        let mut preview_input = self.preview.input.clone();
+        let mut preview_clicked = false;
+        let mut add_clicked = false;
+        let mut removed: Option<String> = None;
+        let mut edited: Option<String> = None;
+        let mut learning_enabled = self.lexicon.learning_enabled;
+        ui.column().p(16).gap(10).children(|ui| {
+            ui.heading("个人词库");
+            ui.text("识别变体与个人词条，离线保存在本地 SQLite（lexicon.sqlite3）。");
+            ui.card().children(|ui| {
+                ui.column().gap(6).children(|ui| {
+                    ui.text("个人学习：保存主动确认的纠错并应用个人词库；关闭后暂停读写个人词库（与 Python learning_enabled 一致）。");
+                    ui.checkbox(&mut learning_enabled, "启用个人学习");
+                    if !learning_enabled {
+                        ui.text("个人学习已暂停：词库仍可查看，但不再参与加权与学习。");
+                    }
+                    if !self.lexicon.learning_status.is_empty() {
+                        ui.text(format_args!("{}", self.lexicon.learning_status));
+                    }
+                });
+            });
+            ui.card().children(|ui| {
+                ui.column().gap(6).children(|ui| {
+                    ui.text("试句预览");
+                    ui.text("输入一句文本，用与运行时相同的个人规则与格式化路径（finalize）预览处理结果；仅确定性规则预览，不模拟语音识别，也不写入学习数据。");
+                    ui.text_input(&mut preview_input)
+                        .placeholder("例如：用瑞迪斯测试，M A、M A S 和 MAS");
+                    if ui.button("查看结果").clicked() {
+                        preview_clicked = true;
+                    }
+                    let output = self.preview.output.clone();
+                    let status = self.preview.status.clone();
+                    if !output.is_empty() {
+                        ui.text(format_args!("{}", output));
+                    }
+                    if !status.is_empty() {
+                        ui.text(format_args!("{}", status));
+                    }
+                });
+            });
+            ui.text_input(&mut query).placeholder("搜索词条或变体");
+            ui.row().gap(8).children(|ui| {
+                ui.text_input(&mut new_term)
+                    .placeholder("新词条（正确写法）");
+                if ui.button("新增").clicked() {
+                    add_clicked = true;
+                }
+            });
+            let entries = self.lexicon.entries.clone();
+            for entry in entries {
+                let term = entry.term.clone();
+                let aliases: Vec<String> = entry.aliases.clone();
+                let mut edit_this = false;
+                let mut remove_this = false;
+                ui.card().children(|ui| {
+                    ui.row().gap(8).children(|ui| {
+                        ui.column().children(|ui| {
+                            ui.text(format_args!("{}", term));
+                            ui.text(format_args!("变体 {} 个", aliases.len()));
+                        });
+                        if ui.button("编辑").clicked() {
+                            edit_this = true;
+                        }
+                        if ui.button("删除").clicked() {
+                            remove_this = true;
+                        }
+                    });
+                });
+                if edit_this {
+                    edited = Some(term.clone());
+                }
+                if remove_this {
+                    removed = Some(term.clone());
+                }
+            }
+            if self.lexicon.editing.is_some() {
+                let mut automatic = self.lexicon.edit_automatic.clone();
+                let mut candidates = self.lexicon.edit_candidates.clone();
+                let mut abbreviation = self.lexicon.edit_abbreviation;
+                let mut save_clicked = false;
+                let mut cancel_clicked = false;
+                ui.card().children(|ui| {
+                    ui.column().gap(6).children(|ui| {
+                        if abbreviation {
+                            ui.text("缩写模式：变体由正确写法派生（spaced 形式进入 automatic），下方输入框不参与保存。");
+                        }
+                        ui.checkbox(&mut abbreviation, "缩写（2–32 个英文字母，如 MA 或 MAVE）");
+                        ui.text("整句替换变体（automatic）：");
+                        ui.textarea(&mut automatic).placeholder("每行一个变体");
+                        ui.text("只作候选变体（candidates）：");
+                        ui.textarea(&mut candidates).placeholder("每行一个候选");
+                        if ui.button("保存编辑").clicked() {
+                            save_clicked = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
+                });
+                self.lexicon.edit_abbreviation = abbreviation;
+                if save_clicked || cancel_clicked {
+                    self.lexicon.edit_automatic = automatic;
+                    self.lexicon.edit_candidates = candidates;
+                    if save_clicked {
+                        let _ = self.save_edit();
+                    } else {
+                        self.cancel_edit();
+                    }
+                }
+            }
+            if !self.lexicon.status.is_empty() {
+                ui.text(format_args!("{}", self.lexicon.status.clone()));
+            }
+        });
+        if add_clicked {
+            let _ = self.add_term(&new_term);
+        }
+        if let Some(term) = edited {
+            let _ = self.begin_edit(&term);
+        }
+        if let Some(term) = removed {
+            let _ = self.remove_term(&term);
+        }
+        // Persist the query/new-term buffers back into the state.
+        self.lexicon.query = query;
+        self.lexicon.new_term = new_term;
+        self.preview.input = preview_input;
+        if preview_clicked {
+            self.run_preview();
+        }
+        // Persist the learning switch when the user toggled it.
+        if learning_enabled != self.lexicon.learning_enabled {
+            self.set_learning_enabled(learning_enabled);
+        }
+        self.refresh();
+    }
+
+    fn transfer_page(&mut self, ui: &mut Ui<'_>) {
+        let mut export_clicked = false;
+        let mut import_clicked = false;
+        let mut migrate_clicked = false;
+        let mut confirm_clicked = false;
+        let mut cancel_clicked = false;
+        let mut replace_flag = self.transfer.replace_existing;
+        let pending_summary = self
+            .transfer
+            .pending
+            .as_ref()
+            .map(|pending| pending.summary.clone());
+        let export_status = self.transfer.export_status.clone();
+        let import_status = self.transfer.import_status.clone();
+        let migration_status = self.transfer.migration_status.clone();
+        let settings_display = self
+            .settings_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string());
+        let current = self.current_counts().unwrap_or((0, 0));
+
+        ui.column().p(16).gap(10).children(|ui| {
+            ui.heading("导入/导出");
+            ui.text("与 Python 版相同的个人词库 JSON 格式（lexicon export/import）；离线本地文件，无云端。");
+            ui.card().children(|ui| {
+                ui.column().gap(6).children(|ui| {
+                    ui.text("迁移旧配置（[corrections] 与 hotwords）到个人词库；设置文件其余内容与注释保持不变。");
+                    if let Some(path) = &settings_display {
+                        ui.text(format_args!("{}", path));
+                    }
+                    if ui.button("迁移旧配置").clicked() {
+                        migrate_clicked = true;
+                    }
+                    if !migration_status.is_empty() {
+                        ui.text(format_args!("{}", migration_status));
+                    }
+                });
+            });
+            ui.card().children(|ui| {
+                ui.column().gap(6).children(|ui| {
+                    ui.text("导出当前个人词库为 JSON 文件。");
+                    if ui.button("导出…").clicked() {
+                        export_clicked = true;
+                    }
+                    if !export_status.is_empty() {
+                        ui.text(format_args!("{}", export_status));
+                    }
+                });
+            });
+            ui.card().children(|ui| {
+                ui.column().gap(6).children(|ui| {
+                    ui.text("从 JSON 文件导入；导入前显示摘要，默认合并，不静默覆盖。");
+                    if ui.button("导入…").clicked() {
+                        import_clicked = true;
+                    }
+                    if !import_status.is_empty() {
+                        ui.text(format_args!("{}", import_status));
+                    }
+                });
+            });
+            if let Some(summary) = &pending_summary {
+                ui.card().children(|ui| {
+                    ui.column().gap(6).children(|ui| {
+                        ui.text("导入摘要（schema_version {}）：", );
+                        ui.text(format_args!(
+                            "文件包含：纠正 {} 条、词条 {} 个、事件 {} 条、忽略应用 {} 个、语境证据 {} 条、候选抑制 {} 个。",
+                            summary.corrections,
+                            summary.personal_entries,
+                            summary.correction_events,
+                            summary.ignored_apps,
+                            summary.context_evidence,
+                            summary.candidate_suppression,
+                        ));
+                        ui.text(format_args!(
+                            "当前词库：纠正 {} 条、词条 {} 个。",
+                            current.0, current.1
+                        ));
+                        ui.checkbox(&mut replace_flag, "替换现有词库（先清空再导入）");
+                        if ui.button("确认导入").clicked() {
+                            confirm_clicked = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
+                });
+            }
+        });
+
+        self.transfer.replace_existing = replace_flag;
+        if migrate_clicked {
+            self.migrate_old_config();
+        }
+        if export_clicked {
+            ui.show_file_dialog(
+                "ld-transfer-export",
+                FileDialog::save_file()
+                    .title("导出个人词库")
+                    .filter("JSON", &["json"])
+                    .file_name("lexicon-export.json"),
+            );
+        }
+        if import_clicked {
+            ui.show_file_dialog(
+                "ld-transfer-import",
+                FileDialog::open_file()
+                    .title("导入个人词库")
+                    .filter("JSON", &["json"]),
+            );
+        }
+        enum DialogEvent {
+            Chosen(PathBuf),
+            Unavailable,
+        }
+        if let Some(event) = match ui.file_dialog_outcome("ld-transfer-export") {
+            Some(cpui::FileDialogOutcome::Chosen(paths)) => {
+                paths.first().cloned().map(DialogEvent::Chosen)
+            }
+            Some(cpui::FileDialogOutcome::Unavailable) => Some(DialogEvent::Unavailable),
+            _ => None,
+        } {
+            match event {
+                DialogEvent::Chosen(path) => {
+                    let _ = self.export_to(&path);
+                }
+                DialogEvent::Unavailable => {
+                    self.transfer.export_status = "系统文件对话框不可用。".to_string();
+                }
+            }
+        }
+        if let Some(event) = match ui.file_dialog_outcome("ld-transfer-import") {
+            Some(cpui::FileDialogOutcome::Chosen(paths)) => {
+                paths.first().cloned().map(DialogEvent::Chosen)
+            }
+            Some(cpui::FileDialogOutcome::Unavailable) => Some(DialogEvent::Unavailable),
+            _ => None,
+        } {
+            match event {
+                DialogEvent::Chosen(path) => {
+                    let _ = self.begin_import(&path);
+                }
+                DialogEvent::Unavailable => {
+                    self.transfer.import_status = "系统文件对话框不可用。".to_string();
+                }
+            }
+        }
+        if confirm_clicked {
+            let _ = self.confirm_import();
+        }
+        if cancel_clicked {
+            self.cancel_import();
+        }
+    }
+
+    fn general_page(&mut self, ui: &mut Ui<'_>) {
+        let mut binding_input = self.general.binding_input.clone();
+        let mut save_clicked = false;
+        ui.column().p(16).gap(10).children(|ui| {
+            ui.heading("通用");
+            ui.card().children(|ui| {
+                ui.column().gap(6).children(|ui| {
+                    ui.text("听写键");
+                    ui.text(format_args!(
+                        "当前听写键：{}。支持 MOUSE4、MOUSE5、F1–F12 和 right ctrl；保存后听写主程序在空闲时自动加载新绑定。",
+                        self.general.current
+                    ));
+                    ui.text_input(&mut binding_input)
+                        .placeholder("例如：MOUSE5、F9 或 right ctrl");
+                    if ui.button("保存听写键").clicked() {
+                        save_clicked = true;
+                    }
+                    let status = self.general.status.clone();
+                    if !status.is_empty() {
+                        ui.text(format_args!("{}", status));
+                    }
+                });
+            });
+        });
+        self.general.binding_input = binding_input;
+        if save_clicked {
+            self.save_hotkey();
+        }
+    }
+
+    fn about_page(&mut self, ui: &mut Ui<'_>) {
+        ui.column().p(16).gap(8).children(|ui| {
+            ui.heading("关于");
+            ui.text(
+                "LocalDictation 设置（CPUI）。听写主流程在独立进程中运行，关闭本窗口不影响听写。",
+            );
+            ui.text("后续节点：数据导入导出、识别设置、托盘联动。");
+        });
+    }
+}
+
+/// Default settings location: `$LD_SETTINGS_DIR` when set, else the platform
+/// data directory. The lexicon database sits next to it
+/// (`settings.lexicon.sqlite3`, matching `lexicon.lexicon_path`).
+pub fn default_settings_path() -> PathBuf {
+    // Same file the main process watches (`ld_core::settings_read`); the old
+    // APPDATA/settings.json default was never read by anyone else, which is
+    // why a GUI-saved dictation key never reached the live hook (gate6).
+    ld_core::settings_read::default_settings_path()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_app(name: &str) -> (SettingsApp, PathBuf) {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "ld-settings-test-{}-{}.sqlite3",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        (SettingsApp::open(&path), path)
+    }
+
+    #[test]
+    fn add_list_filter_remove_roundtrip() {
+        let (mut app, path) = temp_app("crud");
+        app.add_term("心底").unwrap();
+        app.add_term("地底").unwrap();
+        app.refresh();
+        assert_eq!(app.lexicon.entries.len(), 2);
+
+        // Query filter on term.
+        app.lexicon.query = "地底".to_string();
+        app.refresh();
+        assert_eq!(app.lexicon.entries.len(), 1);
+        assert_eq!(app.lexicon.entries[0].term, "地底");
+
+        // Query filter on alias: give 心底 an alias, then search it.
+        app.lexicon.query = String::new();
+        app.refresh();
+        app.begin_edit("心底").unwrap();
+        // Single-char variants belong to candidates (Python rule).
+        app.lexicon.edit_candidates = "里".to_string();
+        app.save_edit().unwrap();
+        assert_eq!(app.lexicon.status, "已保存");
+        app.lexicon.query = "里".to_string();
+        app.refresh();
+        assert_eq!(app.lexicon.entries.len(), 1);
+        assert_eq!(app.lexicon.entries[0].term, "心底");
+
+        // Remove (clear the search filter first).
+        app.lexicon.query = String::new();
+        app.remove_term("心底").unwrap();
+        app.refresh();
+        assert_eq!(app.lexicon.entries.len(), 1);
+        assert_eq!(app.lexicon.entries[0].term, "地底");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn invalid_term_reports_status() {
+        let (mut app, path) = temp_app("invalid");
+        app.add_term("  ").unwrap();
+        assert_eq!(app.lexicon.status, "词条不能为空。");
+        app.add_term(&"a".repeat(65)).unwrap();
+        assert_eq!(app.lexicon.status, "正确写法不能为空，最多 64 字。");
+        assert!(app.lexicon.entries.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edit_conflict_surfaces_status() {
+        let (mut app, path) = temp_app("conflict");
+        app.add_term("甲").unwrap();
+        app.begin_edit("甲").unwrap();
+        app.lexicon.edit_automatic = "变体甲".to_string();
+        app.save_edit().unwrap();
+        // 乙 also claims "变体甲" -> conflict on the second edit.
+        app.add_term("乙").unwrap();
+        app.begin_edit("乙").unwrap();
+        app.lexicon.edit_automatic = "变体甲".to_string();
+        app.save_edit().unwrap();
+        assert!(app.lexicon.status.contains("已被占用"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!("ld-settings-{}-{}.json", name, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn seed_rich(app: &mut SettingsApp) {
+        app.db
+            .confirm("错词", "正词", "app-a", "manual", "", "", "")
+            .unwrap();
+        app.db
+            .add_hotword("热词条", "", "", "", "manual", "", "", "")
+            .unwrap();
+        app.db
+            .record_context_evidence("正词", &["语境".to_string()], 1, "", Some(3))
+            .unwrap();
+        app.db
+            .record_candidate_ignore("候选词", "", "review", Some(4))
+            .unwrap();
+        app.db.set_app_history_enabled("app-x", false).unwrap();
+        app.refresh();
+    }
+
+    #[test]
+    fn export_import_roundtrip_between_databases() {
+        let (mut source, source_path) = temp_app("rt-source");
+        seed_rich(&mut source);
+        let bundle_path = temp_path("rt-bundle");
+        source.export_to(&bundle_path).unwrap();
+        assert!(source.transfer.export_status.contains("已导出"));
+
+        let (mut target, target_path) = temp_app("rt-target");
+        target.begin_import(&bundle_path).unwrap();
+        let pending = target.transfer.pending.as_ref().unwrap();
+        assert_eq!(pending.summary.corrections, 1);
+        // confirm() upserts the replacement term as an entry (正词 + 热词条).
+        assert_eq!(pending.summary.personal_entries, 2);
+        assert_eq!(pending.summary.correction_events >= 1, true);
+        assert_eq!(pending.summary.ignored_apps, 1);
+        target.confirm_import().unwrap();
+        assert!(target.transfer.import_status.contains("已导入（合并）"));
+
+        // Corrections and entries survive the round trip.
+        let corrections = target.db.load_corrections().unwrap();
+        assert_eq!(corrections, vec![("错词".to_string(), "正词".to_string())]);
+        let terms: Vec<String> = target
+            .db
+            .list_entries()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.term)
+            .collect();
+        // Python contract: import_bundle rebuilds entries only through the
+        // imported corrections (upsert of the replacement term). A standalone
+        // hotword entry without a correction rule does NOT survive the
+        // export->import round trip (faithful port, not a divergence).
+        assert!(terms.contains(&"正词".to_string()));
+        assert!(!terms.contains(&"热词条".to_string()));
+        let scores = target.db.context_scores(None).unwrap();
+        assert_eq!(scores["正词"].pos.get("语境"), Some(&1));
+        assert_eq!(
+            target.db.load_suppressed_counts().unwrap().get("候选词"),
+            Some(&1)
+        );
+        let _ = std::fs::remove_file(&source_path);
+        let _ = std::fs::remove_file(&target_path);
+        let _ = std::fs::remove_file(&bundle_path);
+    }
+
+    #[test]
+    fn import_merge_does_not_silently_overwrite() {
+        let (mut existing, existing_path) = temp_app("merge-old");
+        existing
+            .db
+            .confirm("错词", "旧正词", "", "manual", "", "", "")
+            .unwrap();
+        existing
+            .db
+            .add_hotword("旧词条", "", "", "", "manual", "", "", "")
+            .unwrap();
+
+        let (mut incoming, incoming_path) = temp_app("merge-new");
+        incoming
+            .db
+            .confirm("错词", "新正词", "", "manual", "", "", "")
+            .unwrap();
+        incoming
+            .db
+            .confirm("他词", "别词", "", "manual", "", "", "")
+            .unwrap();
+        let bundle_path = temp_path("merge-bundle");
+        incoming.export_to(&bundle_path).unwrap();
+
+        // Default is merge: same key takes the bundle value, unrelated
+        // existing entries survive, and nothing is replaced silently before
+        // the user confirms.
+        existing.begin_import(&bundle_path).unwrap();
+        assert!(existing.transfer.pending.is_some());
+        assert!(!existing.transfer.replace_existing);
+        assert!(existing.transfer.import_status.contains("待确认"));
+        let (old_corrections, old_entries) = existing.current_counts().unwrap();
+        // confirm() upserts 旧正词 as an entry; plus 旧词条.
+        assert_eq!((old_corrections, old_entries), (1, 2));
+        existing.confirm_import().unwrap();
+
+        let corrections = existing.db.load_corrections().unwrap();
+        assert!(corrections.contains(&("错词".to_string(), "新正词".to_string())));
+        assert!(corrections.contains(&("他词".to_string(), "别词".to_string())));
+        let terms: Vec<String> = existing
+            .db
+            .list_entries()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.term)
+            .collect();
+        assert!(terms.contains(&"旧词条".to_string())); // untouched
+
+        // Replace=true wipes first.
+        let (mut replaced, replaced_path) = temp_app("merge-replace");
+        replaced
+            .db
+            .confirm("旧错", "旧正", "", "manual", "", "", "")
+            .unwrap();
+        replaced.begin_import(&bundle_path).unwrap();
+        replaced.transfer.replace_existing = true;
+        replaced.confirm_import().unwrap();
+        let corrections = replaced.db.load_corrections().unwrap();
+        assert!(!corrections.iter().any(|(o, _)| o == "旧错"));
+        assert!(corrections.contains(&("错词".to_string(), "新正词".to_string())));
+        assert!(replaced.transfer.import_status.contains("已导入（替换）"));
+        let _ = std::fs::remove_file(&existing_path);
+        let _ = std::fs::remove_file(&incoming_path);
+        let _ = std::fs::remove_file(&replaced_path);
+        let _ = std::fs::remove_file(&bundle_path);
+    }
+
+    #[test]
+    fn import_errors_surface_status() {
+        let (mut app, app_path) = temp_app("import-errors");
+        // Missing file.
+        let missing = temp_path("missing-file");
+        let err = app.begin_import(&missing).unwrap_err();
+        assert!(err.to_string().contains("导入文件读取失败"));
+        // Invalid JSON.
+        let bad_path = temp_path("bad-json");
+        std::fs::write(&bad_path, "{not json").unwrap();
+        let err = app.begin_import(&bad_path).unwrap_err();
+        assert!(err.to_string().contains("不是有效 JSON"));
+        // Valid JSON but not an object.
+        let array_path = temp_path("array-json");
+        std::fs::write(&array_path, "[1, 2, 3]").unwrap();
+        app.begin_import(&array_path).unwrap();
+        assert_eq!(app.transfer.import_status, "Bundle must be a JSON object");
+        assert!(app.transfer.pending.is_none());
+        // Cancel clears the staged bundle.
+        let good_path = temp_path("good-json");
+        std::fs::write(
+            &good_path,
+            r#"{"schema_version":3,"corrections":{"a":"b"},"personal_entries":[]}"#,
+        )
+        .unwrap();
+        app.begin_import(&good_path).unwrap();
+        assert!(app.transfer.pending.is_some());
+        app.cancel_import();
+        assert!(app.transfer.pending.is_none());
+        assert_eq!(app.transfer.import_status, "已取消导入。");
+        let _ = std::fs::remove_file(&app_path);
+        let _ = std::fs::remove_file(&bad_path);
+        let _ = std::fs::remove_file(&array_path);
+        let _ = std::fs::remove_file(&good_path);
+    }
+
+    #[test]
+    fn transfer_page_renders_two_frames_offscreen() {
+        let (mut app, path) = temp_app("transfer-frames");
+        app.page = Page::Transfer;
+        cpui::doctest::run(app);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ui_renders_two_frames_offscreen() {
+        // Headless smoke: declares two frames without panicking (skipped
+        // silently when no font is available, matching cpui::doctest::run).
+        let (app, path) = temp_app("frames");
+        cpui::doctest::run(app);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn temp_mig_dir(name: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "ld-settings-mig-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn first_open_detects_old_config_and_migration_shows_entries() {
+        let dir = temp_mig_dir("detect");
+        let settings = dir.join("settings.toml");
+        std::fs::write(
+            &settings,
+            "hotkey = \"MOUSE5\"\nhotwords = [\"马龙\"]\n\n[corrections]\n\"秦海洋\" = \"覃海洋\"\n",
+        )
+        .unwrap();
+        let db_path = ld_core::lexicon_path(&settings);
+        let mut app = SettingsApp::open_with_settings(&db_path, &settings);
+
+        // first open surfaces the old config
+        assert!(app.lexicon.status.contains("检测到旧配置"));
+        assert!(app.lexicon.status.contains("纠正 1 条"));
+        assert!(app.lexicon.status.contains("热词 1 个"));
+        assert!(app.lexicon.entries.is_empty());
+
+        // migrate from the transfer page state
+        app.page = Page::Transfer;
+        app.migrate_old_config();
+        assert_eq!(
+            app.transfer.migration_status,
+            "已统一 2 条配置词条到个人词库（清除配置项 2 条）。"
+        );
+        let terms: Vec<String> = app.lexicon.entries.iter().map(|e| e.term.clone()).collect();
+        assert!(terms.contains(&"覃海洋".to_string()));
+        assert!(terms.contains(&"马龙".to_string()));
+
+        // config cleared, unknown content preserved
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert!(text.contains("hotkey = \"MOUSE5\""));
+        assert!(text.contains("hotwords = []"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn open_without_old_config_reports_nothing() {
+        let dir = temp_mig_dir("noconfig");
+        let settings = dir.join("settings.toml");
+        let db_path = ld_core::lexicon_path(&settings);
+        let app = SettingsApp::open_with_settings(&db_path, &settings);
+        assert!(app.lexicon.status.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn invalid_old_config_surfaces_parse_error_on_both_paths() {
+        let dir = temp_mig_dir("invalid");
+        let settings = dir.join("settings.toml");
+        std::fs::write(&settings, "hotkey = [unclosed\n").unwrap();
+        let db_path = ld_core::lexicon_path(&settings);
+        let mut app = SettingsApp::open_with_settings(&db_path, &settings);
+        assert!(app.lexicon.status.contains("旧配置解析失败"));
+
+        app.migrate_old_config();
+        assert!(app.transfer.migration_status.contains("迁移失败"));
+        // no half-migrated data
+        assert!(app.lexicon.entries.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn learning_enabled_loads_from_settings_and_toggles_persist() {
+        let dir = temp_mig_dir("learning");
+        let settings = dir.join("settings.toml");
+        std::fs::write(
+            &settings,
+            "# keep me\nhotkey = \"MOUSE5\"\nlearning_enabled = false\n",
+        )
+        .unwrap();
+        let db_path = ld_core::lexicon_path(&settings);
+        let app = SettingsApp::open_with_settings(&db_path, &settings);
+        assert!(!app.lexicon.learning_enabled);
+
+        // toggling persists through the Python-compatible write path
+        let mut app = app;
+        app.set_learning_enabled(true);
+        assert!(app.lexicon.learning_status.contains("已保存"));
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert!(text.contains("learning_enabled = true"));
+        assert!(text.contains("# keep me")); // unknown content preserved
+
+        // a fresh open reads the persisted value
+        let app2 = SettingsApp::open_with_settings(&db_path, &settings);
+        assert!(app2.lexicon.learning_enabled);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn learning_enabled_defaults_to_true_without_settings() {
+        let dir = temp_mig_dir("learning-default");
+        let settings = dir.join("settings.toml");
+        let db_path = ld_core::lexicon_path(&settings);
+        let app = SettingsApp::open_with_settings(&db_path, &settings);
+        assert!(app.lexicon.learning_enabled);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_page_renders_two_frames_offscreen() {
+        let dir = temp_mig_dir("render");
+        let settings = dir.join("settings.toml");
+        std::fs::write(
+            &settings,
+            "hotkey = \"MOUSE5\"\nhotwords = [\"马龙\"]\n\n[corrections]\n\"秦海洋\" = \"覃海洋\"\n",
+        )
+        .unwrap();
+        let db_path = ld_core::lexicon_path(&settings);
+        let mut app = SettingsApp::open_with_settings(&db_path, &settings);
+        app.page = Page::Transfer;
+        cpui::doctest::run(app);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- 试句预览 (sentence preview) ----
+
+    fn preview_app(name: &str, settings_contents: Option<&str>) -> (SettingsApp, PathBuf) {
+        let dir = temp_mig_dir(name);
+        let settings = dir.join("settings.toml");
+        if let Some(contents) = settings_contents {
+            std::fs::write(&settings, contents).expect("write settings");
+        }
+        let db_path = ld_core::lexicon_path(&settings);
+        (SettingsApp::open_with_settings(&db_path, &settings), dir)
+    }
+
+    #[test]
+    fn preview_applies_real_settings_read_only() {
+        let (mut app, dir) = preview_app(
+            "preview-real",
+            Some(
+                "learning_enabled = true\nhotwords = [\"云梯\"]\n\n[corrections]\n\"瑞迪斯\" = \"Redis\"\n",
+            ),
+        );
+        app.preview.input = "用瑞迪斯测试".to_string();
+        let before = app.db.list_entries().unwrap().len();
+        app.run_preview();
+        // Measured from CPython `_preview`: final punctuation + `a → b` match.
+        assert_eq!(app.preview.output, "用Redis测试。");
+        assert_eq!(app.preview.matches, vec!["瑞迪斯 → Redis".to_string()]);
+        assert_eq!(app.preview.status, "命中  瑞迪斯 → Redis");
+        // Read-only: the lexicon is untouched by the preview.
+        assert_eq!(app.db.list_entries().unwrap().len(), before);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn preview_uses_live_lexicon_corrections() {
+        let (mut app, dir) = preview_app("preview-live-db", Some("learning_enabled = true\n"));
+        // An F9-style confirmation writes a learned correction into the DB.
+        app.db
+            .confirm("采访秦海洋比赛", "采访覃海洋比赛", "", "manual", "", "", "")
+            .unwrap();
+        app.preview.input = "采访秦海洋比赛".to_string();
+        app.run_preview();
+        assert_eq!(app.preview.output, "采访覃海洋比赛。");
+        assert!(
+            app.preview
+                .matches
+                .iter()
+                .any(|m| m == "采访秦海洋比赛 → 采访覃海洋比赛"),
+            "matches: {:?}",
+            app.preview.matches
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn preview_no_match_reports_no_hit() {
+        let (mut app, dir) = preview_app("preview-nomatch", Some("learning_enabled = true\n"));
+        app.preview.input = "云梯测试".to_string();
+        app.run_preview();
+        assert_eq!(app.preview.output, "云梯测试。");
+        assert!(app.preview.matches.is_empty());
+        assert_eq!(app.preview.status, "本句未命中词库规则");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn preview_without_settings_file_uses_runtime_defaults() {
+        let (mut app, dir) = preview_app("preview-missing", None);
+        app.preview.input = "用瑞迪斯测试".to_string();
+        app.run_preview();
+        // The runtime's own default (no file): no corrections, final period.
+        assert_eq!(app.preview.output, "用瑞迪斯测试。");
+        assert_eq!(app.preview.status, "本句未命中词库规则");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn preview_over_1000_chars_reports_python_message() {
+        let (mut app, dir) = preview_app("preview-toolong", None);
+        app.preview.input = "字".repeat(1001);
+        app.run_preview();
+        assert_eq!(app.preview.status, "试句最多 1000 字。");
+        assert!(app.preview.output.is_empty());
+        assert!(app.preview.matches.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn preview_empty_input_asks_for_text() {
+        let (mut app, dir) = preview_app("preview-empty", None);
+        app.preview.input = "   ".to_string();
+        app.run_preview();
+        assert_eq!(app.preview.status, "请输入试句文本。");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn preview_without_settings_path_reports() {
+        let (mut app, _dir) = preview_app("preview-no-path", None);
+        app.settings_path = None;
+        app.preview.input = "测试".to_string();
+        app.run_preview();
+        assert_eq!(app.preview.status, "没有设置文件路径，无法预览。");
+    }
+
+    #[test]
+    fn preview_card_renders_offscreen_with_result() {
+        let (mut app, dir) = preview_app(
+            "preview-render",
+            Some("learning_enabled = true\n\n[corrections]\n\"瑞迪斯\" = \"Redis\"\n"),
+        );
+        app.preview.input = "用瑞迪斯测试".to_string();
+        app.run_preview();
+        // Render two frames offscreen: the card shows the output + 命中 label.
+        cpui::doctest::run(app);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- 缩写分支 (abbreviation branch) ----
+
+    #[test]
+    fn abbreviation_edit_saves_spaced_variant() {
+        let dir = temp_mig_dir("abbr-edit");
+        let settings = dir.join("settings.toml");
+        std::fs::write(&settings, "learning_enabled = true\n").unwrap();
+        let db_path = ld_core::lexicon_path(&settings);
+        let mut app = SettingsApp::open_with_settings(&db_path, &settings);
+        app.add_term("MA").unwrap();
+        app.begin_edit("MA").unwrap();
+        app.lexicon.edit_abbreviation = true;
+        app.save_edit().unwrap();
+        let corrections = app.db.load_corrections().unwrap();
+        assert!(
+            corrections.contains(&("M A".to_string(), "MA".to_string())),
+            "corrections: {corrections:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn abbreviation_save_gated_by_learning_switch() {
+        let dir = temp_mig_dir("abbr-gate");
+        let settings = dir.join("settings.toml");
+        std::fs::write(&settings, "learning_enabled = false\n").unwrap();
+        let db_path = ld_core::lexicon_path(&settings);
+        let mut app = SettingsApp::open_with_settings(&db_path, &settings);
+        app.add_term("MA").unwrap();
+        app.begin_edit("MA").unwrap();
+        app.lexicon.edit_abbreviation = true;
+        app.save_edit().unwrap();
+        // Python `LexiconEditor.request` gates the save path on learning.
+        assert_eq!(app.lexicon.status, "本地学习已暂停，请先在设置中开启。");
+        let corrections = app.db.load_corrections().unwrap();
+        assert!(!corrections.iter().any(|(original, _)| original == "M A"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn general_page_saves_function_key_binding_and_validates() {
+        let dir = std::env::temp_dir().join(format!(
+            "ld-general-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.toml");
+        std::fs::write(&settings, "# dictation key comment\n").unwrap();
+        let mut app = SettingsApp::open_with_settings(dir.join("lexicon.sqlite3"), &settings);
+        // Absent key: the runtime default is displayed, not fabricated.
+        assert_eq!(app.general.current, "MOUSE5");
+        assert_eq!(app.general.binding_input, "MOUSE5");
+        // Aliased input saves in canonical form; the comment survives.
+        app.general.binding_input = "f9".to_string();
+        app.save_hotkey();
+        assert!(app.general.status.contains("听写键已保存：F9"));
+        assert_eq!(app.general.current, "F9");
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert!(text.contains("hotkey = \"F9\""));
+        assert!(text.contains("# dictation key comment"));
+        // Invalid input: shared validation message, file untouched.
+        app.general.binding_input = "F13".to_string();
+        app.save_hotkey();
+        assert!(app
+            .general
+            .status
+            .contains("支持鼠标侧键 MOUSE4/MOUSE5、F1–F12 和 right ctrl。"));
+        assert_eq!(app.general.current, "F9");
+        assert!(std::fs::read_to_string(&settings)
+            .unwrap()
+            .contains("hotkey = \"F9\""));
+        // An invalid stored value surfaces verbatim on refresh.
+        std::fs::write(&settings, "hotkey = \"F13\"\n").unwrap();
+        app.refresh_general();
+        assert!(app.general.status.contains("听写键读取失败"));
+        // The general page renders offscreen without panicking.
+        app.page = Page::General;
+        cpui::doctest::run(app);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

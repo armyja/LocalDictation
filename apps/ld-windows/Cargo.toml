@@ -1,0 +1,29 @@
+[package]
+name = "ld-windows"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Windows push-to-talk X-ASR client (P2 vertical slice)"
+
+[dependencies]
+serde_json = "1"
+cpal = "=0.15.3"
+ld-asr-sherpa = { path = "../../crates/ld-asr-sherpa" }
+ld-core = { path = "../../crates/ld-core" }
+toml_edit = "0.25.21"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[[bin]]
+name = "ld-windows"
+path = "src/main.rs"

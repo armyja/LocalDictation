@@ -726,6 +726,16 @@ pub(crate) mod app {
                                         utterance_id: ld_core::utterance_store::next_uuid_hex(),
                                         app_id: watch_app_id,
                                     });
+                                    // Post-final correction bar: offer a fix
+                                    // when the finalized text ends with a
+                                    // high-confidence near-homophone span.
+                                    if !text.is_empty() {
+                                        offer_post_final_correction(
+                                            session.as_mut().expect("live session"),
+                                            &text,
+                                            &settings_path,
+                                        );
+                                    }
                                     if worker_sender
                                         .send(WorkerCommand::FinalAccepted {
                                             session_id,
@@ -1291,6 +1301,196 @@ pub(crate) mod app {
             apply_preview(live, &previous, &next)?;
         }
         Ok(())
+    }
+
+    /// Offer the post-final correction bar (Python `show_correction` with
+    /// `post_final`): scan the finalized text for one unique near-homophone
+    /// span and, when found, spawn `ld-settings --correction` with the init
+    /// payload. Replies are handled by [`spawn_correction_session`].
+    #[cfg(windows)]
+    fn offer_post_final_correction(live: &mut LiveSession, text: &str, settings_path: &Path) {
+        let profile = match load_runtime_profile(settings_path) {
+            Ok(profile) => profile,
+            Err(_) => return,
+        };
+        let nearby = live
+            .target
+            .verified_nearby_context(live.session_id)
+            .unwrap_or_default();
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos() as i64)
+            .unwrap_or_default();
+        let suggestion = match ld_core::correction_protocol::find_post_final_suggestion(
+            text, &nearby, &profile, now_ns, 24,
+        ) {
+            Some(suggestion) => suggestion,
+            None => return,
+        };
+        let (start, end) = ld_core::correction_protocol::wrong_span_utf16(text, &suggestion);
+        let (active, control) = live.target_ids();
+        let _ = active;
+        let init = ld_core::correction_protocol::CorrectionInit {
+            wrong: suggestion.wrong.clone(),
+            right: String::new(),
+            candidates: suggestion.candidates.clone(),
+            personal_terms: profile.personal_terms().to_vec(),
+            notice: String::new(),
+            replace_mode: "native".into(),
+            title_prefix: "刚才".into(),
+            hide_expand: true,
+            auto_dismiss_ms: 4500,
+            rect: None,
+            has_rect: false,
+        };
+        spawn_correction_session(
+            settings_path.to_path_buf(),
+            init,
+            control,
+            start,
+            end,
+            suggestion.wrong.clone(),
+        );
+        note(&format!(
+            "diag correction bar: offered wrong_len={} candidates={}",
+            suggestion.wrong.chars().count(),
+            suggestion.candidates.len()
+        ));
+    }
+
+    /// Run one correction bar process: write the init payload to its stdin,
+    /// read request lines from its stdout and answer with apply/remember/
+    /// suggest replies. The document replacement goes through the raw control
+    /// handle; the lexicon write uses `LexiconDb::confirm`.
+    #[cfg(windows)]
+    fn spawn_correction_session(
+        settings_path: PathBuf,
+        init: ld_core::correction_protocol::CorrectionInit,
+        control: isize,
+        start: usize,
+        end: usize,
+        expected_wrong: String,
+    ) {
+        use std::io::{BufRead, Write};
+        use std::process::{Command, Stdio};
+
+        let settings_exe = match win32::settings_executable() {
+            Ok(path) => path,
+            Err(error) => {
+                note(&format!("diag correction bar: spawn failed {error}"));
+                return;
+            }
+        };
+        let Ok(mut child) = Command::new(&settings_exe)
+            .arg("--correction")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            note("diag correction bar: spawn failed (process)");
+            return;
+        };
+        let Some(mut stdin) = child.stdin.take() else {
+            note("diag correction bar: spawn failed (stdin)");
+            return;
+        };
+        let Ok(payload) = serde_json::to_string(&init) else {
+            return;
+        };
+        if writeln!(stdin, "{payload}").is_err() {
+            note("diag correction bar: init write failed");
+            return;
+        }
+        let Some(stdout) = child.stdout.take() else {
+            return;
+        };
+        let reader = std::io::BufReader::new(stdout);
+        std::thread::spawn(move || {
+            let profile = load_runtime_profile(&settings_path).ok();
+            let db = ld_core::lexicon_store::LexiconDb::new(ld_core::lexicon_store::lexicon_path(
+                &settings_path,
+            ));
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let request =
+                    match ld_core::correction_protocol::parse_correction_request(line.trim()) {
+                        Ok(request) => request,
+                        Err(_) => continue,
+                    };
+                use ld_core::correction_protocol::CorrectionRequest;
+                let reply = match request {
+                    CorrectionRequest::Apply {
+                        wrong,
+                        right,
+                        remember,
+                    } => {
+                        let applied = crate::input::replace_span_via_control(
+                            control,
+                            start,
+                            end,
+                            &right,
+                            &expected_wrong,
+                        );
+                        let remembered = if remember {
+                            db.confirm(&wrong, &right, "", "manual", "", &wrong, &right)
+                                .is_ok()
+                        } else {
+                            false
+                        };
+                        let error = match (&applied, remembered) {
+                            (Ok(()), true) => {
+                                ld_core::correction_protocol::apply_result_status(true, true)
+                                    .to_string()
+                            }
+                            (Ok(()), false) => {
+                                ld_core::correction_protocol::apply_result_status(true, false)
+                                    .to_string()
+                            }
+                            (Err(error), _) => error.clone(),
+                            (Ok(()), _) => String::new(),
+                        };
+                        serde_json::json!({"action": "apply_result", "error": error, "close": true})
+                            .to_string()
+                    }
+                    CorrectionRequest::RememberOnly { wrong, right } => {
+                        let error =
+                            match db.confirm(&wrong, &right, "", "manual", "", &wrong, &right) {
+                                Ok(()) => String::new(),
+                                Err(error) => error.to_string(),
+                            };
+                        serde_json::json!({"action": "apply_result", "error": error, "close": true})
+                            .to_string()
+                    }
+                    CorrectionRequest::Suggest { wrong } => {
+                        let candidates = profile
+                            .as_ref()
+                            .map(|profile| profile.suggestions(&wrong, "", now_ns_for_bar()))
+                            .unwrap_or_default();
+                        serde_json::json!({"action": "suggest_reply", "candidates": candidates})
+                            .to_string()
+                    }
+                    CorrectionRequest::Cancel | CorrectionRequest::Expand => serde_json::json!(
+                        {"action": "apply_result", "error": "", "close": true}
+                    )
+                    .to_string(),
+                    CorrectionRequest::Unknown => continue,
+                };
+                if writeln!(stdin, "{reply}").is_err() {
+                    break;
+                }
+                let _ = stdin.flush();
+            }
+            let _ = child.wait();
+        });
+    }
+
+    #[cfg(windows)]
+    fn now_ns_for_bar() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos() as i64)
+            .unwrap_or_default()
     }
 
     fn flush_due_preview(live: &mut LiveSession) -> Result<(), String> {

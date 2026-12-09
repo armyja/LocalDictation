@@ -12,6 +12,7 @@ pub mod bpe_vocab;
 pub mod commit_guard;
 pub mod config_migration;
 pub mod corpus_workbench;
+pub mod correction_protocol;
 pub mod debug_log;
 pub mod edit_learning;
 pub mod edit_watch;

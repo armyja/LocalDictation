@@ -704,6 +704,11 @@ impl RuntimeProfile {
     }
 
     /// The learned hotwords in formation order (`learned_hotwords`).
+    /// `personalization.personal_terms` as stored.
+    pub fn personal_terms(&self) -> &[String] {
+        &self.personal_terms
+    }
+
     pub fn learned_hotwords(&self) -> &[String] {
         &self.learned_hotwords
     }

@@ -25,6 +25,36 @@ impl SafeEditTarget {
 
 /// Read the whole current document of `control` with the bounded transport
 /// retry; used by the post-voice-edit learning watch.
+/// Post-final correction: replace one UTF-16 span through the raw control
+/// handle once the correction bar replies (the live `SafeEditTarget` may be
+/// gone by then). Verifies the selection against the expected wrong slice and
+/// fails loudly otherwise.
+pub fn replace_span_via_control(
+    control: isize,
+    start: usize,
+    end: usize,
+    replacement: &str,
+    expected_selected: &str,
+) -> Result<(), String> {
+    win32::set_selection(control, start, end)?;
+    let (selected_text, observed_start, observed_end) = snapshot_bounded(control)?;
+    if selected_text != expected_selected.encode_utf16().collect::<Vec<u16>>()
+        || observed_start != start
+        || observed_end != end
+    {
+        return Err("无法核对纠错选区，已停止替换".into());
+    }
+    let next: Vec<u16> = replacement.encode_utf16().collect();
+    win32::send_unicode_replacement(end > start, &next).map_err(|error| {
+        if error == win32::INPUT_REJECTED {
+            "Windows 未接受输入。SendInput 不会绕过 UIPI；如果目标程序以管理员权限运行，请从托盘选择「以管理员身份重新启动」后再试。".to_string()
+        } else {
+            error
+        }
+    })?;
+    Ok(())
+}
+
 pub fn read_document(control: isize) -> Result<Vec<u16>, String> {
     snapshot_bounded(control).map(|(text, _start, _end)| text)
 }
