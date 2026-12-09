@@ -192,11 +192,12 @@ pub fn parse_wire_line(line: &str) -> Option<(ControlCommand, Option<TargetExpec
         "dry" => ControlCommand::InsertDry,
         _ => return None,
     };
-    let pid_token = words.next()?;
-    let pid = if pid_token == "-" {
-        None
-    } else {
-        Some(pid_token.parse::<u32>().ok()?)
+    // gate54: a bare command word means "no expectation"; a malformed pid
+    // token still refuses the whole line.
+    let pid = match words.next() {
+        None => return Some((command, None)),
+        Some("-") => None,
+        Some(value) => Some(value.parse::<u32>().ok()?),
     };
     let class = match words.next() {
         None | Some("-") => None,
