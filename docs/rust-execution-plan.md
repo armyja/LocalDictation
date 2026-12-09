@@ -304,6 +304,21 @@ screen reader optimized mode 后再验文件 Edit；沿用 gate54 包，不建�
 B 通道证据分列（路线 V 受控音频**不要求人在场**；路线 M 才要求）：实际识别全文与
 MANIFEST 基准逐字对照，差异原文记录不静默接受（见 docs/virtual-mic-acceptance.md）。
 
-### 6.10 下一轮基础插入实测排期（不等全纠错支持）
+### 6.10 gate54c 登记（A=9/10）与采录设备隔离评估（2026-12-09）
+
+gate54c：Explorer **Alt+D 真正编辑态**后 UIA TextBox 精确读回、未导航；Escape 未恢复且
+仅留在专用 Temp 测试窗（%TEMP%\g54c-round-seg.txt + 截图）。VS Code 隔离 profile
+`editor.accessibilitySupport=on` 后编辑区精确写入确认，未保存、磁盘 0 字节。独立
+Electron 无实例未测。**A=9/10**（10/10 缺独立 Electron 正文）。
+下一轮 W3 只读核 VB-CABLE 实际默认输入/输出；不匹配**不改全局路由**。
+Mac 评估（不新构建）：现状采集设备仅 `cpal::default_host().default_input_device()`
+（audio.rs:187），无按应用/进程选择；cpal 支持 `host.devices()` 枚举+按名选取，进程内
+最小改动为 env 设备名覆盖（如 `LD_CAPTURE_DEVICE=`，仅影响本进程，不动全局默认）；
+Windows 11 另有按应用输入设置但属系统级每应用路由、影响同名应用其它实例；VB-CABLE 当
+全局默认只在测试窗期间改回属全局路由改动（本轮避免）。结论：**现有代码无按进程隔离**，
+评估期不构建；env 覆盖为未来最小候选，待 Lead 排期。B 证据继续分列：受控 WAV（路线 V）
+与物理麦克风（路线 M）分别记录，首条路线 V 证据待只读核后登记。
+
+### 6.11 下一轮基础插入实测排期（不等全纠错支持）
 
 W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ 离线页 input/textarea/contenteditable（带期望 AutomationId）；④ Explorer 地址栏逐字核证；⑤ VS Code 类/Electron。Edge omnibox 已验证不再重跑错误用例直至子控件可确认。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。
