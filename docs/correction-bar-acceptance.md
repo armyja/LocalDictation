@@ -101,6 +101,17 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate36 Store Notepad（RichEditD2DPT）apply 缺口收口：W3 证据 identity_stable=false /
+readback=edit-messages 与 WM_GETTEXT len=0 矛盾 / uia_span=false 三因定位——① identity
+采样用了 GetForegroundWindow：纠错条打开即夺前台 ⇒ apply 时恒 false；改为**目标派生
+身份**（目标顶层窗口 + pid + UI 线程 + 该线程焦点存在性，`win32::target_identity` /
+`thread_focus_exists`），纠错条夺前台不再破身份（纯测试钉住）；② RichEdit D2D 对
+WM_GETTEXT 返 0 但 `snapshot_bounded` Ok ⇒ `facts.edit_messages` 假真；读回 provenance
+改纯 `readback_provenance_label`：读回长度 < 已写长度 ⇒ `none`，不冒充 edit-messages
+（+1 测试）；③ uia_span=false 属正确行为（arm 时选区为折叠 caret ≠ 错文），修复①后
+走 KeyboardCaretProof 退格+Unicode 路径。fail-loud/不记忆/不关条/不放宽安全门均不变。
+真实 RichEdit/TextPattern 的交互验证需 Windows 轮次（W3），Mac 交叉检查不能驱动 UIA。
+
 gate35 按已验证 tier 分派 apply + 夹具前置：apply 不再无条件走 EM 控制路径——
 native 保持严格选区/读回校验；keyboard 档经 `KeyboardApplyState`（身份三元组 +
 自有写入片段 + UIA 选区）走纯 `corr_apply_mechanism` 分派：UIA TextPattern 选区

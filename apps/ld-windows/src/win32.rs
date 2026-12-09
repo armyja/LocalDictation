@@ -1180,6 +1180,46 @@ pub fn focus_identity() -> Option<(Hwnd, u32, u32)> {
     Some((foreground, pid, thread))
 }
 
+/// gate36: the target-derived identity. The correction bar legitimately takes
+/// the foreground while open, so the identity pins the target's own top-level
+/// window, process and UI thread instead of whatever holds the foreground.
+pub fn target_identity(active: Hwnd) -> Option<(Hwnd, u32, u32)> {
+    if active == 0 {
+        return None;
+    }
+    let mut pid = 0u32;
+    let thread = unsafe { GetWindowThreadProcessId(active, &mut pid) };
+    if thread == 0 || pid == 0 {
+        return None;
+    }
+    Some((active, pid, thread))
+}
+
+/// gate36: the target thread still owns a focus window. Per-thread focus is
+/// independent of the foreground, so this survives the bar taking over.
+pub fn thread_focus_exists(thread: u32) -> bool {
+    let mut info = GuiThreadInfo {
+        cb_size: size_of::<GuiThreadInfo>() as u32,
+        flags: 0,
+        active: 0,
+        focus: 0,
+        capture: 0,
+        menu_owner: 0,
+        move_size: 0,
+        caret: 0,
+        caret_rect: Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+    };
+    if unsafe { GetGUIThreadInfo(thread, &mut info) } == 0 {
+        return false;
+    }
+    info.focus != 0 && (unsafe { IsWindow(info.focus) } != 0)
+}
+
 fn send_unicode_events(delete_events: usize, text: &[u16]) -> Result<(), String> {
     let mut events = Vec::with_capacity(text.len() * 2 + delete_events * 2);
     for _ in 0..delete_events {

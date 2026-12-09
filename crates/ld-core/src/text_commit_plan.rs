@@ -209,6 +209,26 @@ pub fn fixture_preflight_verdict(
     FixturePreflight::Proceed
 }
 
+/// gate36: honest read-back provenance for bounded diagnostics. A message
+/// read that returns fewer UTF-16 units than the session wrote is unusable
+/// (RichEdit D2D answers WM_GETTEXT with 0), so it must not claim
+/// `edit-messages`; only a read that covers the written span does.
+pub fn readback_provenance_label(
+    text_pattern_selection: bool,
+    uia_selection_observed: bool,
+    edit_messages: bool,
+    written_len: usize,
+    read_len: Option<usize>,
+) -> &'static str {
+    if text_pattern_selection && uia_selection_observed {
+        "text-pattern"
+    } else if edit_messages && read_len.is_some_and(|len| len >= written_len) {
+        "edit-messages"
+    } else {
+        "none"
+    }
+}
+
 /// Captured focus identity for the keyboard tier. W3 gate31 evidence: the
 /// focused control HWND can be transient (console-host / Store-app input-site
 /// windows are recreated within milliseconds), so identity is the stable
@@ -216,7 +236,11 @@ pub fn fixture_preflight_verdict(
 /// the HWND churn alone must not fail the commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FocusIdentity {
-    pub foreground: isize,
+    /// The target's top-level window. The correction bar legitimately takes
+    /// the foreground while it is open, so foreground is deliberately NOT
+    /// part of the identity: the triple pins the target's window, process and
+    /// thread, and the per-thread focus existence is checked separately.
+    pub window: isize,
     pub pid: u32,
     pub thread: u32,
 }
@@ -273,6 +297,30 @@ pub fn keyboard_span_strategy(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate36_readback_provenance_never_claims_unusable_reads() {
+        // A zero-length read over a written span is unusable (RichEdit D2D).
+        assert_eq!(
+            readback_provenance_label(true, false, true, 7, Some(0)),
+            "none"
+        );
+        // A read covering the written span claims edit-messages.
+        assert_eq!(
+            readback_provenance_label(false, false, true, 7, Some(7)),
+            "edit-messages"
+        );
+        // No read at all claims none.
+        assert_eq!(
+            readback_provenance_label(false, false, true, 7, None),
+            "none"
+        );
+        // A verified UIA selection claims text-pattern regardless of reads.
+        assert_eq!(
+            readback_provenance_label(true, true, true, 7, Some(0)),
+            "text-pattern"
+        );
+    }
+
     #[test]
     fn gate35_apply_mechanism_dispatches_on_verified_facts() {
         // Native keeps the strict control-message path regardless of the rest.
@@ -434,7 +482,7 @@ mod tests {
     #[test]
     fn hwnd_churn_alone_does_not_change_identity() {
         let captured = FocusIdentity {
-            foreground: 0x100,
+            window: 0x100,
             pid: 7,
             thread: 9,
         };
@@ -447,7 +495,7 @@ mod tests {
         let changed = IdentityComparison {
             captured,
             current: FocusIdentity {
-                foreground: 0x100,
+                window: 0x100,
                 pid: 7,
                 thread: 11,
             },
@@ -457,13 +505,25 @@ mod tests {
         let moved = IdentityComparison {
             captured,
             current: FocusIdentity {
-                foreground: 0x200,
+                window: 0x200,
                 pid: 7,
                 thread: 9,
             },
             hwnd_stable: false,
         };
         assert_eq!(identity_verdict(&moved), IdentityVerdict::Changed);
+        // gate36: the correction bar taking the foreground must not change
+        // the target identity - window/pid/thread stay pinned to the target.
+        let bar_foreground = IdentityComparison {
+            captured,
+            current: FocusIdentity {
+                window: 0x100,
+                pid: 7,
+                thread: 9,
+            },
+            hwnd_stable: false,
+        };
+        assert_eq!(identity_verdict(&bar_foreground), IdentityVerdict::Stable);
     }
 
     #[test]

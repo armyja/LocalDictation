@@ -492,9 +492,11 @@ impl KeyboardTarget {
         if let CommitDecision::Denied(reason) = guard.allow_commit(session_id, &initial_focus) {
             return Err(denial_message(reason).into());
         }
-        let identity = win32::focus_identity().map(|(foreground, pid, thread)| {
+        // gate36: the identity pins the target's own window/pid/thread; the
+        // correction bar taking the foreground later must not break it.
+        let identity = win32::target_identity(target.active).map(|(window, pid, thread)| {
             ld_core::text_commit_plan::FocusIdentity {
-                foreground,
+                window,
                 pid,
                 thread,
             }
@@ -559,17 +561,19 @@ impl KeyboardTarget {
         let Some(captured) = self.identity else {
             return false;
         };
-        let Some((foreground, pid, thread)) = win32::focus_identity() else {
+        let Some((window, pid, thread)) = win32::target_identity(captured.window) else {
             return false;
         };
         let comparison = ld_core::text_commit_plan::IdentityComparison {
             captured,
             current: ld_core::text_commit_plan::FocusIdentity {
-                foreground,
+                window,
                 pid,
                 thread,
             },
-            hwnd_stable: focused_target().map_or(false, |target| target.focus == self.target.focus),
+            // The focused child HWND churns on console-host/Store targets;
+            // per-thread focus existence is the liveness check instead.
+            hwnd_stable: win32::thread_focus_exists(thread),
         };
         matches!(
             ld_core::text_commit_plan::identity_verdict(&comparison),
@@ -765,11 +769,14 @@ pub fn apply_keyboard_span(
     expected_wrong: &str,
 ) -> Result<&'static str, String> {
     let identity_stable = match state.identity {
-        Some(captured) => match win32::focus_identity() {
-            Some((foreground, pid, thread)) => {
-                captured.foreground == foreground
+        // gate36: target-derived identity; the bar holding the foreground at
+        // apply time is expected and must not fail the proof.
+        Some(captured) => match win32::target_identity(captured.window) {
+            Some((window, pid, thread)) => {
+                captured.window == window
                     && captured.pid == pid
                     && captured.thread == thread
+                    && win32::thread_focus_exists(thread)
             }
             None => false,
         },
@@ -981,13 +988,16 @@ impl EditTarget {
                 }
             }
             Self::Keyboard(target) => {
-                if target.facts.text_pattern_selection && target.uia_selection.is_some() {
-                    "text-pattern"
-                } else if target.facts.edit_messages {
-                    "edit-messages"
-                } else {
-                    "none"
-                }
+                let read_len = snapshot_bounded(target.target_ids().1)
+                    .ok()
+                    .map(|(text, _, _)| text.len());
+                ld_core::text_commit_plan::readback_provenance_label(
+                    target.facts.text_pattern_selection,
+                    target.uia_selection.is_some(),
+                    target.facts.edit_messages,
+                    target.written.len(),
+                    read_len,
+                )
             }
         }
     }
