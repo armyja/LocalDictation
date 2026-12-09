@@ -1,0 +1,2176 @@
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
+mod audio;
+#[cfg(windows)]
+mod input;
+#[cfg(windows)]
+mod win32;
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("ld-windows is a Windows-only push-to-talk client");
+    std::process::exit(2);
+}
+
+#[cfg(windows)]
+pub(crate) mod app {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant, SystemTime};
+
+    use ld_asr_sherpa::{EngineConfig, XasrEngine, XasrSession};
+    use ld_core::hotkey::{HoldHotkeyMachine, HotkeyAction, HotkeyEvent};
+    use ld_core::{
+        finalize_text, scene_hint_for, Dictation, LexiconDb, RollingContext, RuntimeProfile,
+        RuntimeSettings, StablePreview, CHUNK_BYTES, DEFAULT_HOTWORD_SCORE, DEFAULT_THREADS,
+    };
+    use toml_edit::DocumentMut;
+
+    use crate::audio::{self, Capture, CapturePacket, MonoResampler};
+    use crate::input::SafeEditTarget;
+    use crate::win32::{self, NativeWindow};
+    use ld_core::hotkey_binding::DictationBinding;
+    use ld_core::read_hotkey_binding;
+    use ld_windows::mouse_hook::MouseHook;
+    use ld_windows::stop_notice::StopNoticeGate;
+
+    const CHUNK_SAMPLES: usize = CHUNK_BYTES / 2;
+    /// Idle worker tick used only for the post-voice-edit learning watch.
+    const WATCH_TICK: Duration = Duration::from_millis(250);
+
+    pub enum UiEvent {
+        Tick,
+        Cancel,
+        Exit,
+        Admin,
+        OpenSettings,
+        SettingsLaunchFinished(Result<(), String>),
+        ExplorerRestart,
+        Worker(WorkerEvent),
+    }
+
+    pub enum WorkerEvent {
+        Ready,
+        StartupFailed(String),
+        Partial {
+            session_id: u64,
+            text: String,
+            #[cfg(test)]
+            raw_text: String,
+        },
+        Finalized {
+            session_id: u64,
+            text: String,
+            #[cfg(test)]
+            raw_text: String,
+        },
+        #[cfg(test)]
+        OpenedSession {
+            session_id: u64,
+            hotwords: Vec<String>,
+        },
+        Failed {
+            session_id: u64,
+            message: String,
+        },
+    }
+
+    enum WorkerCommand {
+        Start {
+            session_id: u64,
+            audio: Receiver<CapturePacket>,
+            input_rate: u32,
+            channels: usize,
+            context: String,
+            process_name: String,
+        },
+        FinalAccepted {
+            session_id: u64,
+            formatted: String,
+        },
+        EditWatchArmed {
+            control: isize,
+            final_text: String,
+            raw_text: String,
+            utterance_id: String,
+            app_id: String,
+        },
+        Finish {
+            session_id: u64,
+        },
+        Cancel {
+            session_id: u64,
+        },
+        Shutdown,
+    }
+
+    struct LiveSession {
+        session_id: u64,
+        target: SafeEditTarget,
+        finalizing: bool,
+        preview: StablePreview,
+        started_at: Instant,
+    }
+
+    impl LiveSession {
+        fn target_ids(&self) -> (isize, isize) {
+            self.target.target_ids()
+        }
+    }
+
+    /// Post-voice-edit learning watch armed at finalize (Python
+    /// `_EditWatch`): a bounded window in which a user edit of the committed
+    /// text feeds `learn_from_post_voice_edit`.
+    #[derive(Clone)]
+    struct EditWatchRecord {
+        control: isize,
+        final_text: Vec<u16>,
+        raw_text: String,
+        utterance_id: String,
+        app_id: String,
+        expires: Instant,
+    }
+
+    /// Arm the edit watch from a decoded `EditWatchArmed` command.
+    fn arm_edit_watch(
+        watch: &mut Option<EditWatchRecord>,
+        control: isize,
+        final_text: String,
+        raw_text: String,
+        utterance_id: String,
+        app_id: String,
+    ) {
+        *watch = Some(EditWatchRecord {
+            control,
+            final_text: final_text.encode_utf16().collect(),
+            raw_text,
+            utterance_id,
+            app_id,
+            expires: Instant::now() + ld_core::edit_watch::EDIT_WATCH_TTL,
+        });
+    }
+
+    /// Idle-tick check for the armed watch; pure verdict comes from
+    /// `ld_core::edit_watch::watch_action`.
+    fn check_edit_watch(watch: &mut Option<EditWatchRecord>, profile: &RuntimeProfile) {
+        let Some(record) = watch.as_ref() else {
+            return;
+        };
+        let expired = Instant::now() >= record.expires;
+        let focused =
+            crate::input::focused_target().is_some_and(|target| target.focus == record.control);
+        let observed = if focused {
+            crate::input::read_document(record.control).ok()
+        } else {
+            None
+        };
+        let read_failed = focused && observed.is_none();
+        let observed_matches_final = match observed.as_ref() {
+            Some(text) => *text == record.final_text,
+            None => false,
+        };
+        let action = ld_core::edit_watch::watch_action(
+            observed_matches_final,
+            focused && !read_failed,
+            expired,
+            true,
+        );
+        if action == ld_core::edit_watch::WatchAction::Ignore {
+            return;
+        }
+        let record = record.clone();
+        *watch = None;
+        if action == ld_core::edit_watch::WatchAction::Clear {
+            return;
+        }
+        let final_text = String::from_utf16_lossy(&record.final_text);
+        let edited_text =
+            String::from_utf16_lossy(&observed.unwrap_or_else(|| record.final_text.clone()));
+        if !profile.learning_enabled() {
+            note("diag edit watch learn skipped: learning disabled");
+            return;
+        }
+        let request = ld_core::edit_learning::LearnRequest {
+            raw_text: &record.raw_text,
+            final_text: &final_text,
+            edited_text: &edited_text,
+            utterance_id: &record.utterance_id,
+            app_id: &record.app_id,
+            source: "windows-edit-watch",
+        };
+        match profile.learn_from_post_voice_edit(&request) {
+            Ok(outcome) => note(&format!(
+                "diag edit watch learn: db_changed={} undone={} learned={} promoted={}",
+                outcome.db_changed,
+                outcome.undone.is_some(),
+                outcome.learned.is_some(),
+                outcome.promoted.is_some(),
+            )),
+            Err(error) => note_error(&format!("diag edit watch learn error: {error}")),
+        }
+    }
+
+    #[derive(Default)]
+    struct SettingsLaunchGate {
+        pending: bool,
+    }
+
+    impl SettingsLaunchGate {
+        fn begin(&mut self) -> bool {
+            if self.pending {
+                false
+            } else {
+                self.pending = true;
+                true
+            }
+        }
+
+        fn finish(&mut self) {
+            self.pending = false;
+        }
+    }
+
+    struct ActiveDecode<'a> {
+        session_id: u64,
+        dictation: Dictation<XasrSession<'a>>,
+        audio: Receiver<CapturePacket>,
+        resampler: MonoResampler,
+        channels: usize,
+        pending: Vec<i16>,
+        finalizing: bool,
+        process_name: String,
+        /// Packets consumed by the decoder, for bounded progress logging.
+        consumed: u64,
+        started_at: Instant,
+        /// Debug-only WAV capture of the exact post-resampler samples.
+        capture: Option<ld_core::wav_capture::WavCapture>,
+    }
+
+    /// Close the session capture wherever the decode state is torn down, so
+    /// every exit path logs its sample count exactly once.
+    impl Drop for ActiveDecode<'_> {
+        fn drop(&mut self) {
+            if let Some(mut capture) = self.capture.take() {
+                match capture.finish() {
+                    Ok(samples) => note(&format!(
+                        "diag capture wav: closed samples={samples} session={}",
+                        self.session_id
+                    )),
+                    Err(error) => note_error(&format!(
+                        "diag capture wav: close error {error} session={}",
+                        self.session_id
+                    )),
+                }
+            }
+        }
+    }
+
+    struct Options {
+        model_dir: Option<PathBuf>,
+        smoke_audio_seconds: Option<f64>,
+    }
+
+    pub fn main() -> Result<(), String> {
+        // Debug recording-control channel: one-shot client commands that send
+        // TriggerDown/TriggerUp to the single resident instance over its local
+        // pipe. Recognised before model loading, hook and tray creation; the
+        // client never starts a second resident instance. Release builds
+        // reject the flags explicitly.
+        let (control_command, ignored) =
+            ld_windows::control::split_control_command(std::env::args().skip(1));
+        if let Some(command) = control_command {
+            if !cfg!(debug_assertions) {
+                println!("控制命令仅 Debug 构建可用；当前为 Release 构建");
+                std::process::exit(1);
+            }
+            let instances_dir = ld_windows::control::instances_dir_from(
+                runtime_settings_path()
+                    .parent()
+                    .unwrap_or(std::path::Path::new(".")),
+            );
+            let (code, message) = ld_windows::control_ipc::run_client(command, &instances_dir);
+            if code == 0 {
+                println!("{message}");
+            } else {
+                eprintln!("{message}");
+            }
+            if !ignored.is_empty() {
+                eprintln!("已忽略多余参数：{}", ignored.join(" "));
+            }
+            std::process::exit(code);
+        }
+        // CLI settings entry: recognised before model loading, hook and tray
+        // creation, so one invocation opens the sibling settings window and
+        // exits without a second resident dictation instance or model dir.
+        let (open_settings, ignored) =
+            ld_windows::cli::split_open_settings(std::env::args().skip(1));
+        if open_settings {
+            let result = win32::launch_settings(&runtime_settings_path()).map(|_| ());
+            let (code, message) = ld_windows::cli::open_settings_result(result);
+            if code == 0 {
+                println!("{message}");
+            } else {
+                eprintln!("{message}");
+            }
+            if !ignored.is_empty() {
+                eprintln!("已忽略多余参数：{}", ignored.join(" "));
+            }
+            std::process::exit(code);
+        }
+        let options = parse_args()?;
+        if let Some(seconds) = options.smoke_audio_seconds {
+            return capture_smoke(seconds);
+        }
+        let model_dir = resolve_model_dir(options.model_dir)?;
+        run_live(model_dir)
+    }
+
+    fn parse_args() -> Result<Options, String> {
+        let mut args = std::env::args().skip(1);
+        let mut model_dir = None;
+        let mut smoke_audio_seconds = None;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--model-dir" => {
+                    model_dir = Some(PathBuf::from(
+                        args.next().ok_or("--model-dir requires a path")?,
+                    ));
+                }
+                "--smoke-audio" => {
+                    let value = args.next().ok_or("--smoke-audio requires seconds")?;
+                    let seconds: f64 = value
+                        .parse()
+                        .map_err(|_| "--smoke-audio expects a number of seconds")?;
+                    if !(0.1..=30.0).contains(&seconds) {
+                        return Err("--smoke-audio duration must be 0.1 to 30 seconds".into());
+                    }
+                    smoke_audio_seconds = Some(seconds);
+                }
+                "--help" | "-h" => {
+                    println!(
+                        "Usage: ld-windows [--model-dir DIR] [--smoke-audio SECONDS] \
+                     [--open-settings] [--test-recording-start|--test-recording-stop] \
+                     (控制命令仅 Debug 构建)"
+                    );
+                    std::process::exit(0);
+                }
+                other => return Err(format!("unknown option: {other}")),
+            }
+        }
+        Ok(Options {
+            model_dir,
+            smoke_audio_seconds,
+        })
+    }
+
+    fn resolve_model_dir(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("cannot locate executable: {e}"))?;
+        let exe_dir = exe.parent().ok_or("executable has no parent directory")?;
+        let cwd =
+            std::env::current_dir().map_err(|e| format!("cannot read current directory: {e}"))?;
+        ld_windows::model_path::resolve_model_dir(explicit.as_deref(), exe_dir, &cwd)
+    }
+
+    fn capture_smoke(seconds: f64) -> Result<(), String> {
+        let mut capture = audio::start()?;
+        let packets = capture.take_packets();
+        let mut resampler = MonoResampler::new(capture.sample_rate)?;
+        let sample_rate = capture.sample_rate;
+        let channels = capture.channels;
+        let sample_format = capture.sample_format;
+        let native_16k_mono = capture.native_16k_mono;
+        let started = Instant::now();
+        let duration = Duration::from_secs_f64(seconds);
+        let mut output_samples = 0usize;
+        let mut input_frames = 0usize;
+        while started.elapsed() < duration {
+            if capture.overflowed.load(Ordering::Acquire) {
+                return Err("capture smoke overflowed its bounded audio queue".into());
+            }
+            if capture.consumer_gone.load(Ordering::Acquire) {
+                return Err("capture smoke consumer disconnected".into());
+            }
+            if let Ok(error) = capture.error.lock() {
+                if let Some(error) = error.as_ref() {
+                    return Err(format!("WASAPI capture error: {error}"));
+                }
+            }
+            match packets.recv_timeout(Duration::from_millis(20)) {
+                Ok(packet) => {
+                    if packet.0.len() % channels != 0 {
+                        return Err("WASAPI returned a partial interleaved audio frame".into());
+                    }
+                    input_frames += packet.0.len() / channels;
+                    output_samples += resampler.push(&packet.0, channels).len();
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("WASAPI capture callback disconnected unexpectedly".into());
+                }
+            }
+        }
+        capture.stop();
+        println!(
+            "capture_smoke_ok input_rate={} channels={} format={:?} native_16k_mono={} frames={} output_rate=16000 mono_samples={}",
+            sample_rate, channels, sample_format, native_16k_mono, input_frames, output_samples
+        );
+        Ok(())
+    }
+
+    fn run_live(model_dir: PathBuf) -> Result<(), String> {
+        let (ui_sender, ui_receiver) = mpsc::channel();
+        win32::set_event_sender(ui_sender.clone())?;
+        let mut window = NativeWindow::create()?;
+        window.set_status("正在加载本地 X-ASR", false);
+
+        // Start the OS hook before spawning the recognizer thread so a hook
+        // registration failure cannot leave a detached model-loading worker.
+        // The hook listens for the configured dictation key binding; an
+        // unreadable or invalid `hotkey` value surfaces as a bubble and falls
+        // back to the MOUSE5 default rather than blocking startup.
+        let settings_path = runtime_settings_path();
+        let mut current_binding = match read_hotkey_binding(&settings_path) {
+            Ok(binding) => binding,
+            Err(error) => {
+                window.notify("听写键配置错误", &error);
+                DictationBinding::default()
+            }
+        };
+        let mut settings_mtime = std::fs::metadata(&settings_path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        let (mut mouse_hook, mut hotkey_events, control_tx) =
+            DEBUG_LOG.with(|log| MouseHook::start_with(&current_binding, log))?;
+        // Debug-only control pipe: the resident instance owns the named pipe
+        // and a pid lock file so one-shot CLI clients can find exactly one
+        // instance. Release builds keep the sender unused.
+        let control_senders: Arc<Mutex<Option<SyncSender<HotkeyEvent>>>> =
+            Arc::new(Mutex::new(None));
+        #[cfg(debug_assertions)]
+        let _control_lock = {
+            let sender = control_tx.clone();
+            *control_senders.lock().expect("control senders lock") = Some(sender);
+            let instances_dir = ld_windows::control::instances_dir_from(
+                settings_path.parent().unwrap_or(std::path::Path::new(".")),
+            );
+            let lock =
+                ld_windows::control::InstanceLock::acquire(&instances_dir, std::process::id())
+                    .map_err(|error| format!("无法写入实例锁文件：{error}"))?;
+            let _server =
+                ld_windows::control_ipc::spawn_control_server(Arc::clone(&control_senders));
+            lock
+        };
+        #[cfg(not(debug_assertions))]
+        let _control_tx = control_tx;
+        note(&ld_windows::diag::startup_line(
+            &settings_path.to_string_lossy(),
+            &current_binding.canonical(),
+            if current_binding.is_mouse() {
+                "WH_MOUSE_LL"
+            } else {
+                "WH_KEYBOARD_LL"
+            },
+        ));
+        let (worker_sender, worker_thread) =
+            spawn_recognizer(model_dir, settings_path.clone(), ui_sender.clone());
+        let mut ready = false;
+        let mut machine = HoldHotkeyMachine::new();
+        let mut session: Option<LiveSession> = None;
+        let mut capture: Option<Capture> = None;
+        let mut settings_launcher: Option<mpsc::SyncSender<()>> = None;
+        let mut settings_launch_gate = SettingsLaunchGate::default();
+        let mut notice_gate = StopNoticeGate::default();
+        let mut quit = false;
+        let mut loop_error = None;
+
+        while !quit {
+            match window.pump_messages() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    loop_error = Some(error);
+                    break;
+                }
+            }
+            if let Some(error) = mouse_hook.take_failure() {
+                note_error(&format!("diag hook delivery stopped: {error}"));
+                cancel_session(
+                    &mut machine,
+                    &mut session,
+                    &mut capture,
+                    &worker_sender,
+                    Some(&mut window),
+                    &mut notice_gate,
+                    current_binding,
+                    &format!("{} 监听已停止；请重新启动应用", current_binding.canonical()),
+                );
+                window.set_status(
+                    &format!("{} 监听已停止", current_binding.canonical()),
+                    false,
+                );
+                window.notify(&format!("{} 监听错误", current_binding.canonical()), &error);
+                ready = false;
+            }
+            while let Ok(event) = ui_receiver.try_recv() {
+                match event {
+                    UiEvent::Tick => {
+                        // Idle-only settings reload: never interrupt a live
+                        // session with a hook restart.
+                        if session.is_none() {
+                            reload_hotkey_binding_if_changed(
+                                &settings_path,
+                                &mut settings_mtime,
+                                &mut current_binding,
+                                &mut mouse_hook,
+                                &mut hotkey_events,
+                                &control_senders,
+                                &mut window,
+                            );
+                        }
+                        let fault = capture.as_ref().and_then(capture_fault);
+                        if let Some(message) = fault {
+                            cancel_session(
+                                &mut machine,
+                                &mut session,
+                                &mut capture,
+                                &worker_sender,
+                                Some(&mut window),
+                                &mut notice_gate,
+                                current_binding,
+                                &message,
+                            );
+                        } else if let Some(result) = session.as_mut().map(|live| {
+                            match live.target.matches(live.session_id) {
+                                Ok(true) => flush_due_preview(live),
+                                Ok(false) => {
+                                    Err("输入焦点或目标文字发生变化；已停止上屏".to_string())
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }) {
+                            if let Err(error) = result {
+                                cancel_session(
+                                    &mut machine,
+                                    &mut session,
+                                    &mut capture,
+                                    &worker_sender,
+                                    Some(&mut window),
+                                    &mut notice_gate,
+                                    current_binding,
+                                    &error,
+                                );
+                            }
+                        }
+                    }
+                    UiEvent::Cancel => cancel_session(
+                        &mut machine,
+                        &mut session,
+                        &mut capture,
+                        &worker_sender,
+                        Some(&mut window),
+                        &mut notice_gate,
+                        current_binding,
+                        "听写已取消；已输入的预览文字保留",
+                    ),
+                    UiEvent::Exit => {
+                        cancel_session(
+                            &mut machine,
+                            &mut session,
+                            &mut capture,
+                            &worker_sender,
+                            Some(&mut window),
+                            &mut notice_gate,
+                            current_binding,
+                            "",
+                        );
+                        quit = true;
+                        window.quit_message_loop();
+                    }
+                    UiEvent::Admin => {
+                        cancel_session(
+                            &mut machine,
+                            &mut session,
+                            &mut capture,
+                            &worker_sender,
+                            Some(&mut window),
+                            &mut notice_gate,
+                            current_binding,
+                            "",
+                        );
+                        match win32::run_as_administrator() {
+                            Ok(()) => {
+                                quit = true;
+                                window.quit_message_loop();
+                            }
+                            Err(error) => window.notify("管理员重启失败", &error),
+                        }
+                    }
+                    UiEvent::OpenSettings => {
+                        if settings_launch_gate.begin() {
+                            if settings_launcher.is_none() {
+                                match spawn_settings_launcher(
+                                    ui_sender.clone(),
+                                    settings_path.clone(),
+                                ) {
+                                    Ok(sender) => settings_launcher = Some(sender),
+                                    Err(error) => {
+                                        settings_launch_gate.finish();
+                                        eprintln!("ld-windows settings: {error}");
+                                        window.notify("设置启动失败", &error);
+                                        continue;
+                                    }
+                                }
+                            }
+                            match settings_launcher.as_ref().unwrap().try_send(()) {
+                                Ok(()) | Err(mpsc::TrySendError::Full(())) => {}
+                                Err(mpsc::TrySendError::Disconnected(())) => {
+                                    settings_launcher = None;
+                                    settings_launch_gate.finish();
+                                    let error = "设置启动器已退出；请重新打开菜单重试";
+                                    eprintln!("ld-windows settings: {error}");
+                                    window.notify("设置启动失败", error);
+                                }
+                            }
+                        }
+                    }
+                    UiEvent::SettingsLaunchFinished(result) => {
+                        settings_launch_gate.finish();
+                        if let Err(error) = result {
+                            eprintln!("ld-windows settings: {error}");
+                            window.notify("设置启动失败", &error);
+                        }
+                    }
+                    UiEvent::ExplorerRestart => {
+                        if let Err(error) = window.readd_after_explorer_restart() {
+                            window.notify("托盘图标恢复失败", &error);
+                        }
+                    }
+                    UiEvent::Worker(worker_event) => match worker_event {
+                        WorkerEvent::Ready => {
+                            ready = true;
+                            note("diag ready true");
+                            window.set_status(
+                                &format!("待命 · 按住 {} 说话", current_binding.canonical()),
+                                false,
+                            );
+                        }
+                        WorkerEvent::StartupFailed(error) => {
+                            ready = false;
+                            note_error(&format!("diag ready false: {error}"));
+                            window.set_status("模型不可用", false);
+                            window.notify("X-ASR 加载失败", &error);
+                            eprintln!("ld-windows: {error}");
+                        }
+                        #[cfg(test)]
+                        WorkerEvent::OpenedSession { .. } => {}
+                        WorkerEvent::Partial {
+                            session_id, text, ..
+                        } => {
+                            let result = session.as_mut().and_then(|live| {
+                                if live.session_id == session_id && !live.finalizing {
+                                    Some(offer_preview(live, &text, false))
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(Err(error)) = result {
+                                cancel_session(
+                                    &mut machine,
+                                    &mut session,
+                                    &mut capture,
+                                    &worker_sender,
+                                    Some(&mut window),
+                                    &mut notice_gate,
+                                    current_binding,
+                                    &error,
+                                );
+                            }
+                        }
+                        WorkerEvent::Finalized {
+                            session_id, text, ..
+                        } => {
+                            let matches_current = session.as_ref().is_some_and(|live| {
+                                live.session_id == session_id && live.finalizing
+                            });
+                            if matches_current {
+                                let result = offer_preview(
+                                    session.as_mut().expect("session checked above"),
+                                    &text,
+                                    true,
+                                );
+                                if let Err(error) = result {
+                                    cancel_session(
+                                        &mut machine,
+                                        &mut session,
+                                        &mut capture,
+                                        &worker_sender,
+                                        Some(&mut window),
+                                        &mut notice_gate,
+                                        current_binding,
+                                        &error,
+                                    );
+                                } else {
+                                    // Arm the post-voice-edit learning watch
+                                    // (Python `_EditWatch`) for 12 seconds.
+                                    let (watch_active, watch_control) =
+                                        session.as_ref().expect("live session").target_ids();
+                                    let watch_app_id = win32::foreground_process_name(watch_active)
+                                        .unwrap_or_default();
+                                    let _ = worker_sender.send(WorkerCommand::EditWatchArmed {
+                                        control: watch_control,
+                                        final_text: text.clone(),
+                                        raw_text: text.clone(),
+                                        utterance_id: ld_core::utterance_store::next_uuid_hex(),
+                                        app_id: watch_app_id,
+                                    });
+                                    if worker_sender
+                                        .send(WorkerCommand::FinalAccepted {
+                                            session_id,
+                                            formatted: text,
+                                        })
+                                        .is_err()
+                                    {
+                                        window.notify(
+                                            "识别历史未更新",
+                                            "本段已完成，但识别线程未能保存滚动上下文",
+                                        );
+                                    }
+                                    machine.handle(HotkeyEvent::Finalized { session_id });
+                                    note(&format!("diag session end {session_id}"));
+                                    session = None;
+                                    window.set_status(
+                                        &format!(
+                                            "待命 · 按住 {} 说话",
+                                            current_binding.canonical()
+                                        ),
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                        WorkerEvent::Failed {
+                            session_id,
+                            message,
+                        } => {
+                            // Prefer the capture-side detail (WASAPI error,
+                            // overflow, consumer gone) over the generic
+                            // disconnect text, so the bubble and the log say
+                            // what actually broke (gate10 fact ①).
+                            let live_match = session
+                                .as_ref()
+                                .is_some_and(|live| live.session_id == session_id);
+                            if !live_match {
+                                // A worker error that arrives after the session
+                                // was already torn down (gate13b sessions 2-4:
+                                // ~51 ms late) must not masquerade as a new
+                                // failure: record it against the cancel
+                                // generation and keep the original cause.
+                                note(&format!(
+                                    "diag worker late failed ignored: session={session_id} cancel_generation={} message={message}",
+                                    CANCEL_GENERATION.with(std::cell::Cell::get)
+                                ));
+                            } else {
+                                let detailed = capture
+                                    .as_ref()
+                                    .and_then(capture_fault)
+                                    .unwrap_or_else(|| message.clone());
+                                note_error(&format!(
+                                    "diag session failed: {message} (detail: {detailed})"
+                                ));
+                                cancel_session(
+                                    &mut machine,
+                                    &mut session,
+                                    &mut capture,
+                                    &worker_sender,
+                                    Some(&mut window),
+                                    &mut notice_gate,
+                                    current_binding,
+                                    &detailed,
+                                );
+                            }
+                        }
+                    },
+                }
+            }
+
+            while let Ok(event) = hotkey_events.try_recv() {
+                note(&format!("diag loop recv {event:?}"));
+                let action = machine.handle(event);
+                note(&format!("diag machine action {}", action_name(action)));
+                match action {
+                    Some(HotkeyAction::Start { session_id }) => {
+                        note(&format!(
+                            "diag start gate ready={ready} session={}",
+                            session.is_some()
+                        ));
+                        if !ready || session.is_some() {
+                            machine.handle(HotkeyEvent::Cancel);
+                            window.set_status("暂时无法听写 · 模型仍在加载或上一会话未结束", false);
+                            window.notify("暂时无法听写", "模型仍在加载或上一会话尚未结束");
+                            continue;
+                        }
+                        let target = match SafeEditTarget::open(session_id) {
+                            Ok(target) => target,
+                            Err(error) => {
+                                machine.handle(HotkeyEvent::Cancel);
+                                note_error(&format!("diag start target: {error}"));
+                                window.set_status(&format!("无法安全上屏 · {error}"), false);
+                                window.notify("无法安全上屏", &error);
+                                continue;
+                            }
+                        };
+                        let mut target = target;
+                        let context = match target.verified_nearby_context(session_id) {
+                            Ok(context) => context,
+                            Err(error) => {
+                                machine.handle(HotkeyEvent::Cancel);
+                                note_error(&format!("diag start context: {error}"));
+                                window.set_status(&format!("无法安全读取上下文 · {error}"), false);
+                                window.notify("无法安全读取上下文", &error);
+                                continue;
+                            }
+                        };
+                        let process_name =
+                            match win32::foreground_process_name(target.active_window()) {
+                                Ok(name) => name,
+                                Err(error) => {
+                                    eprintln!(
+                                        "ld-windows: foreground process name unavailable: {error}"
+                                    );
+                                    String::new()
+                                }
+                            };
+                        let mut new_capture = match audio::start() {
+                            Ok(capture) => capture,
+                            Err(error) => {
+                                machine.handle(HotkeyEvent::Cancel);
+                                note_error(&format!("diag start audio: {error}"));
+                                window.set_status(&format!("麦克风不可用 · {error}"), false);
+                                window.notify("麦克风不可用", &error);
+                                eprintln!("ld-windows: {error}");
+                                continue;
+                            }
+                        };
+                        let input_rate = new_capture.sample_rate;
+                        let channels = new_capture.channels;
+                        let packets = new_capture.take_packets();
+                        if worker_sender
+                            .send(WorkerCommand::Start {
+                                session_id,
+                                audio: packets,
+                                input_rate,
+                                channels,
+                                context,
+                                process_name,
+                            })
+                            .is_err()
+                        {
+                            new_capture.stop();
+                            machine.handle(HotkeyEvent::Cancel);
+                            window.notify("识别线程不可用", "请退出并重新启动 LocalDictation");
+                            continue;
+                        }
+                        notice_gate.session_started();
+                        note(&format!("diag session start {session_id}"));
+                        capture = Some(new_capture);
+                        session = Some(LiveSession {
+                            session_id,
+                            target,
+                            finalizing: false,
+                            preview: StablePreview::new(),
+                            started_at: Instant::now(),
+                        });
+                        window.set_status(
+                            &format!("正在收听 · {}", current_binding.canonical()),
+                            true,
+                        );
+                    }
+                    Some(HotkeyAction::Finish { session_id }) => {
+                        let should_finish = session
+                            .as_ref()
+                            .is_some_and(|live| live.session_id == session_id && !live.finalizing);
+                        if should_finish {
+                            if let Some(current_capture) = capture.take() {
+                                current_capture.stop();
+                            }
+                            match request_finish(&mut machine, &worker_sender, session_id) {
+                                Ok(()) => {
+                                    if let Some(live) = session.as_mut() {
+                                        live.finalizing = true;
+                                    }
+                                    window.set_status("正在定稿", false);
+                                }
+                                Err(failure) => {
+                                    let message = failure.message_for(session_id);
+                                    cancel_session(
+                                        &mut machine,
+                                        &mut session,
+                                        &mut capture,
+                                        &worker_sender,
+                                        Some(&mut window),
+                                        &mut notice_gate,
+                                        current_binding,
+                                        &message,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Some(HotkeyAction::Cancel { session_id }) => {
+                        if session
+                            .as_ref()
+                            .is_some_and(|live| live.session_id == session_id)
+                        {
+                            cancel_session(
+                                &mut machine,
+                                &mut session,
+                                &mut capture,
+                                &worker_sender,
+                                Some(&mut window),
+                                &mut notice_gate,
+                                current_binding,
+                                "听写已取消；已输入的预览文字保留",
+                            );
+                        }
+                    }
+                    None => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        cancel_session(
+            &mut machine,
+            &mut session,
+            &mut capture,
+            &worker_sender,
+            None,
+            &mut notice_gate,
+            current_binding,
+            "",
+        );
+        let _ = worker_sender.send(WorkerCommand::Shutdown);
+        drop(window);
+        worker_thread
+            .join()
+            .map_err(|_| "ASR thread stopped unexpectedly".to_string())?;
+        if let Some(error) = loop_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn spawn_settings_launcher(
+        ui_sender: mpsc::Sender<UiEvent>,
+        settings_path: PathBuf,
+    ) -> Result<mpsc::SyncSender<()>, String> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("ld-settings-launcher".into())
+            .spawn(move || {
+                let mut settings_process = None;
+                while receiver.recv().is_ok() {
+                    let result = launch_settings_or_reuse(&mut settings_process, &settings_path);
+                    if ui_sender
+                        .send(UiEvent::SettingsLaunchFinished(result))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|error| format!("无法启动设置启动线程：{error}"))?;
+        Ok(sender)
+    }
+
+    fn launch_settings_or_reuse(
+        settings_process: &mut Option<std::process::Child>,
+        settings_path: &Path,
+    ) -> Result<(), String> {
+        if let Some(process) = settings_process.as_mut() {
+            match process.try_wait() {
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) => *settings_process = None,
+                Err(error) => return Err(format!("无法检查设置进程状态：{error}")),
+            }
+        }
+        *settings_process = Some(win32::launch_settings(settings_path)?);
+        Ok(())
+    }
+
+    fn capture_fault(capture: &Capture) -> Option<String> {
+        let error = capture.error.lock().ok().and_then(|guard| guard.clone());
+        super::audio::fault_message(
+            capture.overflowed.load(Ordering::Acquire),
+            capture.consumer_gone.load(Ordering::Acquire),
+            error.as_deref(),
+        )
+    }
+
+    struct FinishSendFailure {
+        cancelled_session_id: Option<u64>,
+    }
+
+    impl FinishSendFailure {
+        fn message_for(&self, expected_session_id: u64) -> String {
+            if self.cancelled_session_id == Some(expected_session_id) {
+                "识别线程已退出；当前听写已取消".into()
+            } else {
+                "识别线程已退出；当前听写已停止，但会话状态异常，请重启应用".into()
+            }
+        }
+    }
+
+    fn request_finish(
+        machine: &mut HoldHotkeyMachine,
+        worker: &mpsc::Sender<WorkerCommand>,
+        session_id: u64,
+    ) -> Result<(), FinishSendFailure> {
+        if worker.send(WorkerCommand::Finish { session_id }).is_ok() {
+            return Ok(());
+        }
+
+        let cancelled_session_id = match machine.handle(HotkeyEvent::Cancel) {
+            Some(HotkeyAction::Cancel { session_id }) => Some(session_id),
+            _ => None,
+        };
+        Err(FinishSendFailure {
+            cancelled_session_id,
+        })
+    }
+
+    /// Shared with the settings window (`ld_core::settings_read::
+    /// default_settings_path`) so both processes watch the same file.
+    fn runtime_settings_path() -> PathBuf {
+        ld_core::settings_read::default_settings_path()
+    }
+
+    fn toml_value<'a>(document: &'a DocumentMut, key: &str) -> Option<&'a toml_edit::Value> {
+        document.get(key).and_then(|item| item.as_value())
+    }
+
+    fn toml_bool(document: &DocumentMut, key: &str, default: bool) -> Result<bool, String> {
+        toml_value(document, key)
+            .map(|value| {
+                value
+                    .as_bool()
+                    .ok_or_else(|| format!("settings.toml: '{key}' 必须是布尔值"))
+            })
+            .unwrap_or(Ok(default))
+    }
+
+    fn toml_string(document: &DocumentMut, key: &str, default: &str) -> Result<String, String> {
+        toml_value(document, key)
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("settings.toml: '{key}' 必须是字符串"))
+            })
+            .unwrap_or_else(|| Ok(default.to_string()))
+    }
+
+    fn toml_string_list(
+        document: &DocumentMut,
+        key: &str,
+        default: &[String],
+    ) -> Result<Vec<String>, String> {
+        let Some(value) = toml_value(document, key) else {
+            return Ok(default.to_vec());
+        };
+        let Some(array) = value.as_array() else {
+            return Err(format!("settings.toml: '{key}' 必须是字符串列表"));
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut result = Vec::new();
+        for entry in array.iter() {
+            let term = entry
+                .as_str()
+                .ok_or_else(|| format!("settings.toml: '{key}' 必须是字符串列表"))?
+                .trim()
+                .to_string();
+            if seen.insert(term.clone()) {
+                result.push(term);
+            }
+        }
+        Ok(result)
+    }
+
+    fn toml_number(document: &DocumentMut, key: &str, default: f64) -> Result<f64, String> {
+        toml_value(document, key)
+            .map(|value| {
+                value
+                    .as_float()
+                    .or_else(|| value.as_integer().map(|integer| integer as f64))
+                    .ok_or_else(|| format!("settings.toml: '{key}' 必须是数字"))
+            })
+            .unwrap_or(Ok(default))
+    }
+
+    fn read_runtime_settings(
+        settings_path: &Path,
+    ) -> Result<(RuntimeSettings, Vec<(String, String)>), String> {
+        let Some(old) =
+            ld_core::parse_old_config(settings_path).map_err(|error| error.to_string())?
+        else {
+            return Ok((RuntimeSettings::default(), Vec::new()));
+        };
+        let contents = std::fs::read_to_string(settings_path)
+            .map_err(|error| format!("无法读取设置文件 {}：{error}", settings_path.display()))?;
+        let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+        let document: DocumentMut = contents
+            .parse()
+            .map_err(|error| format!("设置文件解析失败 {}：{error}", settings_path.display()))?;
+
+        let mut settings = RuntimeSettings::default();
+        settings.join_letters =
+            RuntimeSettings::parse_join_letters(&toml_string(&document, "join_letters", "known")?)
+                .map_err(|error| error.to_string())?;
+        settings.letter_words = toml_string_list(&document, "letter_words", &[])?;
+        settings.join_spaced_uppercase = toml_bool(
+            &document,
+            "join_spaced_uppercase",
+            settings.join_spaced_uppercase,
+        )?;
+        settings.number_style = toml_string(&document, "number_style", &settings.number_style)?;
+        settings.final_punctuation =
+            toml_bool(&document, "final_punctuation", settings.final_punctuation)?;
+        settings.context_hotwords =
+            toml_bool(&document, "context_hotwords", settings.context_hotwords)?;
+        settings.context_terms = toml_string_list(&document, "context_terms", &[])?;
+        settings.hotwords = old.hotwords;
+        settings.letter_hotwords =
+            toml_bool(&document, "letter_hotwords", settings.letter_hotwords)?;
+        settings.learning_enabled = old.learning_enabled;
+        settings.hotword_score = toml_number(&document, "hotword_score", settings.hotword_score)?;
+        Ok((settings, old.corrections))
+    }
+
+    fn load_runtime_profile(settings_path: &Path) -> Result<RuntimeProfile, String> {
+        let (settings, manual_corrections) = read_runtime_settings(settings_path)?;
+        let lexicon = LexiconDb::new(ld_core::lexicon_path(settings_path));
+        RuntimeProfile::build(settings, &lexicon, &manual_corrections)
+            .map_err(|error| format!("无法打开本地词库或建立识别配置：{error}"))
+    }
+
+    thread_local! {
+        /// Debug-only file log shared by every diagnostic site in this process.
+        static DEBUG_LOG: ld_core::debug_log::DebugLog =
+            ld_core::debug_log::DebugLog::open("ld-windows-debug.log");
+        /// Monotonic cancel counter: late worker errors are recorded against
+        /// the generation that tore the session down (gate13b late-failed fix).
+        static CANCEL_GENERATION: std::cell::Cell<u64> = std::cell::Cell::new(0);
+    }
+
+    /// Emit one diagnostic line: stdout/stderr as before, plus the debug-only
+    /// file log. Release builds get file-logging no-ops, so shipped behaviour is
+    /// unchanged; nothing here carries audio, transcripts or credentials.
+    pub(crate) fn note(message: &str) {
+        eprintln!("{message}");
+        DEBUG_LOG.with(|log| log.log("INFO", message));
+    }
+
+    pub(crate) fn note_error(message: &str) {
+        eprintln!("{message}");
+        DEBUG_LOG.with(|log| log.log("ERROR", message));
+    }
+
+    fn action_name(action: Option<ld_core::hotkey::HotkeyAction>) -> &'static str {
+        match action {
+            Some(ld_core::hotkey::HotkeyAction::Start { .. }) => "Start",
+            Some(ld_core::hotkey::HotkeyAction::Finish { .. }) => "Finish",
+            Some(_) => "Other",
+            None => "None",
+        }
+    }
+
+    fn cancel_session(
+        machine: &mut HoldHotkeyMachine,
+        session: &mut Option<LiveSession>,
+        capture: &mut Option<Capture>,
+        worker: &mpsc::Sender<WorkerCommand>,
+        mut window: Option<&mut NativeWindow>,
+        notice: &mut StopNoticeGate,
+        binding: DictationBinding,
+        message: &str,
+    ) {
+        // The stop bubble must only pop for a stop that actually happened:
+        // `had_session` is true when a live session was torn down here. Idle
+        // cancels (every tray right-click posts UiEvent::Cancel), repeated
+        // tray clicks and post-stop ticks stay silent; real stops and faults
+        // keep their bubble (see ld_windows::stop_notice).
+        let live_taken = session.take();
+        let had_session = live_taken.is_some();
+        let generation = CANCEL_GENERATION.with(|cell| {
+            let next = cell.get() + 1;
+            cell.set(next);
+            next
+        });
+        note(&format!(
+            "diag session cancel had_session={had_session} cancel_generation={generation} message={message}"
+        ));
+        if let Some(mut live) = live_taken {
+            live.target.cancel();
+            let _ = machine.handle(HotkeyEvent::Cancel);
+            // Tell the worker before closing the capture: a Cancel queued
+            // while the audio channel is still alive lets the worker drop the
+            // session quietly instead of waking on Disconnected.
+            let _ = worker.send(WorkerCommand::Cancel {
+                session_id: live.session_id,
+            });
+            if let Some(capture) = capture.take() {
+                capture.stop();
+            }
+        }
+        if let Some(window) = window.as_mut() {
+            window.set_status(&format!("待命 · 按住 {} 说话", binding.canonical()), false);
+            if notice.stop(had_session, message) {
+                window.notify("听写已停止", message);
+            }
+        }
+    }
+
+    /// Idle settings reload for the dictation key (Python contract: 「修改在
+    /// 空闲时自动加载」). When `settings.toml` changed since the last check
+    /// and no session is live, re-read the binding and, if it differs from
+    /// the live one, restart the OS hook with it. Read/parse errors surface
+    /// as a bubble; the previous binding stays live either way.
+    fn reload_hotkey_binding_if_changed(
+        settings_path: &Path,
+        settings_mtime: &mut Option<SystemTime>,
+        current: &mut DictationBinding,
+        hook: &mut MouseHook,
+        events: &mut Receiver<HotkeyEvent>,
+        control_senders: &Arc<Mutex<Option<SyncSender<HotkeyEvent>>>>,
+        window: &mut NativeWindow,
+    ) {
+        let mtime = std::fs::metadata(settings_path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        if mtime.is_none() || mtime == *settings_mtime {
+            return;
+        }
+        *settings_mtime = mtime;
+        match read_hotkey_binding(settings_path) {
+            Ok(next) if next != *current => {
+                note(&ld_windows::diag::reload_line(
+                    &current.canonical(),
+                    &next.canonical(),
+                ));
+                *current = next;
+                hook.stop();
+                match DEBUG_LOG.with(|log| MouseHook::start_with(&next, log)) {
+                    Ok((restarted, receiver, control)) => {
+                        *hook = restarted;
+                        *events = receiver;
+                        // The control pipe must follow the restarted hook so
+                        // CLI triggers keep riding the live event channel.
+                        if let Ok(mut guard) = control_senders.lock() {
+                            *guard = Some(control);
+                        }
+                    }
+                    Err(error) => window.notify("听写键切换失败", &error),
+                }
+            }
+            Err(error) => window.notify("听写键配置错误", &error),
+            Ok(_) => {}
+        }
+    }
+
+    fn offer_preview(
+        live: &mut LiveSession,
+        formatted: &str,
+        is_final: bool,
+    ) -> Result<(), String> {
+        let previous = live.preview.visible().to_string();
+        let now = live.started_at.elapsed().as_secs_f64();
+        if let Some(next) = live.preview.offer(formatted, now, is_final) {
+            apply_preview(live, &previous, &next)?;
+        }
+        Ok(())
+    }
+
+    fn flush_due_preview(live: &mut LiveSession) -> Result<(), String> {
+        let previous = live.preview.visible().to_string();
+        let now = live.started_at.elapsed().as_secs_f64();
+        if let Some(next) = live.preview.flush(now) {
+            apply_preview(live, &previous, &next)?;
+        }
+        Ok(())
+    }
+
+    fn apply_preview(live: &mut LiveSession, previous: &str, next: &str) -> Result<(), String> {
+        ld_core::typing_delta(previous, next)
+            .map_err(|error| format!("{error}；已停止修改输入框"))?;
+        live.target.replace_own_text(live.session_id, next)
+    }
+
+    fn spawn_recognizer(
+        model_dir: PathBuf,
+        settings_path: PathBuf,
+        ui: mpsc::Sender<UiEvent>,
+    ) -> (mpsc::Sender<WorkerCommand>, JoinHandle<()>) {
+        let (commands, command_rx) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            note("diag worker thread started");
+            let profile = match load_runtime_profile(&settings_path) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    let _ = ui.send(UiEvent::Worker(WorkerEvent::StartupFailed(error)));
+                    return;
+                }
+            };
+            let model_dir_name = std::path::Path::new(&model_dir)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "n/a".into());
+            let engine = match XasrEngine::new(&EngineConfig {
+                model_dir,
+                threads: DEFAULT_THREADS,
+                hotwords_score: profile
+                    .engine_key()
+                    .map(|score| score as f32)
+                    .unwrap_or(DEFAULT_HOTWORD_SCORE),
+                bpe_vocab: None,
+            }) {
+                Ok(engine) => engine,
+                Err(error) => {
+                    let _ = ui.send(UiEvent::Worker(WorkerEvent::StartupFailed(
+                        error.to_string(),
+                    )));
+                    return;
+                }
+            };
+            let _ = ui.send(UiEvent::Worker(WorkerEvent::Ready));
+            recognizer_loop(engine, profile, command_rx, ui, model_dir_name);
+        });
+        (commands, thread)
+    }
+
+    fn recognizer_loop(
+        engine: XasrEngine,
+        profile: RuntimeProfile,
+        commands: Receiver<WorkerCommand>,
+        ui: mpsc::Sender<UiEvent>,
+        model_dir_name: String,
+    ) {
+        let mut active: Option<ActiveDecode<'_>> = None;
+        let mut deferred_command: Option<WorkerCommand> = None;
+        let mut edit_watch: Option<EditWatchRecord> = None;
+        let mut rolling_context = RollingContext::new();
+        let mut pending_final_acceptance = None;
+        loop {
+            if active.is_none() {
+                let command = match deferred_command.take() {
+                    Some(command) => Ok(command),
+                    None => commands.recv_timeout(WATCH_TICK),
+                };
+                let command = match command {
+                    Err(RecvTimeoutError::Timeout) => {
+                        check_edit_watch(&mut edit_watch, &profile);
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => Err(mpsc::RecvError),
+                    Ok(command) => Ok(command),
+                };
+                match command {
+                    Ok(WorkerCommand::Start {
+                        session_id,
+                        audio,
+                        input_rate,
+                        channels,
+                        context,
+                        process_name,
+                    }) => match MonoResampler::new(input_rate) {
+                        Ok(resampler) if channels > 0 => {
+                            let hotwords = profile.session_terms_for_app(&context, &process_name);
+                            let dictation = Dictation::new(engine.open(&hotwords));
+                            #[cfg(test)]
+                            let _ = ui.send(UiEvent::Worker(WorkerEvent::OpenedSession {
+                                session_id,
+                                hotwords: hotwords.clone(),
+                            }));
+                            note(&format!(
+                                "diag worker session start: queue_capacity={} input_rate={} channels={} hotwords={} model_dir_name={}",
+                                audio::AUDIO_QUEUE_CAPACITY,
+                                input_rate,
+                                channels,
+                                hotwords.len(),
+                                model_dir_name,
+                            ));
+                            let capture = if cfg!(debug_assertions) {
+                                match ld_core::wav_capture::capture_path_from(
+                                    std::env::var("LD_CAPTURE_WAV").ok().as_deref(),
+                                ) {
+                                    None => None,
+                                    Some(path) => {
+                                        match ld_core::wav_capture::WavCapture::create(&path) {
+                                            Ok(capture) => {
+                                                note(&format!(
+                                                    "diag capture wav: open path={}",
+                                                    path.display()
+                                                ));
+                                                Some(capture)
+                                            }
+                                            Err(message) => {
+                                                note_error(&format!(
+                                                    "diag capture wav: refused path={} ({message})",
+                                                    path.display()
+                                                ));
+                                                None
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            active = Some(ActiveDecode {
+                                session_id,
+                                dictation,
+                                audio,
+                                resampler,
+                                channels,
+                                pending: Vec::with_capacity(CHUNK_SAMPLES * 2),
+                                finalizing: false,
+                                process_name,
+                                consumed: 0,
+                                started_at: Instant::now(),
+                                capture,
+                            });
+                        }
+                        Ok(_) => {
+                            let _ = ui.send(UiEvent::Worker(WorkerEvent::Failed {
+                                session_id,
+                                message: "麦克风报告了无效声道数".into(),
+                            }));
+                        }
+                        Err(message) => {
+                            let _ = ui.send(UiEvent::Worker(WorkerEvent::Failed {
+                                session_id,
+                                message,
+                            }));
+                        }
+                    },
+                    Ok(WorkerCommand::EditWatchArmed {
+                        control,
+                        final_text,
+                        raw_text,
+                        utterance_id,
+                        app_id,
+                    }) => {
+                        arm_edit_watch(
+                            &mut edit_watch,
+                            control,
+                            final_text,
+                            raw_text,
+                            utterance_id,
+                            app_id,
+                        );
+                    }
+                    Ok(WorkerCommand::FinalAccepted {
+                        session_id,
+                        formatted,
+                    }) => {
+                        if pending_final_acceptance == Some(session_id) {
+                            rolling_context.push_final(&formatted);
+                            pending_final_acceptance = None;
+                        }
+                    }
+                    Ok(WorkerCommand::Cancel { session_id }) => {
+                        if pending_final_acceptance == Some(session_id) {
+                            pending_final_acceptance = None;
+                        }
+                    }
+                    Ok(WorkerCommand::Shutdown) | Err(_) => return,
+                    Ok(WorkerCommand::Finish { .. }) => {}
+                }
+                continue;
+            }
+
+            while let Ok(command) = commands.try_recv() {
+                match command {
+                    WorkerCommand::Cancel { session_id } => {
+                        if active
+                            .as_ref()
+                            .is_some_and(|item| item.session_id == session_id)
+                        {
+                            active = None;
+                        }
+                        if pending_final_acceptance == Some(session_id) {
+                            pending_final_acceptance = None;
+                        }
+                    }
+                    WorkerCommand::Finish { session_id } => {
+                        if let Some(item) = active.as_mut() {
+                            if item.session_id == session_id {
+                                item.finalizing = true;
+                            }
+                        }
+                    }
+                    WorkerCommand::Shutdown => return,
+                    WorkerCommand::EditWatchArmed {
+                        control,
+                        final_text,
+                        raw_text,
+                        utterance_id,
+                        app_id,
+                    } => {
+                        arm_edit_watch(
+                            &mut edit_watch,
+                            control,
+                            final_text,
+                            raw_text,
+                            utterance_id,
+                            app_id,
+                        );
+                    }
+                    start @ WorkerCommand::Start { .. } => {
+                        deferred_command = Some(start);
+                        break;
+                    }
+                    acceptance @ WorkerCommand::FinalAccepted { .. } => {
+                        deferred_command = Some(acceptance);
+                        break;
+                    }
+                }
+            }
+
+            if active.is_none() {
+                continue;
+            }
+
+            let Some(item) = active.as_mut() else {
+                continue;
+            };
+            let packet = if item.finalizing {
+                match item.audio.try_recv() {
+                    Ok(packet) => Some(packet),
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
+                }
+            } else {
+                match item.audio.recv_timeout(Duration::from_millis(20)) {
+                    Ok(packet) => {
+                        // Bounded consumption progress: the first packet
+                        // proves the decoder sees audio; every 64 packets
+                        // proves it keeps up. No transcript or audio content
+                        // in these lines.
+                        if item.consumed == 0 {
+                            note(&format!(
+                                "diag worker first packet: samples={} channels={}",
+                                packet.0.len(),
+                                item.channels
+                            ));
+                        }
+                        item.consumed += 1;
+                        if item.consumed % 64 == 0 {
+                            note(&format!(
+                                "diag worker progress: packets={} elapsed_ms={}",
+                                item.consumed,
+                                item.started_at.elapsed().as_millis(),
+                            ));
+                        }
+                        Some(packet)
+                    }
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        // Controlled-finish race: the main thread closes the
+                        // capture before the queued Finish reaches this
+                        // thread. Drain buffered audio and honour the pending
+                        // command within a bounded grace window; only a
+                        // genuinely missing command stays a loud failure
+                        // (ld_windows::finish_flow).
+                        match handle_stream_disconnect(
+                            item,
+                            &commands,
+                            &ui,
+                            &profile,
+                            &rolling_context,
+                        ) {
+                            DisconnectOutcome::Closed => active = None,
+                            DisconnectOutcome::Accepted(session_id) => {
+                                pending_final_acceptance = Some(session_id);
+                                active = None;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            };
+
+            if let Some(packet) = packet {
+                let result = feed_packet(item, packet, &profile, &rolling_context, &ui);
+                if let Err(message) = result {
+                    let session_id = item.session_id;
+                    let _ = ui.send(UiEvent::Worker(WorkerEvent::Failed {
+                        session_id,
+                        message,
+                    }));
+                    active = None;
+                }
+            } else if item.finalizing {
+                let session_id = item.session_id;
+                let outcome = finish_decode(item, &profile, &rolling_context);
+                match outcome {
+                    Ok((raw_text, text)) => {
+                        #[cfg(not(test))]
+                        let _ = &raw_text;
+                        if ui
+                            .send(UiEvent::Worker(WorkerEvent::Finalized {
+                                session_id,
+                                text,
+                                #[cfg(test)]
+                                raw_text,
+                            }))
+                            .is_ok()
+                        {
+                            pending_final_acceptance = Some(session_id);
+                        }
+                    }
+                    Err(message) => {
+                        let _ = ui.send(UiEvent::Worker(WorkerEvent::Failed {
+                            session_id,
+                            message,
+                        }));
+                    }
+                }
+                active = None;
+            }
+        }
+    }
+
+    enum DisconnectOutcome {
+        Closed,
+        Accepted(u64),
+    }
+
+    /// Handles a capture-stream disconnect inside the recognizer: drains
+    /// buffered audio, then resolves a queued Finish/Cancel within a bounded
+    /// grace window so a controlled stop finalises as normal EOF instead of a
+    /// generic failure, while a genuinely broken stream stays loud.
+    fn handle_stream_disconnect(
+        item: &mut ActiveDecode<'_>,
+        commands: &mpsc::Receiver<WorkerCommand>,
+        ui: &mpsc::Sender<UiEvent>,
+        profile: &RuntimeProfile,
+        rolling_context: &RollingContext,
+    ) -> DisconnectOutcome {
+        let session_id = item.session_id;
+        // Drain buffered audio first: a controlled finish may close the
+        // sender while undecoded packets are still queued.
+        while let Ok(packet) = item.audio.try_recv() {
+            if let Err(message) = feed_packet(item, packet, profile, rolling_context, ui) {
+                note(&format!("diag worker drain failed: {message}"));
+                let _ = ui.send(UiEvent::Worker(WorkerEvent::Failed {
+                    session_id,
+                    message,
+                }));
+                return DisconnectOutcome::Closed;
+            }
+        }
+        let deadline = Instant::now() + ld_windows::finish_flow::DISCONNECT_FINISH_GRACE;
+        loop {
+            let pending = match commands.try_recv() {
+                Ok(WorkerCommand::Finish { session_id: queued }) => {
+                    ld_windows::finish_flow::PendingCommand::Finish(queued)
+                }
+                Ok(WorkerCommand::Cancel { session_id: queued }) => {
+                    ld_windows::finish_flow::PendingCommand::Cancel(queued)
+                }
+                Ok(_) => ld_windows::finish_flow::PendingCommand::Other,
+                Err(_) => ld_windows::finish_flow::PendingCommand::None,
+            };
+            match ld_windows::finish_flow::resolve_pending(
+                pending,
+                session_id,
+                Instant::now() >= deadline,
+            ) {
+                ld_windows::finish_flow::DisconnectResolution::FinalizeNow => {
+                    note(&format!(
+                        "diag worker disconnect resolved as finish: session {session_id}"
+                    ));
+                    match finish_decode(item, profile, rolling_context) {
+                        Ok((raw_text, text)) => {
+                            #[cfg(not(test))]
+                            let _ = &raw_text;
+                            let _ = ui.send(UiEvent::Worker(WorkerEvent::Finalized {
+                                session_id,
+                                text,
+                                #[cfg(test)]
+                                raw_text,
+                            }));
+                            return DisconnectOutcome::Accepted(session_id);
+                        }
+                        Err(message) => {
+                            let _ = ui.send(UiEvent::Worker(WorkerEvent::Failed {
+                                session_id,
+                                message,
+                            }));
+                            return DisconnectOutcome::Closed;
+                        }
+                    }
+                }
+                ld_windows::finish_flow::DisconnectResolution::CancelSilently => {
+                    note(&format!(
+                        "diag worker disconnect resolved as cancel: session {session_id}"
+                    ));
+                    return DisconnectOutcome::Closed;
+                }
+                ld_windows::finish_flow::DisconnectResolution::LoudFailure => {
+                    note(&format!(
+                        "diag worker disconnect without finish: session {session_id}"
+                    ));
+                    let _ = ui.send(UiEvent::Worker(WorkerEvent::Failed {
+                        session_id,
+                        message: "麦克风音频流意外断开".into(),
+                    }));
+                    return DisconnectOutcome::Closed;
+                }
+                ld_windows::finish_flow::DisconnectResolution::WaitMore => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    fn feed_packet(
+        active: &mut ActiveDecode<'_>,
+        packet: CapturePacket,
+        profile: &RuntimeProfile,
+        rolling_context: &RollingContext,
+        ui: &mpsc::Sender<UiEvent>,
+    ) -> Result<(), String> {
+        if packet.0.len() % active.channels != 0 {
+            return Err("WASAPI 返回了不完整的交错音频帧".into());
+        }
+        let resampled = active.resampler.push(&packet.0, active.channels);
+        if let Some(capture) = active.capture.as_mut() {
+            if let Err(error) = capture.push_samples(&resampled) {
+                note_error(&format!("diag capture wav: write error {error}"));
+                active.capture = None;
+            }
+        }
+        active.pending.extend(resampled);
+        while let Some(block) = take_full_chunk(&mut active.pending) {
+            if let Some(update) = active
+                .dictation
+                .feed(&block)
+                .map_err(|error| error.to_string())?
+            {
+                let raw_text = update.text;
+                let scene_hint = scene_hint_for(false, Some(&active.process_name));
+                let (text, _) = finalize_text(
+                    profile,
+                    &raw_text,
+                    false,
+                    None,
+                    None,
+                    rolling_context.as_slice(),
+                    &scene_hint,
+                );
+                let _ = ui.send(UiEvent::Worker(WorkerEvent::Partial {
+                    session_id: active.session_id,
+                    text,
+                    #[cfg(test)]
+                    raw_text,
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_decode(
+        active: &mut ActiveDecode<'_>,
+        profile: &RuntimeProfile,
+        rolling_context: &RollingContext,
+    ) -> Result<(String, String), String> {
+        if !active.pending.is_empty() {
+            let tail = take_tail(&mut active.pending);
+            active
+                .dictation
+                .feed(&tail)
+                .map_err(|error| error.to_string())?;
+        }
+        let raw_text = active
+            .dictation
+            .finish()
+            .map(|transcript| transcript.text)
+            .map_err(|error| error.to_string())?;
+        let scene_hint = scene_hint_for(true, Some(&active.process_name));
+        let (formatted, _) = finalize_text(
+            profile,
+            &raw_text,
+            true,
+            None,
+            None,
+            rolling_context.as_slice(),
+            &scene_hint,
+        );
+        Ok((raw_text, formatted))
+    }
+
+    fn take_full_chunk(pending: &mut Vec<i16>) -> Option<Vec<i16>> {
+        (pending.len() >= CHUNK_SAMPLES).then(|| pending.drain(..CHUNK_SAMPLES).collect())
+    }
+
+    fn take_tail(pending: &mut Vec<i16>) -> Vec<i16> {
+        std::mem::take(pending)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::process::Command;
+
+        #[test]
+        fn action_names_label_every_machine_outcome_for_the_log() {
+            use ld_core::hotkey::HotkeyAction;
+            assert_eq!(
+                action_name(Some(HotkeyAction::Start { session_id: 1 })),
+                "Start"
+            );
+            assert_eq!(
+                action_name(Some(HotkeyAction::Finish { session_id: 2 })),
+                "Finish"
+            );
+            assert_eq!(action_name(None), "None");
+        }
+
+        #[test]
+        fn note_emits_and_files_a_line_without_panicking() {
+            note("diag test line");
+            note_error("diag test error line");
+        }
+
+        #[test]
+        fn disconnected_asr_worker_cancels_finalizing_session_and_returns_to_idle() {
+            let mut machine = HoldHotkeyMachine::new();
+            let (worker, receiver) = mpsc::channel();
+            drop(receiver);
+            assert_eq!(
+                machine.handle(HotkeyEvent::TriggerDown),
+                Some(HotkeyAction::Start { session_id: 1 })
+            );
+            assert_eq!(
+                machine.handle(HotkeyEvent::TriggerUp),
+                Some(HotkeyAction::Finish { session_id: 1 })
+            );
+
+            let failure = request_finish(&mut machine, &worker, 1).unwrap_err();
+            assert_eq!(failure.cancelled_session_id, Some(1));
+            assert_eq!(failure.message_for(1), "识别线程已退出；当前听写已取消");
+            assert_eq!(
+                machine.handle(HotkeyEvent::TriggerDown),
+                Some(HotkeyAction::Start { session_id: 2 })
+            );
+        }
+
+        #[test]
+        fn repeated_settings_clicks_are_coalesced_while_launch_is_pending() {
+            let mut gate = SettingsLaunchGate::default();
+            assert!(gate.begin());
+            assert!(!gate.begin());
+            gate.finish();
+            assert!(gate.begin());
+        }
+
+        #[test]
+        fn running_settings_process_is_reused_without_waiting() {
+            let child = Command::new("cmd.exe")
+                .args(["/C", "ping -n 15 127.0.0.1 > nul"])
+                .spawn()
+                .expect("start isolated long-running test child");
+            let mut settings_process = Some(child);
+            let settings_path = PathBuf::from("C:\\LocalDictation\\settings.toml");
+
+            let result = launch_settings_or_reuse(&mut settings_process, &settings_path);
+            let still_running = settings_process
+                .as_mut()
+                .and_then(|process| process.try_wait().ok())
+                .is_some_and(|status| status.is_none());
+            if let Some(process) = settings_process.as_mut() {
+                let _ = process.kill();
+                let _ = process.wait();
+            }
+
+            assert!(result.is_ok());
+            assert!(
+                still_running,
+                "launcher must not wait for the child to exit"
+            );
+        }
+
+        #[test]
+        #[ignore = "requires an interactive Windows desktop; SendInput is denied in SSH sessions"]
+        fn installed_mouse_hook_intercepts_native_mouse5_down_and_up() {
+            let (mut hook, events) = MouseHook::start().expect("Windows MOUSE5 hook starts");
+            win32::inject_test_mouse5(true).expect("Windows accepts injected MOUSE5 down");
+            assert_eq!(
+                events.recv_timeout(Duration::from_secs(2)),
+                Ok(HotkeyEvent::TriggerDown)
+            );
+            win32::inject_test_mouse5(false).expect("Windows accepts injected MOUSE5 up");
+            assert_eq!(
+                events.recv_timeout(Duration::from_secs(2)),
+                Ok(HotkeyEvent::TriggerUp)
+            );
+            assert!(hook.take_failure().is_none());
+            hook.stop();
+        }
+
+        #[test]
+        fn pcm40ms_chunks_preserve_samples_across_capture_packets() {
+            let mut pending: Vec<i16> = (0..400).map(|sample| sample as i16).collect();
+            assert!(take_full_chunk(&mut pending).is_none());
+            pending.extend((400..800).map(|sample| sample as i16));
+            assert_eq!(take_full_chunk(&mut pending), Some((0..640).collect()));
+            assert_eq!(pending, (640..800).collect::<Vec<_>>());
+
+            pending.extend((800..1300).map(|sample| sample as i16));
+            assert_eq!(take_full_chunk(&mut pending), Some((640..1280).collect()));
+            assert_eq!(take_tail(&mut pending), (1280..1300).collect::<Vec<_>>());
+            assert!(pending.is_empty());
+        }
+
+        #[test]
+        fn runtime_settings_toml_reads_profile_fields_and_manual_corrections() {
+            let directory = isolated_runtime_dir("settings");
+            let settings_path = directory.join("settings.toml");
+            std::fs::write(
+                &settings_path,
+                r#"
+join_letters = "always"
+letter_words = ["KVM", "X-ASR"]
+join_spaced_uppercase = true
+number_style = "arabic"
+final_punctuation = false
+context_hotwords = true
+context_terms = ["LocalDictation"]
+hotwords = ["Configured Term"]
+letter_hotwords = false
+learning_enabled = true
+hotword_score = 2.25
+
+[corrections]
+"asr error" = "ASR"
+"wrong name" = "correct name"
+"#,
+            )
+            .unwrap();
+
+            let (settings, corrections) = read_runtime_settings(&settings_path).unwrap();
+            assert_eq!(settings.join_letters, ld_core::LetterMode::Always);
+            assert_eq!(
+                settings.letter_words,
+                vec!["KVM".to_string(), "X-ASR".to_string()]
+            );
+            assert!(settings.join_spaced_uppercase);
+            assert_eq!(settings.number_style, "arabic");
+            assert!(!settings.final_punctuation);
+            assert!(settings.context_hotwords);
+            assert_eq!(settings.context_terms, vec!["LocalDictation".to_string()]);
+            assert_eq!(settings.hotwords, vec!["Configured Term".to_string()]);
+            assert!(!settings.letter_hotwords);
+            assert!(settings.learning_enabled);
+            assert_eq!(settings.hotword_score, 2.25);
+            assert_eq!(
+                corrections,
+                vec![
+                    ("asr error".into(), "ASR".into()),
+                    ("wrong name".into(), "correct name".into()),
+                ]
+            );
+            let profile = load_runtime_profile(&settings_path).unwrap();
+            assert_eq!(profile.format("asr error", false, None), "ASR");
+            assert!(profile
+                .session_terms_for_app("Configured Term", "notepad.exe")
+                .contains(&"Configured Term".to_string()));
+            assert_eq!(
+                ld_core::lexicon_path(&settings_path),
+                directory.join("settings.lexicon.sqlite3")
+            );
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        #[test]
+        fn absent_settings_toml_uses_runtime_defaults_without_creating_files() {
+            let directory = isolated_runtime_dir("defaults");
+            let settings_path = directory.join("settings.toml");
+            let (settings, corrections) = read_runtime_settings(&settings_path).unwrap();
+            assert_eq!(settings.join_letters, ld_core::LetterMode::Known);
+            assert_eq!(settings.number_style, "math");
+            assert!(settings.final_punctuation);
+            assert!(settings.learning_enabled);
+            assert!(settings.hotwords.is_empty());
+            assert!(corrections.is_empty());
+            assert!(!settings_path.exists());
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        #[test]
+        fn real_model_worker_streams_partial_and_final_through_runtime_profile() {
+            let Ok(model_dir) = std::env::var("LD_MODEL_DIR") else {
+                return;
+            };
+            let model_dir = PathBuf::from(model_dir);
+            let wav_path = model_dir.join("test_wavs").join("0.wav");
+            if !wav_path.is_file() {
+                return;
+            }
+            let wav = ld_core::load_wav(&wav_path).expect("P2 test WAV is valid");
+            let directory = isolated_runtime_dir("real-model");
+            let settings_path = directory.join("settings.toml");
+            std::fs::write(
+                &settings_path,
+                "context_hotwords = true\ncontext_terms = [\"local dictation\"]\nhotwords = [\"configured hotword\"]\nletter_hotwords = false\n",
+            )
+            .unwrap();
+            let expected_profile = load_runtime_profile(&settings_path).expect("runtime profile");
+            let (ui_tx, ui_rx) = mpsc::channel();
+            let (commands, worker) = spawn_recognizer(model_dir, settings_path.clone(), ui_tx);
+
+            let context = "current local dictation project".to_string();
+            let process_name = "code.exe".to_string();
+            let expected_hotwords = expected_profile.session_terms_for_app(&context, &process_name);
+            let result = (|| -> Result<(Vec<String>, usize, String, String), String> {
+                match ui_rx.recv_timeout(Duration::from_secs(60)) {
+                    Ok(UiEvent::Worker(WorkerEvent::Ready)) => {}
+                    Ok(UiEvent::Worker(WorkerEvent::StartupFailed(error))) => return Err(error),
+                    Ok(_) => return Err("unexpected event before recognizer ready".into()),
+                    Err(error) => return Err(format!("recognizer startup timed out: {error}")),
+                }
+
+                let (audio_tx, audio_rx) = mpsc::channel();
+                commands
+                    .send(WorkerCommand::Start {
+                        session_id: 77,
+                        audio: audio_rx,
+                        input_rate: 16_000,
+                        channels: 1,
+                        context: context.clone(),
+                        process_name: process_name.clone(),
+                    })
+                    .map_err(|error| format!("cannot start test ASR session: {error}"))?;
+                for samples in wav.samples.chunks(733) {
+                    let packet = samples
+                        .iter()
+                        .map(|sample| *sample as f32 / 32768.0)
+                        .collect();
+                    audio_tx
+                        .send(CapturePacket(packet))
+                        .map_err(|error| format!("cannot send test audio: {error}"))?;
+                }
+                drop(audio_tx);
+                commands
+                    .send(WorkerCommand::Finish { session_id: 77 })
+                    .map_err(|error| format!("cannot finish test ASR session: {error}"))?;
+
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let mut opened_hotwords = None;
+                let mut partial_count = 0;
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err("recognizer final event timed out".into());
+                    }
+                    match ui_rx.recv_timeout(remaining) {
+                        Ok(UiEvent::Worker(WorkerEvent::OpenedSession {
+                            session_id,
+                            hotwords,
+                        })) if session_id == 77 => {
+                            opened_hotwords = Some(hotwords);
+                        }
+                        Ok(UiEvent::Worker(WorkerEvent::Partial {
+                            session_id,
+                            text,
+                            raw_text,
+                        })) if session_id == 77 => {
+                            let scene_hint = scene_hint_for(false, Some(&process_name));
+                            let (expected, _) = finalize_text(
+                                &expected_profile,
+                                &raw_text,
+                                false,
+                                None,
+                                None,
+                                &[],
+                                &scene_hint,
+                            );
+                            assert_eq!(text, expected, "partial uses RuntimeProfile formatting");
+                            if !text.is_empty() {
+                                partial_count += 1;
+                            }
+                        }
+                        Ok(UiEvent::Worker(WorkerEvent::Finalized {
+                            session_id,
+                            text,
+                            raw_text,
+                        })) if session_id == 77 => {
+                            let scene_hint = scene_hint_for(true, Some(&process_name));
+                            let (expected, _) = finalize_text(
+                                &expected_profile,
+                                &raw_text,
+                                true,
+                                None,
+                                None,
+                                &[],
+                                &scene_hint,
+                            );
+                            assert_eq!(text, expected, "final uses RuntimeProfile formatting");
+                            return Ok((
+                                opened_hotwords.unwrap_or_default(),
+                                partial_count,
+                                raw_text,
+                                text,
+                            ));
+                        }
+                        Ok(UiEvent::Worker(WorkerEvent::Failed {
+                            session_id: 77,
+                            message,
+                        })) => return Err(message),
+                        Ok(_) => {}
+                        Err(error) => {
+                            return Err(format!("recognizer final event timed out: {error}"));
+                        }
+                    }
+                }
+            })();
+
+            let _ = commands.send(WorkerCommand::Shutdown);
+            assert!(worker.join().is_ok(), "recognizer thread panicked");
+            let (opened_hotwords, partial_count, raw_text, final_text) =
+                result.expect("P2 worker streaming succeeds");
+            assert_eq!(opened_hotwords, expected_hotwords);
+            assert!(partial_count > 0, "speech clip should produce partial text");
+            assert!(!raw_text.is_empty(), "raw final should be nonempty");
+            assert!(
+                !final_text.is_empty(),
+                "speech clip should produce final text"
+            );
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        fn isolated_runtime_dir(name: &str) -> PathBuf {
+            let directory = std::env::temp_dir().join(format!(
+                "localdictation-runtime-{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&directory).expect("create isolated runtime test directory");
+            directory
+        }
+    }
+}
+
+#[cfg(windows)]
+fn main() {
+    if let Err(error) = app::main() {
+        eprintln!("ld-windows: {error}");
+        std::process::exit(2);
+    }
+}

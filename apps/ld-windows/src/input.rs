@@ -1,0 +1,606 @@
+use std::ffi::c_void;
+use std::time::Instant;
+
+use ld_core::{CommitDecision, CommitDenial, CommitGuard, FocusState, TargetSnapshot};
+
+use crate::win32;
+
+const MAX_SAFE_EDIT_UNITS: usize = u16::MAX as usize - 1;
+const ES_PASSWORD: u32 = 0x20;
+const ES_READONLY: u32 = 0x800;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusTarget {
+    pub active: isize,
+    pub focus: isize,
+}
+
+/// gate18+ edit-watch helpers: expose the committed target's identifiers and
+/// a document read the idle worker tick can use without owning a session.
+impl SafeEditTarget {
+    pub fn target_ids(&self) -> (isize, isize) {
+        (self.target.active, self.target.focus)
+    }
+}
+
+/// Read the whole current document of `control` with the bounded transport
+/// retry; used by the post-voice-edit learning watch.
+pub fn read_document(control: isize) -> Result<Vec<u16>, String> {
+    snapshot_bounded(control).map(|(text, _start, _end)| text)
+}
+
+pub struct SafeEditTarget {
+    target: FocusTarget,
+    guard: CommitGuard,
+    document_version: u64,
+    document_drifted: bool,
+    initial: Vec<u16>,
+    prefix_len: usize,
+    initial_selection_end: usize,
+    suffix: Vec<u16>,
+    previous: Vec<u16>,
+    has_written: bool,
+}
+
+impl SafeEditTarget {
+    pub fn open(session_id: u64) -> Result<Self, String> {
+        let target = focused_target().ok_or_else(|| "先把光标放到标准输入框中".to_string())?;
+        if target.active != win32::foreground_window() {
+            return Err("当前前台窗口无法确认，已停止听写".into());
+        }
+        let class = win32::window_class(target.focus)?;
+        let style = win32::window_style(target.focus);
+        let (initial, start, end) = with_readable_edit_snapshot(&class, style, || {
+            if win32::ime_composition_active(target.focus)? {
+                return Err("请先完成输入法组合或候选选择，再开始听写".into());
+            }
+            snapshot(target.focus)
+        })?;
+
+        Self::from_initial_snapshot(session_id, target, style, initial, start, end)
+    }
+
+    fn from_initial_snapshot(
+        session_id: u64,
+        target: FocusTarget,
+        style: u32,
+        initial: Vec<u16>,
+        start: usize,
+        end: usize,
+    ) -> Result<Self, String> {
+        if start > end || end > initial.len() {
+            return Err("无法核对目标输入框的选区".into());
+        }
+        let document_version = 0;
+        let guard = CommitGuard::arm(
+            session_id,
+            TargetSnapshot {
+                window: target.active,
+                control: target.focus,
+                editable: style & ES_READONLY == 0,
+                password: style & ES_PASSWORD != 0,
+            },
+            document_version,
+        );
+        let initial_focus = FocusState {
+            window: target.active,
+            control: target.focus,
+            document_version,
+        };
+        if let CommitDecision::Denied(reason) = guard.allow_commit(session_id, &initial_focus) {
+            return Err(denial_message(reason).into());
+        }
+        let suffix = initial[end..].to_vec();
+        Ok(Self {
+            target,
+            guard,
+            document_version,
+            document_drifted: false,
+            prefix_len: start,
+            initial_selection_end: end,
+            suffix,
+            initial,
+            previous: Vec::new(),
+            has_written: false,
+        })
+    }
+
+    pub fn matches(&mut self, session_id: u64) -> Result<bool, String> {
+        self.check_guard(session_id)?;
+        if win32::ime_composition_active(self.target.focus)? {
+            return Err("输入法正处于组合或候选状态；已停止上屏".into());
+        }
+        let (text, start, end) = snapshot_bounded(self.target.focus)?;
+        self.note_document_drift(&text);
+        self.check_guard(session_id)?;
+        Ok(self.snapshot_matches_current(&text, start, end))
+    }
+
+    /// Return the text surrounding the initial selection, but only after the
+    /// standard Edit target still matches the captured focus/document state.
+    /// This mirrors Python's bounded nearby context without reading beyond
+    /// the already validated snapshot.
+    pub fn verified_nearby_context(&mut self, session_id: u64) -> Result<String, String> {
+        if !self.matches(session_id)? {
+            return Err("输入焦点或目标文字发生变化；无法安全读取上下文".into());
+        }
+        nearby_context_from_snapshot(&self.initial, self.prefix_len, self.initial_selection_end)
+    }
+
+    pub fn cancel(&mut self) {
+        self.guard.cancel();
+    }
+
+    pub fn active_window(&self) -> isize {
+        self.target.active
+    }
+
+    /// Replace only the text last inserted by this session after exact text,
+    /// focus, document and caret checks. An initial selection is replaced on
+    /// the first write; later writes replace only this session's preview.
+    pub fn replace_own_text(&mut self, session_id: u64, replacement: &str) -> Result<(), String> {
+        if !self.matches(session_id)? {
+            return Err("输入焦点、文字或光标已变化，已停止上屏".into());
+        }
+        if win32::modifier_key_down() {
+            return Err("检测到 Shift/Ctrl/Alt/Win 组合键，已停止上屏".into());
+        }
+        if replacement
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+        {
+            return Err("识别文本包含当前输入切片不安全的控制字符".into());
+        }
+        if replacement.encode_utf16().count() > 4096 {
+            return Err("本次识别文本过长，已停止上屏".into());
+        }
+        if replacement.is_empty() && !self.has_written {
+            // Python's suffix-only delta emits no input for an empty first
+            // result, so leave any original selection untouched.
+            return Ok(());
+        }
+
+        let expected_before = self.expected_before();
+        let expected_version = self.document_version;
+        let (selection_start, selection_end) = self.replacement_range();
+        win32::set_selection(self.target.focus, selection_start, selection_end)?;
+        let (selected_text, observed_start, observed_end) = snapshot_bounded(self.target.focus)?;
+        self.note_document_drift(&selected_text);
+        if selected_text != expected_before
+            || observed_start != selection_start
+            || observed_end != selection_end
+        {
+            return Err("无法再次核对听写文字的选区，已停止上屏".into());
+        }
+        self.check_guard(session_id)?;
+        if win32::modifier_key_down() {
+            return Err("输入焦点或修饰键状态已变化，已停止上屏".into());
+        }
+        if win32::ime_composition_active(self.target.focus)? {
+            return Err("输入法正处于组合或候选状态；已停止上屏".into());
+        }
+
+        // Re-read text, selection and focus immediately before injecting.
+        // This narrows the unavoidable cross-process time-of-check race.
+        let (pre_send_text, pre_send_start, pre_send_end) = snapshot_bounded(self.target.focus)?;
+        self.note_document_drift(&pre_send_text);
+        if pre_send_text != expected_before
+            || pre_send_start != selection_start
+            || pre_send_end != selection_end
+        {
+            return Err("输入框在写入前发生变化；已停止上屏".into());
+        }
+        self.check_guard(session_id)?;
+        if win32::modifier_key_down() {
+            return Err("检测到 Shift/Ctrl/Alt/Win 组合键，已停止上屏".into());
+        }
+        if win32::ime_composition_active(self.target.focus)? {
+            return Err("输入法正处于组合或候选状态；已停止上屏".into());
+        }
+
+        let next: Vec<u16> = replacement.encode_utf16().collect();
+        let expected_after = self.expected_document(&next);
+        let expected_caret = self.prefix_len + next.len();
+        win32::send_unicode_replacement(selection_start != selection_end, &next)
+            .map_err(|error| {
+                if error == win32::INPUT_REJECTED {
+                    "Windows 未接受输入。SendInput 不会绕过 UIPI；如果目标程序以管理员权限运行，请从托盘选择“以管理员身份重新启动”后再试。".to_string()
+                } else {
+                    error
+                }
+            })?;
+        if focused_target() != Some(self.target) || win32::foreground_window() != self.target.active
+        {
+            return Err("输入焦点在写入期间变化；已停止后续上屏，请检查刚才文字".into());
+        }
+
+        // The target thread dispatches the synthetic keystrokes after our
+        // SendInput returns; an immediate cross-process read can still
+        // observe the pre-send document (gate14: first commit cancelled on a
+        // stale read with only the first character on screen). Retry the
+        // verification read inside a bounded window before declaring a true
+        // mismatch; a genuine difference still fails loudly.
+        let deadline = Instant::now() + ld_core::readback::READBACK_RETRY_DEADLINE;
+        let mut observed = snapshot_bounded(self.target.focus)?;
+        let (observed_text, _observed_start, _observed_end) = loop {
+            let matches = observed.0 == expected_after
+                && observed.1 == expected_caret
+                && observed.2 == expected_caret;
+            match ld_core::readback::readback_verdict(matches, Instant::now() >= deadline) {
+                ld_core::readback::ReadbackVerdict::Match => break observed,
+                ld_core::readback::ReadbackVerdict::Mismatch => {
+                    return Err(
+                        "Windows 输入结果与预期不一致；已停止后续上屏，请检查当前文字".into(),
+                    )
+                }
+                ld_core::readback::ReadbackVerdict::Retry => {
+                    std::thread::sleep(ld_core::readback::READBACK_RETRY_INTERVAL);
+                    observed = snapshot_bounded(self.target.focus)?;
+                }
+            }
+        };
+        let observed_version = if observed_text == expected_before {
+            expected_version
+        } else {
+            expected_version
+                .checked_add(1)
+                .ok_or_else(|| "目标文档版本计数已耗尽；已停止上屏".to_string())?
+        };
+        self.guard
+            .confirm_own_write(expected_version, observed_version)
+            .map_err(|reason| denial_message(reason).to_string())?;
+        self.previous = next;
+        self.document_version = observed_version;
+        self.document_drifted = false;
+        self.has_written = true;
+        if !self.matches(session_id)? {
+            return Err("Windows 输入结果与预期不一致；已停止后续上屏，请检查当前文字".into());
+        }
+        Ok(())
+    }
+
+    fn expected_document(&self, previous: &[u16]) -> Vec<u16> {
+        let mut expected = self.initial[..self.prefix_len].to_vec();
+        expected.extend_from_slice(previous);
+        expected.extend_from_slice(&self.suffix);
+        expected
+    }
+
+    fn expected_before(&self) -> Vec<u16> {
+        if self.has_written {
+            self.expected_document(&self.previous)
+        } else {
+            self.initial.clone()
+        }
+    }
+
+    fn replacement_range(&self) -> (usize, usize) {
+        if self.has_written {
+            (self.prefix_len, self.prefix_len + self.previous.len())
+        } else {
+            (self.prefix_len, self.initial_selection_end)
+        }
+    }
+
+    fn snapshot_matches_current(&self, text: &[u16], start: usize, end: usize) -> bool {
+        if self.has_written {
+            let caret = self.prefix_len + self.previous.len();
+            text == self.expected_document(&self.previous) && start == caret && end == caret
+        } else {
+            text == self.initial && start == self.prefix_len && end == self.initial_selection_end
+        }
+    }
+
+    fn note_document_drift(&mut self, observed: &[u16]) {
+        if !self.document_drifted && observed != self.expected_before() {
+            if let Some(version) = self.document_version.checked_add(1) {
+                self.document_version = version;
+            } else {
+                self.guard.cancel();
+            }
+            self.document_drifted = true;
+        }
+    }
+
+    fn check_guard(&self, session_id: u64) -> Result<(), String> {
+        let current_target = focused_target();
+        let current = FocusState {
+            window: current_target.map_or(0, |target| target.active),
+            control: current_target.map_or(0, |target| target.focus),
+            document_version: self.document_version,
+        };
+        match self.guard.allow_commit(session_id, &current) {
+            CommitDecision::Denied(reason) => Err(denial_message(reason).into()),
+            CommitDecision::Allow if win32::foreground_window() == self.target.active => Ok(()),
+            CommitDecision::Allow => Err("当前前台窗口已变化；已停止上屏".into()),
+        }
+    }
+}
+
+fn denial_message(reason: CommitDenial) -> &'static str {
+    match reason {
+        CommitDenial::LateSession => "已丢弃过期听写结果",
+        CommitDenial::Cancelled => "听写已取消；不再写入文字",
+        CommitDenial::UnknownTarget => "无法确认目标输入框；已停止上屏",
+        CommitDenial::WindowChanged | CommitDenial::ControlChanged => {
+            "输入焦点或目标控件已变化；已停止上屏"
+        }
+        CommitDenial::DocumentVersionChanged => "目标文字已被修改；已停止上屏",
+        CommitDenial::NotEditable => "当前输入框是只读的",
+        CommitDenial::PasswordField => "密码框不会读取选区或写入听写",
+    }
+}
+
+fn with_readable_edit_snapshot<T>(
+    class: &str,
+    style: u32,
+    read: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    if let Some(rejection) = ld_core::selection::edit_class_rejection(class) {
+        return Err(rejection);
+    }
+    if style & ES_PASSWORD != 0 {
+        return Err("密码框不会读取选区或写入听写".into());
+    }
+    if style & ES_READONLY != 0 {
+        return Err("当前输入框是只读的".into());
+    }
+    read()
+}
+
+fn nearby_context_from_snapshot(
+    initial: &[u16],
+    selection_start: usize,
+    selection_end: usize,
+) -> Result<String, String> {
+    if selection_start > selection_end || selection_end > initial.len() {
+        return Err("无法核对目标输入框的选区".into());
+    }
+    let left_start = selection_start.saturating_sub(1536);
+    let right_end = selection_end.saturating_add(512).min(initial.len());
+    let left = String::from_utf16_lossy(&initial[left_start..selection_start]);
+    let right = String::from_utf16_lossy(&initial[selection_end..right_end]);
+    Ok(format!("{left}{right}"))
+}
+
+pub fn focused_target() -> Option<FocusTarget> {
+    let (active, focus) = win32::gui_thread_focus()?;
+    if active == 0 || focus == 0 {
+        return None;
+    }
+    Some(FocusTarget { active, focus })
+}
+
+/// gate18: snapshot with a bounded transport retry. A single 75 ms miss must
+/// not cancel the session; a genuine hang stays loud once the window expires.
+fn snapshot_bounded(hwnd: isize) -> Result<(Vec<u16>, usize, usize), String> {
+    let deadline = Instant::now() + ld_core::readback::READBACK_RETRY_DEADLINE;
+    loop {
+        match snapshot(hwnd) {
+            Ok(observed) => return Ok(observed),
+            Err(error) => {
+                match ld_core::readback::transport_verdict(true, Instant::now() >= deadline) {
+                    ld_core::readback::TransportVerdict::Retry => {
+                        crate::app::note(&format!("diag readback transport retry: {error}"));
+                        std::thread::sleep(ld_core::readback::READBACK_RETRY_INTERVAL);
+                    }
+                    ld_core::readback::TransportVerdict::Exhausted => {
+                        return Err(format!(
+                            "目标输入框在 {} ms 内未响应 Windows 消息：{error}",
+                            ld_core::readback::READBACK_RETRY_DEADLINE.as_millis()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn snapshot(hwnd: isize) -> Result<(Vec<u16>, usize, usize), String> {
+    let length = win32::send_message(hwnd, 0x000E, 0, 0)? as usize; // WM_GETTEXTLENGTH
+    if length > MAX_SAFE_EDIT_UNITS {
+        return Err("输入框超过 64K 字符，当前安全上屏切片不支持".into());
+    }
+    let mut text = vec![0u16; length + 1];
+    let read = win32::send_message(
+        hwnd,
+        0x000D, // WM_GETTEXT
+        text.len(),
+        text.as_mut_ptr() as *mut c_void as isize,
+    )? as usize;
+    text.truncate(read.min(length));
+    let (start, end) = win32::get_selection(hwnd)?;
+    Ok((text, start, end))
+}
+
+#[cfg(test)]
+mod tests {
+    /// gate14 regression: two consecutive cumulative replacements must land
+    /// exactly once each (no duplicated prefix) and verify against the real
+    /// standard Edit control, including the bounded post-send read-back.
+    ///
+    /// Interactive-only, following the project convention at
+    /// `main.rs`'s SendInput smoke test: `SetForegroundWindow`/`SendInput`
+    /// need a real desktop foreground, and session 0 (WMI/SSH) has none —
+    /// D3's gate15 showed error 1400 there. Run on an interactive session
+    /// with `cargo test -p ld-windows --bin ld-windows consecutive_cumulative
+    /// -- --ignored --nocapture`, or rely on the gate14 W3 Edit+ASR E2E.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop; SendInput is denied in SSH sessions"]
+    fn consecutive_cumulative_replacements_land_once_and_verify() {
+        // Session 0 has no interactive foreground: skip loudly rather than
+        // failing a gate that can never pass there.
+        let mut session_id = 0u32;
+        let mapped = unsafe {
+            windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+                std::process::id(),
+                &mut session_id,
+            )
+        };
+        if mapped == 0 || session_id == 0 {
+            eprintln!(
+                "skipped: non-interactive session (id {session_id}); rerun with --ignored on an interactive desktop"
+            );
+            return;
+        }
+        win32::with_test_edit_control("", |hwnd| {
+            win32::show_and_focus(hwnd)?;
+            let mut target = SafeEditTarget::open(1)?;
+            target.replace_own_text(1, "昨")?;
+            target.replace_own_text(1, "昨天是 Monday")?;
+            let document = snapshot(hwnd)?.0;
+            let expected: Vec<u16> = "昨天是 Monday".encode_utf16().collect();
+            assert_eq!(
+                document, expected,
+                "final document must equal the last replacement"
+            );
+            Ok(())
+        })
+        .expect("consecutive replacements")
+    }
+
+    use super::*;
+
+    #[test]
+    fn password_style_rejects_before_calling_text_reader() {
+        let mut read_called = false;
+        let result = with_readable_edit_snapshot("Edit", ES_PASSWORD, || {
+            read_called = true;
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err(), "密码框不会读取选区或写入听写");
+        assert!(!read_called);
+    }
+
+    #[test]
+    fn readonly_style_rejects_before_calling_text_reader() {
+        let mut read_called = false;
+        let result = with_readable_edit_snapshot("Edit", ES_READONLY, || {
+            read_called = true;
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err(), "当前输入框是只读的");
+        assert!(!read_called);
+    }
+
+    #[test]
+    fn hotword_context_uses_only_text_around_the_verified_selection() {
+        let initial: Vec<u16> = "左侧上下文选中文字右侧上下文".encode_utf16().collect();
+        let selection_start = "左侧上下文".encode_utf16().count();
+        let selection_end = selection_start + "选中文字".encode_utf16().count();
+        assert_eq!(
+            nearby_context_from_snapshot(&initial, selection_start, selection_end).unwrap(),
+            "左侧上下文右侧上下文"
+        );
+        assert!(nearby_context_from_snapshot(&initial, 9, 2).is_err());
+        assert!(nearby_context_from_snapshot(&initial, 2, initial.len() + 1).is_err());
+    }
+
+    #[test]
+    fn standard_edit_selection_is_replaced_then_only_own_preview_is_revised() {
+        win32::with_test_edit_control("🙂前缀选词后缀🚀", |hwnd| {
+            win32::set_selection(hwnd, 4, 6)?;
+            let class = win32::window_class(hwnd)?;
+            let style = win32::window_style(hwnd);
+            let (initial, start, end) =
+                with_readable_edit_snapshot(&class, style, || snapshot(hwnd))?;
+            assert_eq!(String::from_utf16_lossy(&initial), "🙂前缀选词后缀🚀");
+            assert_eq!((start, end), (4, 6));
+
+            let mut target = SafeEditTarget::from_initial_snapshot(
+                7,
+                FocusTarget {
+                    active: hwnd,
+                    focus: hwnd,
+                },
+                style,
+                initial,
+                start,
+                end,
+            )?;
+            assert!(target.snapshot_matches_current(&target.initial, start, end));
+            assert_eq!(
+                target.expected_before(),
+                "🙂前缀选词后缀🚀".encode_utf16().collect::<Vec<_>>()
+            );
+            assert_eq!(target.replacement_range(), (4, 6));
+
+            replace_edit_selection(hwnd, "临时识别")?;
+            let (first_text, first_start, first_end) = snapshot(hwnd)?;
+            target.previous = "临时识别".encode_utf16().collect();
+            target.has_written = true;
+            assert_eq!(
+                String::from_utf16_lossy(&first_text),
+                "🙂前缀临时识别后缀🚀"
+            );
+            assert_eq!((first_start, first_end), (8, 8));
+            assert!(target.snapshot_matches_current(&first_text, first_start, first_end));
+            assert_eq!(target.replacement_range(), (4, 8));
+
+            win32::set_selection(hwnd, 4, 8)?;
+            replace_edit_selection(hwnd, "最终")?;
+            let (final_text, final_start, final_end) = snapshot(hwnd)?;
+            target.previous = "最终".encode_utf16().collect();
+            assert_eq!(String::from_utf16_lossy(&final_text), "🙂前缀最终后缀🚀");
+            assert_eq!((final_start, final_end), (6, 6));
+            assert!(target.snapshot_matches_current(&final_text, final_start, final_end));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn standard_edit_empty_selection_inserts_at_caret_and_preserves_suffix() {
+        win32::with_test_edit_control("左侧右侧", |hwnd| {
+            win32::set_selection(hwnd, 2, 2)?;
+            let class = win32::window_class(hwnd)?;
+            let style = win32::window_style(hwnd);
+            let (initial, start, end) =
+                with_readable_edit_snapshot(&class, style, || snapshot(hwnd))?;
+            assert_eq!((start, end), (2, 2));
+
+            let mut target = SafeEditTarget::from_initial_snapshot(
+                8,
+                FocusTarget {
+                    active: hwnd,
+                    focus: hwnd,
+                },
+                style,
+                initial,
+                start,
+                end,
+            )?;
+            assert!(target.snapshot_matches_current(&target.initial, start, end));
+            assert_eq!(
+                target.expected_before(),
+                "左侧右侧".encode_utf16().collect::<Vec<_>>()
+            );
+            assert_eq!(target.replacement_range(), (2, 2));
+
+            replace_edit_selection(hwnd, "临时内容")?;
+            let (first_text, first_start, first_end) = snapshot(hwnd)?;
+            target.previous = "临时内容".encode_utf16().collect();
+            target.has_written = true;
+            assert_eq!(String::from_utf16_lossy(&first_text), "左侧临时内容右侧");
+            assert_eq!((first_start, first_end), (6, 6));
+            assert!(target.snapshot_matches_current(&first_text, first_start, first_end));
+            assert_eq!(target.replacement_range(), (2, 6));
+
+            win32::set_selection(hwnd, 2, 6)?;
+            replace_edit_selection(hwnd, "最终")?;
+            let (final_text, final_start, final_end) = snapshot(hwnd)?;
+            target.previous = "最终".encode_utf16().collect();
+            assert_eq!(String::from_utf16_lossy(&final_text), "左侧最终右侧");
+            assert_eq!((final_start, final_end), (4, 4));
+            assert!(target.snapshot_matches_current(&final_text, final_start, final_end));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn replace_edit_selection(hwnd: isize, replacement: &str) -> Result<(), String> {
+        let units: Vec<u16> = replacement.encode_utf16().chain([0]).collect();
+        win32::send_message(hwnd, 0x00C2, 1, units.as_ptr() as isize)?; // EM_REPLACESEL
+        Ok(())
+    }
+}
