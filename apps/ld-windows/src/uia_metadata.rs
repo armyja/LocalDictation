@@ -8,10 +8,11 @@
 use ld_core::text_target::UiaObservation;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationValuePattern,
-    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
-    UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
+    IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+    TextUnit_Character, TreeScope_Children, UIA_TextPattern2Id, UIA_TextPatternId,
+    UIA_ValuePatternId,
 };
 
 /// gate41: focused-element TextPattern handle, best effort.
@@ -34,6 +35,94 @@ pub fn observe_document_text() -> Option<String> {
     let document = unsafe { pattern.DocumentRange().ok()? };
     let text = unsafe { document.GetText(-1).ok()? };
     Some(text.to_string())
+}
+
+/// gate42: read the document through the *window* element instead of the
+/// focused element. The correction bar holds the global focus while open, so
+/// `GetFocusedElement` can answer for the bar (no TextPattern) even though the
+/// target's edit control exposes one; external UIA tools reach the Document by
+/// walking the element tree from a handle, which is why they see a value the
+/// product's focus-based read missed. Returns the top-level element's
+/// TextPattern document, or the first descendant Edit control's document.
+pub fn document_text_via_window(window: isize) -> Option<String> {
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+    let element: IUIAutomationElement = unsafe {
+        automation
+            .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
+            .ok()?
+    };
+    if let Some(text) = pattern_document(&element) {
+        return Some(text);
+    }
+    let condition = unsafe { automation.CreateTrueCondition().ok()? };
+    find_edit_descendant(&element, &condition, 3).and_then(|child| pattern_document(&child))
+}
+
+/// gate42: bounded depth-first walk for the first Edit control descendant
+/// (control type 50004). Avoids a VARIANT-based property condition so the
+/// probe works on the pinned windows 0.62.2 bindings.
+fn find_edit_descendant(
+    element: &IUIAutomationElement,
+    condition: &windows::Win32::UI::Accessibility::IUIAutomationCondition,
+    depth: i32,
+) -> Option<IUIAutomationElement> {
+    if unsafe { element.CurrentControlType().ok() }.map(|id| id.0) == Some(50004) {
+        return Some(element.clone());
+    }
+    if depth <= 0 {
+        return None;
+    }
+    let children = unsafe { element.FindAll(TreeScope_Children, condition).ok() }?;
+    let count = unsafe { children.Length().ok()? };
+    for index in 0..count {
+        let child = unsafe { children.GetElement(index).ok()? };
+        if let Some(found) = find_edit_descendant(&child, condition, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn pattern_document(element: &IUIAutomationElement) -> Option<String> {
+    let pattern: IUIAutomationTextPattern = unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .ok()?
+    };
+    let document = unsafe { pattern.DocumentRange().ok()? };
+    let text = unsafe { document.GetText(-1).ok()? };
+    Some(text.to_string())
+}
+
+/// gate42: read-only capability probe for the apply layer: which of the two
+/// UIA routes answer for the target window. Bounded booleans only.
+pub fn capability_probe(window: isize) -> (bool, bool) {
+    let automation = match unsafe {
+        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+    } {
+        Some(a) => a,
+        None => return (false, false),
+    };
+    let focused_has_text_pattern = unsafe { automation.GetFocusedElement().ok() }
+        .and_then(|element| unsafe {
+            element
+                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .ok()
+        })
+        .is_some();
+    let handle_has_text_pattern = unsafe {
+        automation
+            .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
+            .ok()
+    }
+    .and_then(|element| unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .ok()
+    })
+    .is_some();
+    (focused_has_text_pattern, handle_has_text_pattern)
 }
 
 /// gate41: select the character span `[start, end)` of the document by moving

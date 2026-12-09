@@ -94,6 +94,7 @@ flowchart TD
 | Mac (W1) | 2026-12-09 gate37 apply 身份时序：先焦点恢复后评身份 + 数值/布尔身份诊断（gate37 包） | W1 | 完成（gate37 待跑） | `apply_keyboard_span` 改为恢复前台在前、身份三元组+线程焦点在后；`format_identity_diag` 纯诊断（+1 测试）；workspace 404/404。gate36 不能证明 native apply（harness 该轮 keyboard-only）已记录。 |
 | Mac (W1) | 2026-12-09 gate38 坐标映射：错文相对 span 经写入偏移换算文档坐标（gate38 包） | W1 | 完成（gate38 待跑） | 纯 `absolute_span`（+1 测试）+ `absolute_correction_span`（native prefix_len / keyboard written_start）；不可映射响亮出诊断不出条；workspace 405/405。 |
 | Mac (W1) | 2026-12-09 gate39 EM_REPLACESEL 常量钉住 + 后读回诊断 + 候选绑定纯回归（gate39 包） | W1 | 完成（gate39 待跑） | `EM_REPLACESEL=0x00C2`/`EM_SETRECTNP=0x00B4` 常量+映射+测试；`diag replace readback:` 数值诊断；`select_candidate` 纯方法+测试（UIA Invoke=CUA 能力问题记录）；workspace 407/407。 |
+| Mac (W1) | 2026-12-09 gate42 文档读取窗口路由 + 片段锚定（gate42 包） | W1 | 完成（gate42 待跑） | 焦点路由回退窗口路由（ElementFromHandle+Edit 搜索）；纯片段锚定 verdict（+1 测试）；能力探针诊断。 |
 | Mac (W1) | 2026-12-09 gate41 键盘 apply 改可核验 UIA 通道：precondition/post 读回 + 能力不足拒绝（gate41 包） | W1 | 完成（gate41 待跑） | 纯 `apply_precondition_verdict`/`apply_post_verdict`（+1 测试）；`observe_document_text`/`select_document_span`；precondition/post 诊断。 |
 | Mac (W1) | 2026-12-09 gate40 键盘 span 按键计划：LEFT/Shift+LEFT/单退格替代退格移动（gate40 包） | W1 | 完成（gate40 待跑） | 纯 `caret_key_plan`（+1 测试）+ `send_caret_plan_then_text`；apply 改用计划发键；workspace 408/408。 |
 | D3 (gate28) | gate28 Windows 验证：冻结快照 978a23f 的 Debug 全量门禁 + 目标能力分层实测支持 | D3 | 待执行 | 14 分钟上限保留；STEP7 复发悬挂按上行口径报现场；W3 实测矩阵每目标记录 `diag target tier` 与上屏/纠错/取消结果（用户支持矩阵证据）。 |

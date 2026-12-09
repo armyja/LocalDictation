@@ -101,6 +101,15 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate42 文档读取改走目标窗口路由 + 片段锚定：W3 gate41 终态证明 Store Notepad 的 UIA
+Document 外部工具可读、产品 `GetFocusedElement` 读不到——纠错条打开时持有全局焦点，
+焦点路由回答的是条（无 TextPattern），而外部工具从句柄走元素树。修复：文档读取先焦点
+路由、失败回退 `ElementFromHandle(目标窗口)` + 深度 3 的 Edit 子控件搜索（纯
+`apply_fragment_anchor_verdict` 以自有写入片段锚定坐标，+1 测试含非零偏移/片段漂移/
+偏移不符/无文档）；只读能力探针 `diag uia capability probe: focus_text_pattern=…
+window_text_pattern=…` 记录产品实例与外部工具的差异；选区端点移动+读回、整文档后读核验、
+按键前拒绝全部保留。
+
 gate41 键盘 apply 改为可核验 UIA 通道：W3 gate40 终态（注入正确、终文「不然是不认识来，」、
 日志自报 replace ok/remember ok）证明按键计划的发键完成不能代替实际选区与正文读回。
 改为：precondition = 捕获文档 == 当前文档 且 span 携带错文（纯 `apply_precondition_verdict`，

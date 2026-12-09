@@ -240,6 +240,42 @@ pub fn apply_precondition_verdict(
     }
 }
 
+/// gate42: fragment-anchored precondition. The document is located through
+/// the target window (not the global focus, which the correction bar holds
+/// while open), and the own written fragment anchors the coordinates: the
+/// fragment must sit at `written_start` and the span must carry exactly the
+/// expected wrong text inside it. No captured-document equality is required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FragmentAnchorVerdict {
+    Proceed,
+    NoDocument,
+    FragmentMismatch,
+    SpanMismatch,
+}
+
+pub fn apply_fragment_anchor_verdict(
+    document: Option<&[u16]>,
+    written: Option<(&[u16], usize)>,
+    start: usize,
+    end: usize,
+    expected_wrong: &[u16],
+) -> FragmentAnchorVerdict {
+    let Some(document) = document else {
+        return FragmentAnchorVerdict::NoDocument;
+    };
+    let Some((written, written_start)) = written else {
+        return FragmentAnchorVerdict::FragmentMismatch;
+    };
+    match document.get(written_start..written_start + written.len()) {
+        Some(slice) if slice == written => {}
+        _ => return FragmentAnchorVerdict::FragmentMismatch,
+    }
+    match document.get(start..end) {
+        Some(slice) if slice == expected_wrong => FragmentAnchorVerdict::Proceed,
+        _ => FragmentAnchorVerdict::SpanMismatch,
+    }
+}
+
 /// gate41: the post-write check - the re-read document must equal the expected
 /// splice, otherwise no remember and no success claim.
 pub fn apply_post_verdict(actual: Option<&[u16]>, expected: &[u16]) -> bool {
@@ -386,6 +422,42 @@ pub fn keyboard_span_strategy(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate42_fragment_anchor_locates_span_without_focus_based_document() {
+        let wrong: Vec<u16> = "不然是".encode_utf16().collect();
+        let written: Vec<u16> = "不然是记下来，".encode_utf16().collect();
+        let document: Vec<u16> = "不然是记下来，".encode_utf16().collect();
+        // The window-route document anchors the fragment at 0 and the span
+        // carries the wrong text: proceed.
+        assert_eq!(
+            apply_fragment_anchor_verdict(Some(&document), Some((&written, 0)), 0, 3, &wrong),
+            FragmentAnchorVerdict::Proceed
+        );
+        // Non-zero document offset: a prefix shifts the fragment and the span.
+        let prefixed: Vec<u16> = "AAAA不然是记下来，".encode_utf16().collect();
+        let written_p: Vec<u16> = "不然是记下来，".encode_utf16().collect();
+        assert_eq!(
+            apply_fragment_anchor_verdict(Some(&prefixed), Some((&written_p, 4)), 4, 7, &wrong),
+            FragmentAnchorVerdict::Proceed
+        );
+        // The fragment moved (another writer appended): refuse, no keys.
+        let drifted: Vec<u16> = "不然是记下来，X".encode_utf16().collect();
+        assert_eq!(
+            apply_fragment_anchor_verdict(Some(&drifted), Some((&written, 2)), 2, 5, &wrong),
+            FragmentAnchorVerdict::FragmentMismatch
+        );
+        // Wrong hit offset: the span does not carry the wrong text.
+        assert_eq!(
+            apply_fragment_anchor_verdict(Some(&document), Some((&written, 0)), 1, 4, &wrong),
+            FragmentAnchorVerdict::SpanMismatch
+        );
+        // No document at all: refuse before any destructive key.
+        assert_eq!(
+            apply_fragment_anchor_verdict(None, Some((&written, 0)), 0, 3, &wrong),
+            FragmentAnchorVerdict::NoDocument
+        );
+    }
+
     #[test]
     fn gate41_apply_precondition_and_post_verdict_fail_closed() {
         let wrong: Vec<u16> = "不然是".encode_utf16().collect();

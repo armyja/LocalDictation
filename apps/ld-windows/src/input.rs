@@ -747,10 +747,9 @@ pub struct KeyboardApplyState {
     pub identity: Option<ld_core::text_commit_plan::FocusIdentity>,
     pub own_fragment: Option<(usize, usize)>,
     pub uia_selection: Option<String>,
-    /// gate41: the whole document read through UIA TextPattern at capture
-    /// time; `None` means the target exposes no verifiable document and the
-    /// apply must refuse before any destructive key.
-    pub document_at_capture: Option<String>,
+    /// gate42: the own written fragment in UTF-16, anchoring the correction
+    /// coordinates in the document read through the target window.
+    pub written_utf16: Option<Vec<u16>>,
 }
 
 /// gate35: bounded focus restore. The correction bar is an activating window,
@@ -827,37 +826,55 @@ pub fn apply_keyboard_span(
     // moving range endpoints (no offset compensation); the selection and the
     // post-replacement document are both read back. Anything unproven refuses
     // before the body changes, and a mismatched post-read claims nothing.
-    let document_now = crate::uia_metadata::observe_document_text();
-    let captured_doc: Option<Vec<u16>> = state
-        .document_at_capture
-        .as_deref()
-        .map(|text| text.encode_utf16().collect());
+    // gate42: the keyboard apply reads the document through the *target
+    // window* as fallback for the focus route: the correction bar holds the
+    // global focus while open, so `GetFocusedElement` can answer for the bar
+    // (no TextPattern) even though the target's edit control exposes one -
+    // which is exactly why external UIA tools saw a Document the product's
+    // focus-based read missed. The own written fragment anchors the
+    // coordinates; the span is selected by moving range endpoints (no offset
+    // compensation); the selection and the post-replacement document are both
+    // read back. Anything unproven refuses before the body changes.
+    let (focus_tp, handle_tp) = crate::uia_metadata::capability_probe(state.active);
+    crate::app::note(&format!(
+        "diag uia capability probe: focus_text_pattern={} window_text_pattern={}",
+        focus_tp, handle_tp
+    ));
+    let document_now = crate::uia_metadata::observe_document_text()
+        .or_else(|| crate::uia_metadata::document_text_via_window(state.active));
     let now_doc: Option<Vec<u16>> = document_now
         .as_deref()
         .map(|text| text.encode_utf16().collect());
     let expected_wrong: Vec<u16> = expected_wrong.encode_utf16().collect();
-    let precondition = ld_core::text_commit_plan::apply_precondition_verdict(
-        captured_doc.as_deref(),
+    let written: Option<(Vec<u16>, usize)> = state
+        .written_utf16
+        .as_deref()
+        .zip(state.own_fragment.map(|(written_start, _)| written_start))
+        .map(|(text, written_start)| (text.to_vec(), written_start));
+    let anchor = ld_core::text_commit_plan::apply_fragment_anchor_verdict(
         now_doc.as_deref(),
+        written
+            .as_ref()
+            .map(|(written, written_start)| (written.as_slice(), *written_start)),
         start,
         end,
         &expected_wrong,
     );
     crate::app::note(&format!(
-        "diag corr apply precondition: identity_stable={} focus_restored={} precondition={:?}",
-        identity_stable, focus_restored, precondition
+        "diag corr apply precondition: identity_stable={} focus_restored={} anchor={:?}",
+        identity_stable, focus_restored, anchor
     ));
-    match precondition {
-        ld_core::text_commit_plan::ApplyPrecondition::CapabilityMissing => {
+    match anchor {
+        ld_core::text_commit_plan::FragmentAnchorVerdict::NoDocument => {
             Err("目标未提供可核验的 UIA 文档，apply 已在按键前停止".into())
         }
-        ld_core::text_commit_plan::ApplyPrecondition::DocumentDrifted => {
-            Err("文档在捕获后变化，apply 已停止".into())
+        ld_core::text_commit_plan::FragmentAnchorVerdict::FragmentMismatch => {
+            Err("自有写入片段位置不符，apply 已停止".into())
         }
-        ld_core::text_commit_plan::ApplyPrecondition::SpanMismatch => {
+        ld_core::text_commit_plan::FragmentAnchorVerdict::SpanMismatch => {
             Err("纠错选区与错文不符，apply 已停止".into())
         }
-        ld_core::text_commit_plan::ApplyPrecondition::Proceed => {
+        ld_core::text_commit_plan::FragmentAnchorVerdict::Proceed => {
             let (written_start, written_len) =
                 own.ok_or_else(|| "无可核对的自有写入片段，已停止替换".to_string())?;
             let _ = (written_start, written_len);
@@ -873,7 +890,7 @@ pub fn apply_keyboard_span(
                 .as_deref()
                 .map(|text| text.encode_utf16().collect());
             let expected_after = ld_core::win32_ops::expected_replaced_document(
-                captured_doc.as_deref().unwrap_or(&[]),
+                now_doc.as_deref().unwrap_or(&[]),
                 start,
                 end,
                 &replacement_utf16,
@@ -1051,7 +1068,7 @@ impl EditTarget {
                     _ => None,
                 },
                 uia_selection: target.uia_selection.clone(),
-                document_at_capture: crate::uia_metadata::observe_document_text(),
+                written_utf16: (!target.written.is_empty()).then(|| target.written.clone()),
             }),
         }
     }
