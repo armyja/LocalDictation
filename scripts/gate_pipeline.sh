@@ -136,4 +136,19 @@ LOCAL_SHA="$(shasum -a 256 "$LOCAL_ZIP" | cut -d' ' -f1)"
 [ "$LOCAL_SHA" = "$(echo "$ZIP_SHA" | tr 'A-F' 'a-f')" ] || { say "SHA_MISMATCH remote=$ZIP_SHA local=$LOCAL_SHA"; exit 6; }
 say "PACK sha=$LOCAL_SHA"
 "${LD_DELIVERY_SH:-$HOME/projects/ld-delivery/deliver-zip-to-team.sh}" "$LOCAL_ZIP" 2>&1 | tee -a "$EVID"
+# machine-generated delivery manifest next to the Team zip: HEAD, SHA,
+# official commands; never hand-typed.
+MANIFEST="${TEAM_DIR}/LocalDictation-${GATE}.DELIVERY.txt"
+{
+  echo "gate=${GATE}"
+  echo "head=${HEAD}"
+  echo "zip_sha256=${LOCAL_SHA}"
+  echo "generated_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "official_commands:"
+  echo "  ld-windows.exe --test-insert-fixture --test-target-class=<class> --test-target-pid=<pid> [--test-fixture-focus-id=<automation id>]"
+  echo "  ld-windows.exe --test-corr-fixture --test-target-class=<class> --test-target-pid=<pid> [--test-fixture-focus-id=<automation id>]"
+  echo "  ld-windows.exe --open-settings"
+  echo "acceptance: A basic insertion / B real dictation / C verifiable replacement, registered separately."
+} > "${MANIFEST}"
+say "MANIFEST ${MANIFEST}"
 say "FINAL_GREEN $(date +%H:%M:%S) zip_sha=$LOCAL_SHA"
