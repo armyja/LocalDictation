@@ -491,3 +491,17 @@ gate59（HEAD `4bbac33`）W3：空白 Edge textarea 经 VB-CABLE 播放受控 `0
 - 待 W3 以 gate60 一次真机 Notepad 纠错判定（同元素/anchor/route、选区读回、后读全文）；
   本节不预判通过。覆盖边界：纯测试不驱动 COM 提供者，`TextUnit_Character` 与 UTF-16 的等价性
   及 RichEdit 实际移动量符号约定待真机 diag（`diag uia select span` 的 moved_start/moved_end）证实。
+
+### 6.23 gate60 W3 终态与 gate61 确定性 Apply 入口交付（2026-12-09）
+
+- gate60 W3：Notepad 注入精确「不然是记下来，」、纠错条正常 offered，但 CPUI 窗口
+  `LocalDictationP2Window` 无标准 UIA 子元素，OCR 坐标 SendInput 未观察到任何
+  `diag corr action`（CUA STALE_SNAPSHOT），选区修复未到达、正文与隔离词库原样。
+  该结果不登记为替换失败、选区修复无效或物理点击已坏——动作事件根本未进入产品。
+- gate61：Debug 专用确定性入口 `--test-corr-apply`（无载荷谓词）：仅对已注册 pending 夹具
+  转发预置首候选 `Apply{remember:false}`，进入与 UI 点击相同的请求/证明/读回/回复链；
+  无活动夹具、重复、过期（条会话结束 liveness 清除）均响亮拒绝，真实 ASR 条不注册、
+  Release 不开放。代码 HEAD `706b564`，包 `LocalDictation-gate61-debug.zip` SHA-256
+  `f392399cb02892f439e6dc632025e18de50a04620c9c21e7ff0791da01c6d50e`；Mac 423 passed，FINAL_GREEN。
+- 待 Lead 安排 W3 以 gate61 一次真机判定处理链（received→forwarded→corr action→replace ok→
+  reply close，文档精确「不认识记下来，」且词库无新增）；GUI 点击可达性独立登记，不随本通道判定。

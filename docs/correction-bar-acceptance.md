@@ -7,7 +7,7 @@ touch 接线及其后的「学习暂停时 remember 响亮报错」修正）。�
 ## 状态（2026-12-09）
 
 - 多行 Edit（harness）apply/remember：已验证（W3 全文截图+confirm+关条，g41/g43/g46）。
-- Store Notepad（RichEdit）apply：待 gate47 包最终证据（gate46 前各轮为写前拒绝或错位形态）；注入正文已验证。
+- Store Notepad（RichEdit）apply：待 gate47 包最终证据（gate46 前各轮为写前拒绝或错位形态）；注入正文已验证。gate60：条 offered 后自动化点击未达（无 UIA 子元素+快照过期，无 diag corr action），选区修复未到达、正文与库原样，不计替换失败；gate61 确定性入口待 W3 一次真机判定处理链，GUI 点击可达性另行登记。
 - Explorer/Edge/HTML：仅流程日志、未验实文，不登记通过。
 - 安全拒绝（密码/只读/失焦）：单元+日志口径；真机复测待排期。
 
@@ -90,6 +90,25 @@ Release 行为不变。
    无音频与转写内容）。
 4. 已知首发差异（照实记录，不算失败）：Python 纠错条 4500 ms 自动消失；Rust 首版纠错条
    保持打开直到用户操作或关窗。W3 在验收记录里注明该差异即可。
+
+### 2.3 确定性 Apply 入口（gate61，只验处理链）
+
+CPUI 条窗口（`LocalDictationP2Window`）为即时模式自绘、无标准 UIA 子元素，外部 UIA Invoke
+不可用（gate39 已记）；gate60 W3 以 OCR 坐标 SendInput 未观察到任何 `diag corr action`
+（自动化快照过期），该结果不登记为替换失败或物理点击已坏。gate61 加 Debug 专用确定性入口，
+只验处理链，GUI 点击可达性另行登记：
+
+1. 同隔离实例下先按 §2.1 以 `--test-corr-fixture` 注入并弹出条（`offered wrong_len=3`）；
+2. `ld-windows.exe --test-corr-apply`（同一 `LD_SETTINGS_DIR`、隐藏控制台发起）：客户端不带
+   词、窗口或参数，主进程仅对当前 pending 夹具转发预置首候选 `Apply{remember:false}`，进入与
+   UI 点击相同的请求链（目标/焦点/选区证明与写后读回不变）；
+3. 验证信号（日志）：`diag corr fixture apply: received decision=SendPresetApply` →
+   `forwarded preset apply remember=false` → `diag corr action: apply ...` →
+   `diag corr replace: ok` → `diag corr reply: action=apply_result close=true`；条关闭文案
+   「本次已改正；没有写入个人词库」，文档精确「不认识记下来，」，隔离词库无新增；
+4. 范围锁：无活动夹具、重复调用、条已关闭（liveness 清除）均响亮拒绝
+   （`decision=Refuse*`／`refused expired`）；真实 ASR 条不注册 pending，同样拒绝；
+   Release 不开放（控制通道 Debug-only）。本入口不能指定任意词、任意窗口或 remember。
 
 ## 3. 备用触发与阻塞声明
 
