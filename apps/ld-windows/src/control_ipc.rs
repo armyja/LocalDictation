@@ -147,8 +147,9 @@ fn read_line(handle: isize) -> Option<String> {
 
 /// Sends one command over the production pipe and maps the reply to an exit code.
 /// gate35: the expected target identity travels on the wire after the
-/// command word (`corr <pid> <class>`); `None` entries are omitted.
-pub type TargetExpectation = (Option<u32>, Option<String>);
+/// command word (`corr <pid> <class> [automation_id]`); `None` entries are
+/// omitted (gate50 adds the optional child-focus AutomationId).
+pub type TargetExpectation = (Option<u32>, Option<String>, Option<String>);
 
 pub fn send_to_pipe(
     command: ControlCommand,
@@ -179,7 +180,7 @@ pub fn send_over(
     let response = {
         let mut line = String::from(command.as_text());
         if command == ControlCommand::CorrFixture {
-            if let Some((pid, class)) = expectation {
+            if let Some((pid, class, focus_id)) = expectation {
                 if let Some(pid) = pid {
                     line.push(' ');
                     line.push_str(&pid.to_string());
@@ -189,6 +190,10 @@ pub fn send_over(
                 if let Some(class) = class {
                     line.push(' ');
                     line.push_str(&class);
+                }
+                if let Some(focus_id) = focus_id {
+                    line.push(' ');
+                    line.push_str(&focus_id);
                 }
             }
         }

@@ -297,8 +297,9 @@ pub(crate) mod app {
             );
             let expectation = match command {
                 ld_windows::control::ControlCommand::CorrFixture => {
-                    let (class, pid) = ld_windows::control::parse_test_target_expectation(&ignored);
-                    Some((pid, class))
+                    let (class, pid, focus_id) =
+                        ld_windows::control::parse_test_target_expectation(&ignored);
+                    Some((pid, class, focus_id))
                 }
                 _ => None,
             };

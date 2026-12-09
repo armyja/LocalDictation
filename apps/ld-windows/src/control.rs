@@ -46,17 +46,24 @@ impl ControlCommand {
 /// gate35: the fixture's intended-target expectation, parsed from the
 /// remaining control args (`--test-target-class=<class>`,
 /// `--test-target-pid=<pid>`). Names and numbers only.
-pub fn parse_test_target_expectation(remaining: &[String]) -> (Option<String>, Option<u32>) {
+pub fn parse_test_target_expectation(
+    remaining: &[String],
+) -> (Option<String>, Option<u32>, Option<String>) {
     let mut class = None;
     let mut pid = None;
+    // gate50: the optional third expectation - the UIA AutomationId of the
+    // intended sub-control for the synthetic fixture child-focus precheck.
+    let mut focus_id = None;
     for arg in remaining {
         if let Some(value) = arg.strip_prefix("--test-target-class=") {
             class = Some(value.to_string());
         } else if let Some(value) = arg.strip_prefix("--test-target-pid=") {
             pid = value.parse::<u32>().ok();
+        } else if let Some(value) = arg.strip_prefix("--test-fixture-focus-id=") {
+            focus_id = Some(value.to_string());
         }
     }
-    (class, pid)
+    (class, pid, focus_id)
 }
 
 pub fn split_control_command(
@@ -210,11 +217,23 @@ mod tests {
                 "--test-target-pid=332620".to_string(),
                 "--unrelated".to_string(),
             ]),
-            (Some("LDEditHarnessWindowClass".to_string()), Some(332620))
+            (
+                Some("LDEditHarnessWindowClass".to_string()),
+                Some(332620),
+                None,
+            )
         );
         assert_eq!(
             parse_test_target_expectation(&["--test-target-pid=not-a-pid".to_string()]),
-            (None, None)
+            (None, None, None)
+        );
+        // gate50: the optional child-focus expectation parses from its flag.
+        assert_eq!(
+            parse_test_target_expectation(&[
+                "--test-target-pid=1".to_string(),
+                "--test-fixture-focus-id=ld-textarea-1".to_string(),
+            ]),
+            (None, Some(1), Some("ld-textarea-1".to_string()))
         );
         assert_eq!(command, Some(ControlCommand::CorrFixture));
         assert!(remaining.is_empty());
