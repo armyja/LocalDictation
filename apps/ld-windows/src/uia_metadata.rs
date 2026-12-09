@@ -15,11 +15,24 @@ use windows::Win32::UI::Accessibility::{
     UIA_ValuePatternId,
 };
 
-/// gate41: focused-element TextPattern handle, best effort.
-fn focused_text_pattern() -> Option<IUIAutomationTextPattern> {
+/// gate42 audit: the focused element is bound to the target window through
+/// `CurrentNativeWindowHandle`. The correction bar holds the global focus
+/// while open, and a sibling tab or dialog can hold it with an identical
+/// document; without the binding the fragment anchor could pass on the wrong
+/// control and the write would land there while staying self-consistent.
+fn focused_element_pinned(window: isize) -> Option<IUIAutomationElement> {
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
     let element: IUIAutomationElement = unsafe { automation.GetFocusedElement().ok()? };
+    let handle = unsafe { element.CurrentNativeWindowHandle().ok()? };
+    if handle.0 as isize == window {
+        Some(element)
+    } else {
+        None
+    }
+}
+
+fn pattern_of(element: &IUIAutomationElement) -> Option<IUIAutomationTextPattern> {
     unsafe {
         element
             .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
@@ -27,14 +40,34 @@ fn focused_text_pattern() -> Option<IUIAutomationTextPattern> {
     }
 }
 
-/// gate41: whole-document read through TextPattern (`None` when the target
-/// exposes no TextPattern or any call fails - the apply layer then refuses
-/// before any destructive key).
-pub fn observe_document_text() -> Option<String> {
-    let pattern = focused_text_pattern()?;
+/// gate41: whole-document read through TextPattern, pinned to the target
+/// window (`None` when neither the pinned focus route nor the window route
+/// answers - the apply layer then refuses before any destructive key).
+pub fn observe_document_text(window: isize) -> Option<String> {
+    let pattern = match focused_element_pinned(window).as_ref().and_then(pattern_of) {
+        Some(pattern) => pattern,
+        None => window_route_pattern(window)?,
+    };
     let document = unsafe { pattern.DocumentRange().ok()? };
     let text = unsafe { document.GetText(-1).ok()? };
     Some(text.to_string())
+}
+
+/// gate42 audit: the window route - the top-level element's TextPattern, or
+/// the first Edit control descendant within depth 3.
+fn window_route_pattern(window: isize) -> Option<IUIAutomationTextPattern> {
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+    let element: IUIAutomationElement = unsafe {
+        automation
+            .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
+            .ok()?
+    };
+    if let Some(pattern) = pattern_of(&element) {
+        return Some(pattern);
+    }
+    let condition = unsafe { automation.CreateTrueCondition().ok()? };
+    find_edit_descendant(&element, &condition, 3).and_then(|child| pattern_of(&child))
 }
 
 /// gate42: read the document through the *window* element instead of the
@@ -45,18 +78,10 @@ pub fn observe_document_text() -> Option<String> {
 /// product's focus-based read missed. Returns the top-level element's
 /// TextPattern document, or the first descendant Edit control's document.
 pub fn document_text_via_window(window: isize) -> Option<String> {
-    let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
-    let element: IUIAutomationElement = unsafe {
-        automation
-            .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
-            .ok()?
-    };
-    if let Some(text) = pattern_document(&element) {
-        return Some(text);
-    }
-    let condition = unsafe { automation.CreateTrueCondition().ok()? };
-    find_edit_descendant(&element, &condition, 3).and_then(|child| pattern_document(&child))
+    let pattern = window_route_pattern(window)?;
+    let document = unsafe { pattern.DocumentRange().ok()? };
+    let text = unsafe { document.GetText(-1).ok()? };
+    Some(text.to_string())
 }
 
 /// gate42: bounded depth-first walk for the first Edit control descendant
@@ -98,38 +123,22 @@ fn pattern_document(element: &IUIAutomationElement) -> Option<String> {
 /// gate42: read-only capability probe for the apply layer: which of the two
 /// UIA routes answer for the target window. Bounded booleans only.
 pub fn capability_probe(window: isize) -> (bool, bool) {
-    let automation = match unsafe {
-        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
-    } {
-        Some(a) => a,
-        None => return (false, false),
-    };
-    let focused_has_text_pattern = unsafe { automation.GetFocusedElement().ok() }
-        .and_then(|element| unsafe {
-            element
-                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                .ok()
-        })
+    let focused = focused_element_pinned(window)
+        .as_ref()
+        .and_then(pattern_of)
         .is_some();
-    let handle_has_text_pattern = unsafe {
-        automation
-            .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
-            .ok()
-    }
-    .and_then(|element| unsafe {
-        element
-            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-            .ok()
-    })
-    .is_some();
-    (focused_has_text_pattern, handle_has_text_pattern)
+    let handle = window_route_pattern(window).is_some();
+    (focused, handle)
 }
 
 /// gate41: select the character span `[start, end)` of the document by moving
 /// the endpoints of a cloned document range - no offset compensation, the
 /// selection is read back through TextPattern and returned for verification.
-pub fn select_document_span(start: usize, end: usize) -> Option<String> {
-    let pattern = focused_text_pattern()?;
+pub fn select_document_span(window: isize, start: usize, end: usize) -> Option<String> {
+    let pattern = match focused_element_pinned(window).as_ref().and_then(pattern_of) {
+        Some(pattern) => pattern,
+        None => window_route_pattern(window)?,
+    };
     let document = unsafe { pattern.DocumentRange().ok()? };
     let document_text = unsafe { document.GetText(-1).ok()? };
     let len = document_text.len();

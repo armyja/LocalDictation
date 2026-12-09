@@ -840,7 +840,7 @@ pub fn apply_keyboard_span(
         "diag uia capability probe: focus_text_pattern={} window_text_pattern={}",
         focus_tp, handle_tp
     ));
-    let document_now = crate::uia_metadata::observe_document_text()
+    let document_now = crate::uia_metadata::observe_document_text(state.active)
         .or_else(|| crate::uia_metadata::document_text_via_window(state.active));
     let now_doc: Option<Vec<u16>> = document_now
         .as_deref()
@@ -878,7 +878,7 @@ pub fn apply_keyboard_span(
             let (written_start, written_len) =
                 own.ok_or_else(|| "无可核对的自有写入片段，已停止替换".to_string())?;
             let _ = (written_start, written_len);
-            let selected = crate::uia_metadata::select_document_span(start, end)
+            let selected = crate::uia_metadata::select_document_span(state.active, start, end)
                 .ok_or_else(|| "UIA 选区不可核验，apply 已停止".to_string())?;
             if selected.encode_utf16().collect::<Vec<u16>>() != expected_wrong {
                 return Err("选区读回与错文不符，apply 已停止".into());
@@ -886,7 +886,7 @@ pub fn apply_keyboard_span(
             let replacement_utf16: Vec<u16> = replacement.encode_utf16().collect();
             // Typing over the verified selection replaces it.
             win32::send_unicode_backspaces_then(0, &replacement_utf16)?;
-            let after: Option<Vec<u16>> = crate::uia_metadata::observe_document_text()
+            let after: Option<Vec<u16>> = crate::uia_metadata::observe_document_text(state.active)
                 .as_deref()
                 .map(|text| text.encode_utf16().collect());
             let expected_after = ld_core::win32_ops::expected_replaced_document(
