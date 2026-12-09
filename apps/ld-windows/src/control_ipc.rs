@@ -421,7 +421,7 @@ mod tests {
     #[test]
     fn connect_retry_is_bounded_and_fails_loudly_without_a_server() {
         let start = std::time::Instant::now();
-        let (code, message) = send_over(NS_PIPE, ControlCommand::Start);
+        let (code, message) = send_over(NS_PIPE, ControlCommand::Start, None);
         let elapsed = start.elapsed();
         assert_eq!(code, 1, "expected loud failure: {message}");
         assert!(
@@ -451,7 +451,7 @@ mod tests {
                 let (_server, _ready) = spawn_control_server_over(senders, LS_PIPE);
             }
         });
-        let (code, message) = send_over(LS_PIPE, ControlCommand::Start);
+        let (code, message) = send_over(LS_PIPE, ControlCommand::Start, None);
         assert_eq!(code, 0, "late-server round trip failed: {message}");
         assert!(matches!(rx.recv(), Ok(HotkeyEvent::TriggerDown)));
     }
