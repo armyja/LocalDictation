@@ -976,6 +976,26 @@ impl EditTarget {
         }
     }
 
+    /// gate38: map the suggestion's relative wrong span onto document
+    /// coordinates using the target's own write offset. `None` when the
+    /// target recorded no write offset (unreadable keyboard document).
+    pub fn absolute_correction_span(
+        &self,
+        rel_start: usize,
+        rel_end: usize,
+    ) -> Option<(usize, usize)> {
+        match self {
+            Self::Native(target) => Some(ld_core::text_commit_plan::absolute_span(
+                target.prefix_len,
+                rel_start,
+                rel_end,
+            )),
+            Self::Keyboard(target) => target
+                .written_start
+                .map(|offset| ld_core::text_commit_plan::absolute_span(offset, rel_start, rel_end)),
+        }
+    }
+
     /// gate35: owned apply-state snapshot for the correction bar thread.
     /// Native targets keep the control-message path and need no snapshot.
     pub fn capture_apply_state(&self) -> Option<KeyboardApplyState> {

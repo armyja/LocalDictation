@@ -209,6 +209,16 @@ pub fn fixture_preflight_verdict(
     FixturePreflight::Proceed
 }
 
+/// gate38: the suggestion's wrong span is computed inside the committed
+/// fixture text (relative offsets), while the document keeps whatever was
+/// already there: the absolute span is the write offset plus the relative
+/// span. Gate37 W3 evidence: a Notepad with residual unsaved text rejected
+/// the correction because the relative 0..3 span was checked against the
+/// own fragment starting at the residual document's caret.
+pub fn absolute_span(write_offset: usize, rel_start: usize, rel_end: usize) -> (usize, usize) {
+    (write_offset + rel_start, write_offset + rel_end)
+}
+
 /// gate37: bounded identity diagnostic for the apply path - numbers and
 /// booleans only (hwnds, pid, thread, focus existence), never text.
 pub fn format_identity_diag(
@@ -310,6 +320,17 @@ pub fn keyboard_span_strategy(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate38_absolute_span_maps_relative_offsets_onto_the_write_offset() {
+        // Residual document: write at offset 7, wrong span 0..3 inside the
+        // fixture text maps to 7..10 in document coordinates.
+        assert_eq!(absolute_span(7, 0, 3), (7, 10));
+        // Empty document: unchanged.
+        assert_eq!(absolute_span(0, 0, 3), (0, 3));
+        // Mid-document write preserves ordering.
+        assert_eq!(absolute_span(4, 2, 5), (6, 9));
+    }
+
     #[test]
     fn gate37_identity_diag_is_numbers_and_booleans_only() {
         let line = format_identity_diag((0x100, 7, 9), (0x100, 7, 9), true);

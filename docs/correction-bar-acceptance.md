@@ -101,6 +101,15 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate38 坐标映射修复：W3 gate37 Notepad 拒绝「纠错选区不在自有写入片段内」根因是
+**坐标空间错配**——suggestion 的错文 span 在夹具文本内相对偏移（0..3），而自有写入
+片段在文档坐标从残留文档 caret（7）起算；纯 `absolute_span(write_offset, rel_start,
+rel_end)` 映射（+1 测试），EditTarget::absolute_correction_span 按各 tier 写入偏移
+（native prefix_len / keyboard written_start）换算，不可映射时响亮记
+`diag correction bar: span unmappable` 并不出条。**空白 Notepad 复现步骤**：新开未保存
+Notepad 窗口 → 截图/读回确认空文档与 caret → 注入 fixture 一次 → 核 visible 精确文本
+与 span 0..3 → apply+remember；不复用 gate35 残留文档。
+
 gate37 apply 身份判定时序修复：W3 gate36 harness 证据显示 preflight/commit 前身份稳定、
 focus_restored=true，apply 仍 identity_stable=false——根因是身份判定在**焦点恢复之前**
 执行：纠错条持前台期间目标线程的 GUIThreadInfo.focus 可读为 0，`thread_focus_exists`

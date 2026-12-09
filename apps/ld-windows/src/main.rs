@@ -1364,7 +1364,14 @@ pub(crate) mod app {
             Some(suggestion) => suggestion,
             None => return,
         };
-        let (start, end) = ld_core::correction_protocol::wrong_span_utf16(text, &suggestion);
+        let (rel_start, rel_end) =
+            ld_core::correction_protocol::wrong_span_utf16(text, &suggestion);
+        // gate38: document coordinates via the target's write offset; a
+        // relative span against a residual document rejected every correction.
+        let Some((start, end)) = live.target.absolute_correction_span(rel_start, rel_end) else {
+            note("diag correction bar: span unmappable (no write offset recorded)");
+            return;
+        };
         let (active, control) = live.target_ids();
         let _ = active;
         // gate35: the keyboard tier's apply state is captured once, after the
