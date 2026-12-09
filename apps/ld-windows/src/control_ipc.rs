@@ -306,6 +306,19 @@ pub fn spawn_control_server_over(
                                 };
                                 dispatch(&senders, HotkeyEvent::CorrFixture(pid, class, focus_id))
                             }
+                            Some("insert") => {
+                                let pid = match words.next() {
+                                    Some("-") => None,
+                                    Some(value) => value.parse::<u32>().ok(),
+                                    None => None,
+                                };
+                                let class = words.next().map(|value| value.to_string());
+                                let focus_id = match words.next() {
+                                    None | Some("-") => None,
+                                    Some(value) => Some(value.to_string()),
+                                };
+                                dispatch(&senders, HotkeyEvent::InsertFixture(pid, class, focus_id))
+                            }
                             other => ControlResponse::Err(format!(
                                 "unknown command: {}",
                                 other.unwrap_or("<empty>")

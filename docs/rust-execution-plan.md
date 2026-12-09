@@ -43,6 +43,15 @@ flowchart TD
     p3core --> p3a
     p3a --> p3b
     review --> p3b
+    subgraph P0["P0 跨应用验收（独立推进，不阻塞 P4）"]
+        insert_entry["W1：debug 仅插入入口（不播种、不弹纠错条，复用正常上屏与预检）"]
+        w3cross["W3：P0 跨应用基础插入实测（gate48/49/51 线）"]
+        chanabc["A 合成插入 / B 真实 ASR / C 可验证替换<br/>三通道分别验收，互不抵扣"]
+    end
+    w2main --> insert_entry
+    insert_entry --> w3cross
+    w3cross --> chanabc
+    chanabc --> p4
     p3b --> p4
     classDef done fill:#c8e6c9,stroke:#2e7d32
     classDef active fill:#fff9c4,stroke:#f9a825
@@ -50,6 +59,7 @@ flowchart TD
     class p1,hook,hotkey done
     class guard,w2audio,p3core active
     class w2main,w2tray,review active
+    class insert_entry,w3cross,chanabc active
     class p3a,p3b,p4 pending
 ```
 

@@ -33,6 +33,8 @@ pub enum HotkeyEvent {
     /// gate35: the fixture's intended-target expectation (pid, class) from
     /// the control client; `None` entries skip the corresponding check.
     CorrFixture(Option<u32>, Option<String>, Option<String>),
+    /// gate52: insert-only synthetic entry (pid/class/focus-id expectations).
+    InsertFixture(Option<u32>, Option<String>, Option<String>),
 }
 
 /// Actions the integration layer must carry out.
@@ -136,7 +138,7 @@ impl HoldHotkeyMachine {
             }
             // The fixture entry never enters the machine: it is intercepted
             // by the integration layer before `handle` is called.
-            HotkeyEvent::CorrFixture(..) => None,
+            HotkeyEvent::CorrFixture(..) | HotkeyEvent::InsertFixture(..) => None,
         }
     }
 }

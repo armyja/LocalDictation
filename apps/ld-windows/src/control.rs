@@ -23,12 +23,16 @@ pub const TEST_RECORDING_STOP_FLAG: &str = "--test-recording-stop";
 /// path without ASR. Release rejects every control flag, so this stays
 /// Debug-only without touching release behaviour.
 pub const TEST_CORR_FIXTURE_FLAG: &str = "--test-corr-fixture";
+pub const TEST_INSERT_FIXTURE_FLAG: &str = "--test-insert-fixture";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlCommand {
     Start,
     Stop,
     CorrFixture,
+    /// gate52: insert-only synthetic entry - same normal commit and preflight
+    /// path, no correction bar, no seeding.
+    InsertFixture,
 }
 
 impl ControlCommand {
@@ -37,6 +41,7 @@ impl ControlCommand {
             Self::Start => "start",
             Self::Stop => "stop",
             Self::CorrFixture => "corr",
+            Self::InsertFixture => "insert",
         }
     }
 }
@@ -83,6 +88,10 @@ pub fn split_control_command(
             }
             None if arg == TEST_CORR_FIXTURE_FLAG => {
                 command = Some(ControlCommand::CorrFixture);
+                true
+            }
+            None if arg == TEST_INSERT_FIXTURE_FLAG => {
+                command = Some(ControlCommand::InsertFixture);
                 true
             }
             _ => false,

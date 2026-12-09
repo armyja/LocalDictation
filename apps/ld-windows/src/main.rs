@@ -846,6 +846,24 @@ pub(crate) mod app {
                         *expected_pid,
                         expected_class.clone(),
                         expected_focus_id.clone(),
+                        true,
+                    );
+                    continue;
+                }
+                if let HotkeyEvent::InsertFixture(expected_pid, expected_class, expected_focus_id) =
+                    &event
+                {
+                    // gate52: insert-only - same preflight and normal commit,
+                    // no correction bar afterwards.
+                    run_corr_fixture(
+                        &mut session,
+                        &settings_path,
+                        &mut window,
+                        &mut corr_session_counter,
+                        *expected_pid,
+                        expected_class.clone(),
+                        expected_focus_id.clone(),
+                        false,
                     );
                     continue;
                 }
@@ -1428,6 +1446,7 @@ pub(crate) mod app {
         expected_pid: Option<u32>,
         expected_class: Option<String>,
         expected_focus_id: Option<String>,
+        offer_correction: bool,
     ) {
         if session.is_some() {
             note_error("diag corr fixture: busy");
@@ -1485,9 +1504,11 @@ pub(crate) mod app {
         // element before any SendInput; a Chrome top-level class/pid cannot
         // tell an omnibox from a web field. Production dictation keeps
         // following the user's actual focus and is untouched.
-        let focus_probe = ld_windows::uia_metadata::focus_probe(foreground as isize);
-        note(&ld_windows::uia_metadata::format_focus_probe(&focus_probe));
-        let actual_focus_id = ld_windows::uia_metadata::focused_automation_id(foreground as isize);
+        let focused_identity = ld_windows::uia_metadata::focused_identity(foreground as isize);
+        note(&ld_windows::uia_metadata::format_focus_probe(
+            &focused_identity.probe,
+        ));
+        let actual_focus_id = focused_identity.automation_id;
         let child_verdict = ld_core::text_commit_plan::child_focus_verdict(
             expected_focus_id.as_deref(),
             actual_focus_id.as_deref(),
@@ -1547,9 +1568,14 @@ pub(crate) mod app {
             text.chars().count(),
             live.target.readback_provenance()
         ));
-        offer_post_final_correction(&mut live, text, settings_path);
-        *session = None;
-        window.set_status("待命 · 纠错夹具已注入（仅验证纠错管线，非 ASR）", false);
+        if offer_correction {
+            offer_post_final_correction(&mut live, text, settings_path);
+            *session = None;
+            window.set_status("待命 · 纠错夹具已注入（仅验证纠错管线，非 ASR）", false);
+        } else {
+            *session = None;
+            window.set_status("待命 · 仅插入夹具已注入（无纠错条、无播种）", false);
+        }
     }
 
     /// Run one correction bar process: write the init payload to its stdin,
