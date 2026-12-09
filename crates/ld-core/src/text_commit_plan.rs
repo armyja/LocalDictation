@@ -288,6 +288,53 @@ pub fn apply_route_verdict(text_pattern: bool, value_pattern: bool) -> ApplyRout
     }
 }
 
+/// gate60: endpoint-move plan for selecting `[start, end)` (UTF-16 units)
+/// on a cloned UIA document range via `MoveEndpointByUnit`.
+/// The Start endpoint moves forward by `start`; the End endpoint starts at
+/// the document end and must move *backward* by `len - end` - a negative
+/// count of `end - len`. (Microsoft UIA semantics: a positive count moves
+/// an endpoint forward; gate41/43 passed `+(len - end)`, which clamped at
+/// the document end and selected through the very end.) `None` on any
+/// out-of-range or i32-overflowing coordinate: callers refuse instead of
+/// guessing.
+/// Coverage boundary: this is the pure arithmetic/verdict half only.
+/// Whether a provider's `TextUnit_Character` matches UTF-16 units and
+/// honors the signed moved amounts is provider behavior; there is no
+/// COM provider in unit tests. The call-site moved-amount check plus the
+/// selection-text read-back remain the arbiters on a real target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointMovePlan {
+    pub start_move: i32,
+    pub end_move: i32,
+}
+
+pub fn endpoint_move_plan(
+    document_len_utf16: usize,
+    start: usize,
+    end: usize,
+) -> Option<EndpointMovePlan> {
+    if start > end || end > document_len_utf16 {
+        return None;
+    }
+    let start_move = i32::try_from(start).ok()?;
+    let end_move = i32::try_from(end).ok()? - i32::try_from(document_len_utf16).ok()?;
+    Some(EndpointMovePlan {
+        start_move,
+        end_move,
+    })
+}
+
+/// gate60: a provider move is proven only when both endpoints report the
+/// full requested signed amount. A short actual amount (providers may
+/// move less than requested) is unproven and the caller must not select.
+pub fn endpoint_moves_sufficient(
+    plan: &EndpointMovePlan,
+    actual_start_move: i32,
+    actual_end_move: i32,
+) -> bool {
+    actual_start_move == plan.start_move && actual_end_move == plan.end_move
+}
+
 /// gate49: the fixture child-focus verdict. The synthetic-acceptance fixture
 /// compares the intended sub-control (UIA AutomationId of the focused element)
 /// against the real focused element before any SendInput; production dictation
@@ -1019,6 +1066,77 @@ pub fn final_context_verdict(
     match (initial_position, observed_position) {
         (Some(initial), Some(observed)) if initial == observed => FinalContext::Allow,
         _ => FinalContext::Refuse,
+    }
+}
+
+#[cfg(test)]
+mod gate60_endpoint_move_tests {
+    use super::{endpoint_move_plan, endpoint_moves_sufficient, EndpointMovePlan};
+
+    /// Sign regression (gate41/43): with `end < len` the End endpoint must
+    /// move backward. The old `+(len - end)` plan is exactly the
+    /// insufficient/wrong-direction actual this verdict rejects.
+    #[test]
+    fn end_before_document_end_moves_backward() {
+        let plan = endpoint_move_plan(7, 0, 3).expect("in range");
+        assert_eq!(
+            plan,
+            EndpointMovePlan {
+                start_move: 0,
+                end_move: -4
+            }
+        );
+        assert!(endpoint_moves_sufficient(&plan, 0, -4));
+        assert!(!endpoint_moves_sufficient(&plan, 0, 4));
+        assert!(!endpoint_moves_sufficient(&plan, 0, -2));
+        assert!(!endpoint_moves_sufficient(&plan, 1, -4));
+    }
+
+    #[test]
+    fn end_at_document_end_needs_no_end_move() {
+        let plan = endpoint_move_plan(7, 0, 7).expect("in range");
+        assert_eq!(
+            plan,
+            EndpointMovePlan {
+                start_move: 0,
+                end_move: 0
+            }
+        );
+        assert!(endpoint_moves_sufficient(&plan, 0, 0));
+        // Collapsed caret at the document end.
+        let plan = endpoint_move_plan(7, 7, 7).expect("in range");
+        assert_eq!(
+            plan,
+            EndpointMovePlan {
+                start_move: 7,
+                end_move: 0
+            }
+        );
+        assert!(endpoint_moves_sufficient(&plan, 7, 0));
+    }
+
+    #[test]
+    fn collapsed_caret_mid_document_moves_both_endpoints() {
+        let plan = endpoint_move_plan(7, 3, 3).expect("in range");
+        assert_eq!(
+            plan,
+            EndpointMovePlan {
+                start_move: 3,
+                end_move: -4
+            }
+        );
+        assert!(endpoint_moves_sufficient(&plan, 3, -4));
+        assert!(!endpoint_moves_sufficient(&plan, 3, 0));
+    }
+
+    #[test]
+    fn out_of_range_and_overflow_are_refused() {
+        assert_eq!(endpoint_move_plan(7, 4, 3), None);
+        assert_eq!(endpoint_move_plan(7, 0, 8), None);
+        assert_eq!(endpoint_move_plan(7, 8, 8), None);
+        let huge = (i32::MAX as usize) + 1;
+        assert_eq!(endpoint_move_plan(huge, 0, 0), None);
+        assert_eq!(endpoint_move_plan(usize::MAX, 0, 1), None);
     }
 }
 

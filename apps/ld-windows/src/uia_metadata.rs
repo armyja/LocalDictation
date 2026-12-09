@@ -666,45 +666,113 @@ fn collect_matches(
     }
 }
 
+/// gate60: numeric diagnostics from one span selection attempt (UTF-16
+/// document length plus the signed endpoint amounts the provider actually
+/// reported). Returned to the caller for `note()` logging - this layer
+/// never logs or sees document text.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpanSelectDiag {
+    pub doc_len_utf16: usize,
+    pub moved_start: i32,
+    pub moved_end: i32,
+}
+
+pub fn format_span_select_diag(
+    start: usize,
+    end: usize,
+    diag: &SpanSelectDiag,
+    ok: bool,
+) -> String {
+    format!(
+        "diag uia select span: span={}..{} doc_len_utf16={} moved_start={} moved_end={} ok={}",
+        start, end, diag.doc_len_utf16, diag.moved_start, diag.moved_end, ok
+    )
+}
+
+/// gate60: shared selection core for `select_span_on_element` and
+/// `select_document_span`. The cloned document range's Start moves
+/// forward by `start`; its End (initially at the document end) moves
+/// backward by `len - end` (negative count - the gate41/43 `+(len - end)`
+/// clamped at the document end and selected through the very end). Both
+/// endpoints must report the full requested signed moved amount, or the
+/// selection is unproven and `None` is returned: providers may move less
+/// than requested, and `TextUnit_Character` is not assumed equal to UTF-16
+/// units on every provider. The caller's selection-text read-back remains
+/// the final arbiter.
+fn select_span_on_pattern(
+    pattern: &IUIAutomationTextPattern,
+    start: usize,
+    end: usize,
+) -> (Option<String>, SpanSelectDiag) {
+    let document = match unsafe { pattern.DocumentRange().ok() } {
+        Some(document) => document,
+        None => return (None, SpanSelectDiag::default()),
+    };
+    let document_text = match unsafe { document.GetText(-1).ok() } {
+        Some(text) => text,
+        None => return (None, SpanSelectDiag::default()),
+    };
+    let len = document_text.len();
+    let plan = ld_core::text_commit_plan::endpoint_move_plan(len, start, end);
+    let mut diag = SpanSelectDiag {
+        doc_len_utf16: len,
+        moved_start: 0,
+        moved_end: 0,
+    };
+    let selected = (|| {
+        let plan = plan?;
+        let mut range: IUIAutomationTextRange = unsafe { document.Clone().ok()? };
+        diag.moved_start = unsafe {
+            range
+                .MoveEndpointByUnit(
+                    TextPatternRangeEndpoint_Start,
+                    TextUnit_Character,
+                    plan.start_move,
+                )
+                .ok()?
+        };
+        diag.moved_end = unsafe {
+            range
+                .MoveEndpointByUnit(
+                    TextPatternRangeEndpoint_End,
+                    TextUnit_Character,
+                    plan.end_move,
+                )
+                .ok()?
+        };
+        if !ld_core::text_commit_plan::endpoint_moves_sufficient(
+            &plan,
+            diag.moved_start,
+            diag.moved_end,
+        ) {
+            return None;
+        }
+        unsafe { range.Select().ok()? };
+        let selection = unsafe { pattern.GetSelection().ok()? };
+        let length = unsafe { selection.Length().ok()? };
+        if length < 1 {
+            return None;
+        }
+        let range = unsafe { selection.GetElement(0).ok()? };
+        let text = unsafe { range.GetText(-1).ok()? };
+        Some(text.to_string())
+    })();
+    (selected, diag)
+}
+
 /// gate43: select the character span `[start, end)` on one resolved element
 /// and read the selection back through its own TextPattern.
+/// gate60: endpoint logic lives in `select_span_on_pattern`.
 pub fn select_span_on_element(
     element: &IUIAutomationElement,
     start: usize,
     end: usize,
-) -> Option<String> {
-    let pattern = pattern_of(element)?;
-    let document = unsafe { pattern.DocumentRange().ok()? };
-    let document_text = unsafe { document.GetText(-1).ok()? };
-    let len = document_text.len();
-    let mut range: IUIAutomationTextRange = unsafe { document.Clone().ok()? };
-    unsafe {
-        range
-            .MoveEndpointByUnit(
-                TextPatternRangeEndpoint_Start,
-                TextUnit_Character,
-                start as i32,
-            )
-            .ok()?
+) -> (Option<String>, SpanSelectDiag) {
+    let pattern = match pattern_of(element) {
+        Some(pattern) => pattern,
+        None => return (None, SpanSelectDiag::default()),
     };
-    unsafe {
-        range
-            .MoveEndpointByUnit(
-                TextPatternRangeEndpoint_End,
-                TextUnit_Character,
-                (len as i32) - (end as i32),
-            )
-            .ok()?
-    };
-    unsafe { range.Select().ok()? };
-    let selection = unsafe { pattern.GetSelection().ok()? };
-    let length = unsafe { selection.Length().ok()? };
-    if length < 1 {
-        return None;
-    }
-    let range = unsafe { selection.GetElement(0).ok()? };
-    let text = unsafe { range.GetText(-1).ok()? };
-    Some(text.to_string())
+    select_span_on_pattern(&pattern, start, end)
 }
 
 /// gate43: read-only tree probe distinguishing Value-only controls, Document
@@ -1214,42 +1282,21 @@ pub fn capability_probe(window: isize) -> (bool, bool) {
 /// gate41: select the character span `[start, end)` of the document by moving
 /// the endpoints of a cloned document range - no offset compensation, the
 /// selection is read back through TextPattern and returned for verification.
-pub fn select_document_span(window: isize, start: usize, end: usize) -> Option<String> {
+/// gate60: endpoint logic lives in `select_span_on_pattern` (shared with
+/// `select_span_on_element`).
+pub fn select_document_span(
+    window: isize,
+    start: usize,
+    end: usize,
+) -> (Option<String>, SpanSelectDiag) {
     let pattern = match focused_element_pinned(window).as_ref().and_then(pattern_of) {
         Some(pattern) => pattern,
-        None => window_route_pattern(window)?,
+        None => match window_route_pattern(window) {
+            Some(pattern) => pattern,
+            None => return (None, SpanSelectDiag::default()),
+        },
     };
-    let document = unsafe { pattern.DocumentRange().ok()? };
-    let document_text = unsafe { document.GetText(-1).ok()? };
-    let len = document_text.len();
-    let mut range: IUIAutomationTextRange = unsafe { document.Clone().ok()? };
-    unsafe {
-        range
-            .MoveEndpointByUnit(
-                TextPatternRangeEndpoint_Start,
-                TextUnit_Character,
-                start as i32,
-            )
-            .ok()?
-    };
-    unsafe {
-        range
-            .MoveEndpointByUnit(
-                TextPatternRangeEndpoint_End,
-                TextUnit_Character,
-                (len as i32) - (end as i32),
-            )
-            .ok()?
-    };
-    unsafe { range.Select().ok()? };
-    let selection = unsafe { pattern.GetSelection().ok()? };
-    let length = unsafe { selection.Length().ok()? };
-    if length < 1 {
-        return None;
-    }
-    let range = unsafe { selection.GetElement(0).ok()? };
-    let text = unsafe { range.GetText(-1).ok()? };
-    Some(text.to_string())
+    select_span_on_pattern(&pattern, start, end)
 }
 
 /// Read-only TextPattern observation for the span-verification step of the

@@ -822,9 +822,18 @@ impl KeyboardTarget {
                 if !delete && !self.written.is_empty() {
                     if let Some(start) = self.written_start {
                         let end = start + self.written.len();
-                        if let Some(selected) =
-                            crate::uia_metadata::select_document_span(self.target.focus, start, end)
-                        {
+                        let (selected, select_diag) = crate::uia_metadata::select_document_span(
+                            self.target.focus,
+                            start,
+                            end,
+                        );
+                        crate::app::note(&crate::uia_metadata::format_span_select_diag(
+                            start,
+                            end,
+                            &select_diag,
+                            selected.is_some(),
+                        ));
+                        if let Some(selected) = selected {
                             if selected == String::from_utf16_lossy(&self.written) {
                                 delete = true;
                             }
@@ -873,9 +882,15 @@ impl KeyboardTarget {
             return false;
         };
         let end = start + self.written.len();
-        if let Some(selected) =
-            crate::uia_metadata::select_document_span(self.target.focus, start, end)
-        {
+        let (selected, select_diag) =
+            crate::uia_metadata::select_document_span(self.target.focus, start, end);
+        crate::app::note(&crate::uia_metadata::format_span_select_diag(
+            start,
+            end,
+            &select_diag,
+            selected.is_some(),
+        ));
+        if let Some(selected) = selected {
             if selected == String::from_utf16_lossy(&self.written) {
                 return true;
             }
@@ -1163,13 +1178,24 @@ pub fn apply_keyboard_span(
                 let (written_start, written_len) =
                     own.ok_or_else(|| "无可核对的自有写入片段，已停止替换".to_string())?;
                 let _ = (written_start, written_len);
-                let selected = crate::uia_metadata::select_span_on_element(&element, start, end)
-                    .ok_or_else(|| "UIA 选区不可核验，apply 已停止".to_string())?;
+                let (selected, select_diag) =
+                    crate::uia_metadata::select_span_on_element(&element, start, end);
+                crate::app::note(&crate::uia_metadata::format_span_select_diag(
+                    start,
+                    end,
+                    &select_diag,
+                    selected.is_some(),
+                ));
+                let selected =
+                    selected.ok_or_else(|| "UIA 选区不可核验，apply 已停止".to_string())?;
                 if selected.encode_utf16().collect::<Vec<u16>>() != expected_wrong {
                     crate::app::note(&format!(
-                        "diag corr select mismatch: expected_len={} observed_len={}",
+                        "diag corr select mismatch: span={}..{} expected_len_utf16={} observed_len_utf16={} doc_len_utf16={}",
+                        start,
+                        end,
                         expected_wrong.len(),
-                        selected.chars().count(),
+                        selected.encode_utf16().count(),
+                        now_doc.as_deref().map_or(0, |doc| doc.len()),
                     ));
                     return Err("选区读回与错文不符，apply 已停止".into());
                 }
