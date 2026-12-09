@@ -23,6 +23,10 @@ pub const TEST_RECORDING_STOP_FLAG: &str = "--test-recording-stop";
 /// path without ASR. Release rejects every control flag, so this stays
 /// Debug-only without touching release behaviour.
 pub const TEST_CORR_FIXTURE_FLAG: &str = "--test-corr-fixture";
+/// gate61: Debug-only deterministic apply for the pending synthetic
+/// fixture correction (preset candidate, `remember=false`). Carries no
+/// expectation or payload flags by design: the client names nothing.
+pub const TEST_CORR_APPLY_FLAG: &str = "--test-corr-apply";
 pub const TEST_INSERT_FIXTURE_FLAG: &str = "--test-insert-fixture";
 pub const TEST_INSERT_DRY_FLAG: &str = "--test-insert-dry";
 
@@ -31,6 +35,9 @@ pub enum ControlCommand {
     Start,
     Stop,
     CorrFixture,
+    /// gate61: deterministic preset apply for the pending fixture
+    /// correction; the wire form carries no words, window, or expectation.
+    CorrApplyFixture,
     /// gate52: insert-only synthetic entry - same normal commit and preflight
     /// path, no correction bar, no seeding.
     InsertFixture,
@@ -45,6 +52,7 @@ impl ControlCommand {
             Self::Start => "start",
             Self::Stop => "stop",
             Self::CorrFixture => "corr",
+            Self::CorrApplyFixture => "corr-apply",
             Self::InsertFixture => "insert",
             Self::InsertDry => "dry",
         }
@@ -127,6 +135,10 @@ pub fn split_control_command(
             }
             None if arg == TEST_CORR_FIXTURE_FLAG => {
                 command = Some(ControlCommand::CorrFixture);
+                true
+            }
+            None if arg == TEST_CORR_APPLY_FLAG => {
+                command = Some(ControlCommand::CorrApplyFixture);
                 true
             }
             None if arg == TEST_INSERT_FIXTURE_FLAG => {
@@ -288,6 +300,12 @@ mod tests {
             (None, Some(1), Some("ld-textarea-1".to_string()))
         );
         assert_eq!(command, Some(ControlCommand::CorrFixture));
+        assert!(remaining.is_empty());
+
+        // gate61: the deterministic fixture-apply flag splits the same way.
+        let (command, remaining) =
+            split_control_command(["--test-corr-apply".to_string()].into_iter());
+        assert_eq!(command, Some(ControlCommand::CorrApplyFixture));
         assert!(remaining.is_empty());
 
         let (command, remaining) = split_control_command(["--other".to_string()].into_iter());

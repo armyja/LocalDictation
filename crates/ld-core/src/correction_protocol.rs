@@ -215,6 +215,42 @@ pub fn apply_decision(
     }
 }
 
+/// gate61: the pending synthetic-fixture correction a Debug-only
+/// deterministic apply may act on. `preset_right` is the first candidate
+/// captured when the fixture suggestion was offered; the deterministic
+/// entry never accepts a client-supplied right side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixturePendingApply {
+    pub wrong: String,
+    pub preset_right: Option<String>,
+}
+
+/// gate61: eligibility verdict for the Debug-only deterministic fixture
+/// apply (`--test-corr-apply`). Only the pending synthetic fixture may be
+/// acted on, only with its preset candidate, and only once: the caller
+/// consumes the pending entry on every terminal outcome, so a duplicate
+/// or post-close request observes `pending == None` (or a dead channel)
+/// and is refused. Real (non-fixture) correction offers never register a
+/// pending entry, so they are refused here as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixtureApplyDecision {
+    SendPresetApply,
+    RefuseNoActiveFixture,
+    RefuseNoPresetCandidate,
+}
+
+pub fn fixture_apply_decision(pending: Option<&FixturePendingApply>) -> FixtureApplyDecision {
+    match pending {
+        None => FixtureApplyDecision::RefuseNoActiveFixture,
+        Some(pending) => match pending.preset_right.as_deref() {
+            Some(right) if !right.is_empty() && right != pending.wrong => {
+                FixtureApplyDecision::SendPresetApply
+            }
+            _ => FixtureApplyDecision::RefuseNoPresetCandidate,
+        },
+    }
+}
+
 /// The `init` payload the main process writes to the correction bar's stdin.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CorrectionInit {
@@ -376,6 +412,37 @@ mod tests {
         assert_eq!(
             parse_correction_request(r#"{"action":"teleport","wrong":"a","right":"b"}"#).unwrap(),
             CorrectionRequest::Unknown
+        );
+    }
+
+    #[test]
+    fn fixture_apply_decision_scope_locks_to_pending_preset() {
+        use super::{fixture_apply_decision, FixtureApplyDecision, FixturePendingApply};
+        // No active fixture (never offered, already consumed, or expired):
+        // refused - a real ASR correction offer never registers here.
+        assert_eq!(
+            fixture_apply_decision(None),
+            FixtureApplyDecision::RefuseNoActiveFixture
+        );
+        // Pending without a usable preset candidate: refused.
+        for preset_right in [None, Some(String::new()), Some("不然是".to_string())] {
+            let pending = FixturePendingApply {
+                wrong: "不然是".to_string(),
+                preset_right,
+            };
+            assert_eq!(
+                fixture_apply_decision(Some(&pending)),
+                FixtureApplyDecision::RefuseNoPresetCandidate
+            );
+        }
+        // The one eligible shape: pending fixture + preset candidate.
+        let pending = FixturePendingApply {
+            wrong: "不然是".to_string(),
+            preset_right: Some("不认识".to_string()),
+        };
+        assert_eq!(
+            fixture_apply_decision(Some(&pending)),
+            FixtureApplyDecision::SendPresetApply
         );
     }
 

@@ -188,6 +188,7 @@ pub fn parse_wire_line(line: &str) -> Option<(ControlCommand, Option<TargetExpec
     let mut words = line.split_whitespace();
     let command = match words.next()? {
         "corr" => ControlCommand::CorrFixture,
+        "corr-apply" => ControlCommand::CorrApplyFixture,
         "insert" => ControlCommand::InsertFixture,
         "dry" => ControlCommand::InsertDry,
         _ => return None,
@@ -220,6 +221,7 @@ fn hotkey_event_for(
     };
     match command {
         ControlCommand::CorrFixture => HotkeyEvent::CorrFixture(pid, class, focus_id),
+        ControlCommand::CorrApplyFixture => HotkeyEvent::CorrApplyFixture,
         ControlCommand::InsertFixture => HotkeyEvent::InsertFixture(pid, class, focus_id),
         ControlCommand::InsertDry => HotkeyEvent::InsertDry(pid, class, focus_id),
         _ => HotkeyEvent::TriggerDown,
@@ -398,6 +400,7 @@ mod tests {
     fn wire_round_trips_every_command_and_expectation() {
         for command in [
             ControlCommand::CorrFixture,
+            ControlCommand::CorrApplyFixture,
             ControlCommand::InsertFixture,
             ControlCommand::InsertDry,
         ] {

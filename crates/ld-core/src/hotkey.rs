@@ -37,6 +37,13 @@ pub enum HotkeyEvent {
     InsertFixture(Option<u32>, Option<String>, Option<String>),
     /// gate54: dry verification entry (no write).
     InsertDry(Option<u32>, Option<String>, Option<String>),
+    /// gate61: Debug-only deterministic fixture apply. Forwards the preset
+    /// candidate `Apply { remember: false }` for the currently pending
+    /// synthetic fixture correction through the same request chain as a
+    /// correction-bar click. Carries no payload by design: the client
+    /// cannot name a wrong/right pair or a window. Ignored by the machine
+    /// like the fixture entries above.
+    CorrApplyFixture,
 }
 
 /// Actions the integration layer must carry out.
@@ -142,7 +149,8 @@ impl HoldHotkeyMachine {
             // by the integration layer before `handle` is called.
             HotkeyEvent::CorrFixture(..)
             | HotkeyEvent::InsertFixture(..)
-            | HotkeyEvent::InsertDry(..) => None,
+            | HotkeyEvent::InsertDry(..)
+            | HotkeyEvent::CorrApplyFixture => None,
         }
     }
 }
@@ -166,6 +174,9 @@ mod tests {
             machine.handle(HotkeyEvent::CorrFixture(None, None, None)),
             None
         );
+        // gate61: the deterministic fixture apply is likewise ignored and
+        // leaves the machine idle (intercepted by the integration layer).
+        assert_eq!(machine.handle(HotkeyEvent::CorrApplyFixture), None);
         // The fixture must not consume a session id or change state: the
         // next physical press still starts session 1.
         assert_eq!(

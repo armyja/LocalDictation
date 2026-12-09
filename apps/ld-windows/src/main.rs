@@ -119,6 +119,27 @@ pub(crate) mod app {
         started_at: Instant,
     }
 
+    /// gate61: injection channel back into one correction-bar session
+    /// thread, plus its liveness flag (cleared when the bar process's
+    /// stdout reaches EOF). The deterministic fixture apply sends through
+    /// the same channel the bar's own stdout lines arrive on, so the
+    /// request takes the identical parse/apply/reply chain as a UI click.
+    struct CorrInjectChannel {
+        inject_tx: std::sync::mpsc::Sender<String>,
+        alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    /// gate61: the one pending synthetic-fixture correction the Debug-only
+    /// deterministic apply may act on. Registered only by the
+    /// `--test-corr-fixture` offer path; real ASR offers never register.
+    /// Consumed on every terminal outcome (sent, refused, expired), so
+    /// duplicate or post-close requests are refused.
+    struct PendingFixtureApply {
+        view: ld_core::correction_protocol::FixturePendingApply,
+        inject_tx: std::sync::mpsc::Sender<String>,
+        alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
     impl LiveSession {
         fn target_ids(&self) -> (isize, isize) {
             self.target.target_ids()
@@ -842,6 +863,9 @@ pub(crate) mod app {
             // Session ids for the Debug-only correction-fixture entry; kept
             // out of HoldHotkeyMachine so physical ids stay untouched.
             let mut corr_session_counter: u64 = 0;
+            // gate61: the pending synthetic fixture correction the
+            // deterministic `--test-corr-apply` may act on (consumed once).
+            let mut pending_fixture_apply: Option<PendingFixtureApply> = None;
             while let Ok(event) = hotkey_events.try_recv() {
                 note(&format!("diag loop recv {event:?}"));
                 if let HotkeyEvent::CorrFixture(expected_pid, expected_class, expected_focus_id) =
@@ -855,6 +879,7 @@ pub(crate) mod app {
                         *expected_pid,
                         expected_class.clone(),
                         expected_focus_id.clone(),
+                        &mut pending_fixture_apply,
                         true,
                     );
                     continue;
@@ -884,8 +909,15 @@ pub(crate) mod app {
                         *expected_pid,
                         expected_class.clone(),
                         expected_focus_id.clone(),
+                        &mut pending_fixture_apply,
                         false,
                     );
+                    continue;
+                }
+                if let HotkeyEvent::CorrApplyFixture = &event {
+                    // gate61: deterministic preset apply for the pending
+                    // synthetic fixture only (Debug control channel).
+                    run_corr_apply_fixture(&mut pending_fixture_apply, &mut window);
                     continue;
                 }
                 let action = machine.handle(event);
@@ -1388,10 +1420,14 @@ pub(crate) mod app {
     /// span and, when found, spawn `ld-settings --correction` with the init
     /// payload. Replies are handled by [`spawn_correction_session`].
     #[cfg(windows)]
-    fn offer_post_final_correction(live: &mut LiveSession, text: &str, settings_path: &Path) {
+    fn offer_post_final_correction(
+        live: &mut LiveSession,
+        text: &str,
+        settings_path: &Path,
+    ) -> Option<PendingFixtureApply> {
         let profile = match load_runtime_profile(settings_path) {
             Ok(profile) => profile,
-            Err(_) => return,
+            Err(_) => return None,
         };
         let nearby = live
             .target
@@ -1405,7 +1441,7 @@ pub(crate) mod app {
             text, &nearby, &profile, now_ns, 24,
         ) {
             Some(suggestion) => suggestion,
-            None => return,
+            None => return None,
         };
         let (rel_start, rel_end) =
             ld_core::correction_protocol::wrong_span_utf16(text, &suggestion);
@@ -1413,7 +1449,7 @@ pub(crate) mod app {
         // relative span against a residual document rejected every correction.
         let Some((start, end)) = live.target.absolute_correction_span(rel_start, rel_end) else {
             note("diag correction bar: span unmappable (no write offset recorded)");
-            return;
+            return None;
         };
         let (active, control) = live.target_ids();
         let _ = active;
@@ -1433,7 +1469,7 @@ pub(crate) mod app {
             rect: None,
             has_rect: false,
         };
-        spawn_correction_session(
+        let channel = spawn_correction_session(
             settings_path.to_path_buf(),
             init,
             control,
@@ -1441,12 +1477,22 @@ pub(crate) mod app {
             end,
             suggestion.wrong.clone(),
             apply_state,
-        );
+        )?;
         note(&format!(
             "diag correction bar: offered wrong_len={} candidates={}",
             suggestion.wrong.chars().count(),
             suggestion.candidates.len()
         ));
+        // gate61: only the fixture offer path registers this as pending;
+        // real ASR callers discard the return value.
+        Some(PendingFixtureApply {
+            view: ld_core::correction_protocol::FixturePendingApply {
+                wrong: suggestion.wrong.clone(),
+                preset_right: suggestion.candidates.first().cloned(),
+            },
+            inject_tx: channel.inject_tx,
+            alive: channel.alive,
+        })
     }
 
     /// Debug-only deterministic correction-bar acceptance entry (gate23,
@@ -1527,6 +1573,65 @@ pub(crate) mod app {
         );
     }
 
+    /// gate61: Debug-only deterministic apply for the pending synthetic
+    /// fixture correction. The client verb carries no payload; the preset
+    /// candidate and wrong text come from the pending entry registered at
+    /// fixture-offer time, and the request line enters the same bar-session
+    /// channel a UI click uses, so target/focus/selection proof, lexicon
+    /// ordering (remember=false here), reply and close are unchanged.
+    /// Every outcome consumes the pending entry: a duplicate request or a
+    /// request after the bar session ended is refused loudly.
+    fn run_corr_apply_fixture(
+        pending: &mut Option<PendingFixtureApply>,
+        window: &mut NativeWindow,
+    ) {
+        use ld_core::correction_protocol::FixtureApplyDecision;
+        let decision =
+            ld_core::correction_protocol::fixture_apply_decision(pending.as_ref().map(|p| &p.view));
+        note(&format!(
+            "diag corr fixture apply: received decision={decision:?}"
+        ));
+        match decision {
+            FixtureApplyDecision::SendPresetApply => {
+                let p = pending.take().expect("SendPresetApply implies pending");
+                if !p.alive.load(std::sync::atomic::Ordering::SeqCst) {
+                    note_error("diag corr fixture apply: refused expired (bar session ended)");
+                    window.set_status("纠错夹具 Apply 拒绝 · 纠错条会话已结束（过期请求）", false);
+                    return;
+                }
+                let right = p.view.preset_right.as_deref().unwrap_or_default();
+                let line = ld_core::correction_protocol::format_request(
+                    "apply",
+                    &p.view.wrong,
+                    right,
+                    false,
+                );
+                match p.inject_tx.send(line) {
+                    Ok(()) => {
+                        note("diag corr fixture apply: forwarded preset apply remember=false");
+                        window.set_status("纠错夹具确定性 Apply 已转发（仅应用）", false);
+                    }
+                    Err(_) => {
+                        note_error("diag corr fixture apply: refused expired (channel closed)");
+                        window.set_status(
+                            "纠错夹具 Apply 拒绝 · 纠错条会话已结束（过期请求）",
+                            false,
+                        );
+                    }
+                }
+            }
+            FixtureApplyDecision::RefuseNoActiveFixture => {
+                note_error("diag corr fixture apply: refused no active fixture");
+                window.set_status("纠错夹具 Apply 拒绝 · 无活动纠错夹具", false);
+            }
+            FixtureApplyDecision::RefuseNoPresetCandidate => {
+                *pending = None;
+                note_error("diag corr fixture apply: refused no preset candidate");
+                window.set_status("纠错夹具 Apply 拒绝 · 无预置候选", false);
+            }
+        }
+    }
+
     fn run_corr_fixture(
         session: &mut Option<LiveSession>,
         settings_path: &Path,
@@ -1535,6 +1640,7 @@ pub(crate) mod app {
         expected_pid: Option<u32>,
         expected_class: Option<String>,
         expected_focus_id: Option<String>,
+        pending_fixture: &mut Option<PendingFixtureApply>,
         offer_correction: bool,
     ) {
         if session.is_some() {
@@ -1662,7 +1768,10 @@ pub(crate) mod app {
             live.target.readback_provenance()
         ));
         if offer_correction {
-            offer_post_final_correction(&mut live, text, settings_path);
+            if let Some(registered) = offer_post_final_correction(&mut live, text, settings_path) {
+                note("diag corr fixture: pending preset apply registered");
+                *pending_fixture = Some(registered);
+            }
             *session = None;
             window.set_status("待命 · 纠错夹具已注入（仅验证纠错管线，非 ASR）", false);
         } else {
@@ -1684,7 +1793,7 @@ pub(crate) mod app {
         end: usize,
         expected_wrong: String,
         apply_state: Option<crate::input::KeyboardApplyState>,
-    ) {
+    ) -> Option<CorrInjectChannel> {
         use std::io::{BufRead, Write};
         use std::process::{Command, Stdio};
 
@@ -1692,7 +1801,7 @@ pub(crate) mod app {
             Ok(path) => path,
             Err(error) => {
                 note(&format!("diag correction bar: spawn failed {error}"));
-                return;
+                return None;
             }
         };
         let Ok(mut child) = Command::new(&settings_exe)
@@ -1703,33 +1812,50 @@ pub(crate) mod app {
             .spawn()
         else {
             note("diag correction bar: spawn failed (process)");
-            return;
+            return None;
         };
         let Some(mut stdin) = child.stdin.take() else {
             note("diag correction bar: spawn failed (stdin)");
-            return;
+            return None;
         };
         let Ok(payload) = serde_json::to_string(&init) else {
-            return;
+            return None;
         };
         if writeln!(stdin, "{payload}").is_err() {
             note("diag correction bar: init write failed");
-            return;
+            return None;
         }
         let Some(stdout) = child.stdout.take() else {
-            return;
+            return None;
         };
         let reader = std::io::BufReader::new(stdout);
         // The bar is a child process: its pid identifies the foreground
         // window while the bar is open, for the bounded diagnostics below.
         let bar_pid = child.id();
+        // gate61: the bar's stdout lines and synthetic fixture-apply lines
+        // converge on one channel consumed by the same request loop below,
+        // so a deterministic apply takes the identical parse/apply/reply
+        // chain as a bar click. EOF on the bar stdout clears liveness.
+        let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let forward_alive = std::sync::Arc::clone(&alive);
+        let forward_tx = line_tx.clone();
+        std::thread::spawn(move || {
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                if forward_tx.send(line).is_err() {
+                    break;
+                }
+            }
+            forward_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        let thread_alive = std::sync::Arc::clone(&alive);
         std::thread::spawn(move || {
             let profile = load_runtime_profile(&settings_path).ok();
             let db = ld_core::lexicon_store::LexiconDb::new(ld_core::lexicon_store::lexicon_path(
                 &settings_path,
             ));
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
+            while let Ok(line) = line_rx.recv() {
                 let request =
                     match ld_core::correction_protocol::parse_correction_request(line.trim()) {
                         Ok(request) => request,
@@ -1883,8 +2009,13 @@ pub(crate) mod app {
                 }
                 let _ = stdin.flush();
             }
+            thread_alive.store(false, std::sync::atomic::Ordering::SeqCst);
             let _ = child.wait();
         });
+        Some(CorrInjectChannel {
+            inject_tx: line_tx,
+            alive,
+        })
     }
 
     #[cfg(windows)]
