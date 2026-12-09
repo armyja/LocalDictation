@@ -1498,6 +1498,23 @@ pub(crate) mod app {
                         Err(_) => continue,
                     };
                 use ld_core::correction_protocol::CorrectionRequest;
+                let action_name = match &request {
+                    CorrectionRequest::Expand => "expand",
+                    CorrectionRequest::Cancel => "cancel",
+                    CorrectionRequest::Suggest { .. } => "suggest",
+                    CorrectionRequest::RememberOnly { .. } => "remember_only",
+                    CorrectionRequest::Apply { .. } => "apply",
+                    CorrectionRequest::InvalidPair { .. } => "invalid_pair",
+                    CorrectionRequest::Unknown => "unknown",
+                };
+                // Bounded diagnostics: action name, whether the correction
+                // target is still the foreground window, and the outcome of
+                // each side effect. Names and booleans only - no fixture
+                // text, transcript or lexicon content reaches the log.
+                note(&format!(
+                    "diag corr action: {action_name} target_foreground={}",
+                    control == win32::foreground_window()
+                ));
                 let reply = match request {
                     CorrectionRequest::Apply {
                         wrong,
@@ -1511,38 +1528,61 @@ pub(crate) mod app {
                             &right,
                             &expected_wrong,
                         );
+                        note(&format!(
+                            "diag corr replace: {}",
+                            if applied.is_ok() { "ok" } else { "failed" }
+                        ));
                         // Python `personalization.remember` raises when
                         // personal learning is paused; mirror that as an
-                        // error reply instead of a silent skip.
+                        // error reply instead of a silent skip. Python also
+                        // writes the lexicon only after the replacement
+                        // succeeded; [`ld_core::correction_protocol::
+                        // apply_decision`] pins that ordering.
                         let learning_on = profile
                             .as_ref()
                             .is_some_and(|profile| profile.learning_enabled());
-                        let remembered = if remember {
-                            if learning_on {
-                                db.confirm(&wrong, &right, "", "manual", "", &wrong, &right)
-                                    .is_ok()
-                            } else {
-                                false
+                        let confirmed = if remember && applied.is_ok() && learning_on {
+                            match db.confirm(&wrong, &right, "", "manual", "", &wrong, &right) {
+                                Ok(()) => Ok(()),
+                                Err(error) => Err(error.to_string()),
                             }
                         } else {
-                            false
+                            Ok(())
                         };
-                        let remember_paused = remember && !learning_on;
-                        let error = match (&applied, remembered, remember_paused) {
-                            (Ok(()), true, _) => {
-                                ld_core::correction_protocol::apply_result_status(true, true)
-                                    .to_string()
+                        note(&format!(
+                            "diag corr remember: {}",
+                            if !remember {
+                                "not requested"
+                            } else if !applied.is_ok() {
+                                "skipped (replace failed)"
+                            } else if !learning_on {
+                                "paused"
+                            } else if confirmed.is_ok() {
+                                "ok"
+                            } else {
+                                "failed"
                             }
-                            (Ok(()), _, true) => "本地学习已暂停，未写入个人词库".to_string(),
-                            (Ok(()), false, false) => {
-                                ld_core::correction_protocol::apply_result_status(true, false)
-                                    .to_string()
-                            }
-                            (Err(error), _, _) => error.clone(),
-                            (Ok(()), _, _) => String::new(),
-                        };
-                        serde_json::json!({"action": "apply_result", "error": error, "close": true})
+                        ));
+                        let (error, close) = ld_core::correction_protocol::apply_decision(
+                            remember,
+                            applied,
+                            learning_on,
+                            confirmed,
+                        );
+                        note(&format!(
+                            "diag corr reply: action=apply_result close={close}"
+                        ));
+                        serde_json::json!({"action": "apply_result", "error": error, "close": close})
                             .to_string()
+                    }
+                    CorrectionRequest::InvalidPair { .. } => {
+                        note("diag corr reply: action=apply_result close=false");
+                        serde_json::json!({
+                            "action": "apply_result",
+                            "error": "原词和正确词都要填写，且内容不能相同。",
+                            "close": false,
+                        })
+                        .to_string()
                     }
                     CorrectionRequest::RememberOnly { wrong, right } => {
                         let learning_on = profile

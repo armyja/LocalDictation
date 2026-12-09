@@ -125,6 +125,12 @@ pub enum CorrectionRequest {
         right: String,
         remember: bool,
     },
+    /// An `apply`/`remember_only` line whose wrong/right pair is empty,
+    /// equal or missing (Python `correction_bar.py`: error reply, bar stays).
+    InvalidPair {
+        wrong: String,
+        right: String,
+    },
     /// `None` reply and no status: the main process ignores the line.
     Unknown,
 }
@@ -161,7 +167,7 @@ pub fn parse_correction_request(line: &str) -> Result<CorrectionRequest, String>
                 .trim()
                 .to_string();
             if wrong.is_empty() || right.is_empty() || wrong == right {
-                return Ok(CorrectionRequest::Unknown);
+                return Ok(CorrectionRequest::InvalidPair { wrong, right });
             }
             match other {
                 "remember_only" => Ok(CorrectionRequest::RememberOnly { wrong, right }),
@@ -174,6 +180,36 @@ pub fn parse_correction_request(line: &str) -> Result<CorrectionRequest, String>
                         .unwrap_or(false),
                 }),
                 _ => Ok(CorrectionRequest::Unknown),
+            }
+        }
+    }
+}
+
+/// Pure parity decision for an `apply` request (Python
+/// `correction_bar.py` handle_apply): the remember write happens **only
+/// after** the replacement succeeded; a failed replacement replies with the
+/// replacement error and keeps the bar open (`close = false`); a remember
+/// failure after a successful replacement still closes the bar. The paused
+/// learning message stays explicit (the acceptance doc pins it) where Python
+/// would show the generic save-failure text.
+pub fn apply_decision(
+    remember: bool,
+    applied: Result<(), String>,
+    learning_on: bool,
+    confirmed: Result<(), String>,
+) -> (String, bool) {
+    match applied {
+        Err(error) => (error, false),
+        Ok(()) => {
+            if !remember {
+                return (apply_result_status(true, false).to_string(), true);
+            }
+            if !learning_on {
+                return ("本地学习已暂停，未写入个人词库".to_string(), true);
+            }
+            match confirmed {
+                Ok(()) => (apply_result_status(true, true).to_string(), true),
+                Err(_) => ("本次已改正；保存词库失败".to_string(), true),
             }
         }
     }
@@ -279,6 +315,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn apply_decision_remembers_only_after_a_successful_replacement() {
+        // Failed replacement: error reply, bar stays open, and the caller
+        // must not have written the lexicon (confirmed is only consulted on
+        // the Ok path).
+        let (error, close) = apply_decision(
+            true,
+            Err("无法核对纠错选区，已停止替换".into()),
+            true,
+            Ok(()),
+        );
+        assert_eq!(error, "无法核对纠错选区，已停止替换");
+        assert!(!close);
+        // Successful replacement without remember.
+        let (status, close) = apply_decision(false, Ok(()), true, Ok(()));
+        assert_eq!(status, "本次已改正；没有写入个人词库");
+        assert!(close);
+        // Successful replacement + remember + learning on + confirm ok.
+        let (status, close) = apply_decision(true, Ok(()), true, Ok(()));
+        assert_eq!(status, "本次已改正，并记入个人词库");
+        assert!(close);
+        // Successful replacement + remember + confirm failure: still closes.
+        let (status, close) = apply_decision(true, Ok(()), true, Err("db busy".into()));
+        assert_eq!(status, "本次已改正；保存词库失败");
+        assert!(close);
+        // Successful replacement + remember + learning paused: loud reply.
+        let (status, close) = apply_decision(true, Ok(()), false, Ok(()));
+        assert_eq!(status, "本地学习已暂停，未写入个人词库");
+        assert!(close);
+    }
+
+    #[test]
+    fn invalid_pair_requests_are_distinguished_from_unknown_actions() {
+        assert_eq!(
+            parse_correction_request(r#"{"action":"apply","wrong":"不然是","right":"不然是"}"#)
+                .unwrap(),
+            CorrectionRequest::InvalidPair {
+                wrong: "不然是".into(),
+                right: "不然是".into()
+            }
+        );
+        assert_eq!(
+            parse_correction_request(r#"{"action":"remember_only","wrong":"","right":"x"}"#)
+                .unwrap(),
+            CorrectionRequest::InvalidPair {
+                wrong: String::new(),
+                right: "x".into()
+            }
+        );
+        // Python checks the pair guard before the action name: an unknown
+        // action with an empty pair is still an invalid pair. Only an
+        // unknown action with a valid pair stays ignored.
+        assert_eq!(
+            parse_correction_request(r#"{"action":"teleport"}"#).unwrap(),
+            CorrectionRequest::InvalidPair {
+                wrong: String::new(),
+                right: String::new()
+            }
+        );
+        assert_eq!(
+            parse_correction_request(r#"{"action":"teleport","wrong":"a","right":"b"}"#).unwrap(),
+            CorrectionRequest::Unknown
+        );
+    }
+
+    #[test]
     fn corr_fixture_satisfies_unique_tail_and_candidate_recall() {
         // Scratch settings dir with no settings.toml: default runtime
         // settings (learning on) plus a seeded lexicon entry whose automatic
@@ -363,15 +464,22 @@ mod tests {
                 remember: true
             }
         );
-        // validation: empty or identical words are ignored like Python's
-        // "原词和正确词都要填写，且内容不能相同。" guard.
+        // validation: empty or identical words are reported back as an
+        // invalid pair (Python's "原词和正确词都要填写，且内容不能相同。"
+        // guard replies with an error and keeps the bar open).
         assert_eq!(
             parse_correction_request(r#"{"action":"apply","wrong":"a","right":"a"}"#).unwrap(),
-            CorrectionRequest::Unknown
+            CorrectionRequest::InvalidPair {
+                wrong: "a".into(),
+                right: "a".into()
+            }
         );
         assert_eq!(
             parse_correction_request(r#"{"action":"apply","wrong":"","right":"b"}"#).unwrap(),
-            CorrectionRequest::Unknown
+            CorrectionRequest::InvalidPair {
+                wrong: String::new(),
+                right: "b".into()
+            }
         );
         assert_eq!(
             parse_correction_request(r#"{"action":"bogus","wrong":"a","right":"b"}"#).unwrap(),
