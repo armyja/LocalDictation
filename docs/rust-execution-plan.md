@@ -469,3 +469,25 @@ gate59（HEAD `4bbac33`）W3：空白 Edge textarea 经 VB-CABLE 播放受控 `0
 - 零实例收口，W3 不立即复测。复用经验已写入手册 `windows-edit-target-ui-playbook.md`：
   每目标用新临时文件并核编辑器内存全文（不只看磁盘 0 字节）；每目标独立进程、启动前设唯一
   不存在的 `LD_CAPTURE_WAV` 路径，运行中改调用方 env 不影响已启动进程。
+
+### 6.21 gate59 VS Code 补测登记（2026-12-09）
+
+- 补测（新 profile + 0 字节新文件）：已证明 `native-edit-context` 是文件编辑器。
+- 但 ValuePattern/TextPattern 均读回单个换行（len=1），未开录；不能推定该换行是恢复内容，
+  初始化字面空串仍未独立确认，不算空白基线通过。
+- 独立 Electron：无安全样本，未测。
+- 后续口径（沿用已有 gate，不为严格空串反复开轮）：以明确非空测试正文 + 核实光标位置 +
+  精确全文判定落点。
+
+### 6.22 gate60 交付：UIA End 端点移动方向修复（待 W3 真机纠错一次判定）
+
+- 修复 gate41/43 两处 End 端点以 `+(len-end)` 前移钳位文末的符号错误：共享核心改为 End 按
+  `end-len` 负数后移，Start/End 均须回 reported 实际移动量全额（不足即不可证、返回 None），
+  纯逻辑计划/判定入 ld-core 并有回归测试（含 end<len、end==len、折叠 caret、越界/溢出拒绝）；
+  选区文本与替换后读回校验不变，诊断统一 UTF-16 长度并记录坐标与实际移动量（不记正文）。
+- 交付 HEAD `46f276e`，包 `LocalDictation-gate60-debug.zip` SHA-256
+  `5046355c04e4200487ec65292f60bcb32f1a216f005dbb41255fa294bf293f71`；Mac 422 passed，Windows
+  参数化门禁 FINAL_GREEN。
+- 待 W3 以 gate60 一次真机 Notepad 纠错判定（同元素/anchor/route、选区读回、后读全文）；
+  本节不预判通过。覆盖边界：纯测试不驱动 COM 提供者，`TextUnit_Character` 与 UTF-16 的等价性
+  及 RichEdit 实际移动量符号约定待真机 diag（`diag uia select span` 的 moved_start/moved_end）证实。

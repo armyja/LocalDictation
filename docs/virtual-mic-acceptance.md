@@ -75,6 +75,9 @@
 证据 `%TEMP%\g59np-round-seg.txt`、`g59np-before/after.png`，`g59np-capture.wav` SHA-256
 `74DB928E544D9111B98F03282160BFA18512E4F5868FFC430429B8F9E9960563`。
 VS Code 隔离 profile 仅登记有条件编辑区落点证据（真空白未独立确认、无本轮 WAV），不算空白基线通过。
+补测（执行计划 §6.21）：新 profile+0 字节新文件已证 `native-edit-context` 为文件编辑器，但
+ValuePattern/TextPattern 均读回单个换行 len=1 未开录，不推定恢复内容；后续沿用已有 gate 以
+明确非空正文+核实光标位置+精确全文判定。独立 Electron 无安全样本。
 
 ## 5. 按应用/进程采录设备隔离评估（2026-12-09，不构建）
 
