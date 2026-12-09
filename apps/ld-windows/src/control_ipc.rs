@@ -1,0 +1,410 @@
+//! Windows pipe plumbing for the Debug recording-control channel.
+//!
+//! The single resident Debug instance owns one named pipe
+//! (`\\.\pipe\LocalDictation.Control.v1`) and writes a `<pid>.lock` file next
+//! to the settings directory. A one-shot `--test-recording-start|stop` client
+//! enumerates those locks, refuses unless exactly one live instance remains,
+//! then sends one command line over the pipe and prints the reply. The server
+//! injects `HotkeyEvent::TriggerDown`/`TriggerUp` into the same channel the
+//! mouse hook uses, so the CLI follows the real hot-key path (state machine,
+//! capture, ASR, commit) without synthesising input events.
+
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex};
+
+use ld_core::hotkey::HotkeyEvent;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
+    PIPE_TYPE_MESSAGE, PIPE_WAIT,
+};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+use crate::control::{
+    client_exit_code, client_selection_message, format_control_response, parse_control_response,
+    parse_lock_pids, select_instance, ControlCommand, ControlResponse, InstanceSelection,
+    CONTROL_PIPE_NAME,
+};
+
+const STILL_ACTIVE: u32 = 259;
+const PIPE_BUFFER: u32 = 4096;
+
+/// `ConnectNamedPipe` reports 535 when the client already connected before
+/// the call; that connection is valid and must be served, not discarded.
+const ERROR_PIPE_CONNECTED: u32 = 535;
+
+/// Bounded connect retry: a client launched in the same instant as the
+/// resident instance can otherwise observe FILE_NOT_FOUND while the server
+/// thread has not created the pipe yet. Retries are short and deadline-bound
+/// so a genuinely absent server still fails loudly and quickly enough.
+pub const CONTROL_CONNECT_RETRY_DEADLINE: std::time::Duration =
+    std::time::Duration::from_millis(2000);
+const CONTROL_CONNECT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn wide(text: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(text)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Live-process check via the process exit code (259 = STILL_ACTIVE).
+pub fn pid_is_live(pid: u32) -> bool {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+/// Resident-instance enumeration: parse the lock directory and classify.
+pub fn select_resident_instance(instances_dir: &std::path::Path) -> InstanceSelection {
+    let pids: Vec<u32> = match std::fs::read_dir(instances_dir) {
+        Ok(entries) => parse_lock_pids(
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned()),
+        ),
+        Err(_) => Vec::new(),
+    };
+    select_instance(pid_is_live, &pids)
+}
+
+fn connect_pipe_over(pipe_name: &str) -> Option<isize> {
+    let name = wide(pipe_name);
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        None
+    } else {
+        Some(handle as isize)
+    }
+}
+
+fn write_all(handle: isize, bytes: &[u8]) -> bool {
+    let mut written = 0u32;
+    let ok = unsafe {
+        WriteFile(
+            handle as _,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    ok != 0
+}
+
+fn read_line(handle: isize) -> Option<String> {
+    let mut buffer = vec![0u8; PIPE_BUFFER as usize];
+    let mut collected = Vec::new();
+    loop {
+        let mut read = 0u32;
+        let ok = unsafe {
+            ReadFile(
+                handle as _,
+                buffer.as_mut_ptr(),
+                PIPE_BUFFER,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || read == 0 {
+            break;
+        }
+        collected.extend_from_slice(&buffer[..read as usize]);
+        if collected.last() == Some(&b'\n') {
+            break;
+        }
+    }
+    if collected.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&collected).trim().to_string())
+}
+
+/// Sends one command over the production pipe and maps the reply to an exit code.
+pub fn send_to_pipe(command: ControlCommand) -> (i32, String) {
+    send_over(CONTROL_PIPE_NAME, command)
+}
+
+/// Sends one command over `pipe_name` with a bounded connect retry.
+pub fn send_over(pipe_name: &str, command: ControlCommand) -> (i32, String) {
+    let deadline = std::time::Instant::now() + CONTROL_CONNECT_RETRY_DEADLINE;
+    let handle = loop {
+        if let Some(handle) = connect_pipe_over(pipe_name) {
+            break handle;
+        }
+        if std::time::Instant::now() >= deadline {
+            return (
+                1,
+                format!("控制命令 {} 失败：无法连接控制管道", command.as_text()),
+            );
+        }
+        std::thread::sleep(CONTROL_CONNECT_RETRY_INTERVAL);
+    };
+    let response = {
+        let line = format!("{}\n", command.as_text());
+        if !write_all(handle, line.as_bytes()) {
+            ControlResponse::Err("写入控制管道失败".to_string())
+        } else {
+            match read_line(handle) {
+                Some(line) => parse_control_response(&line),
+                None => ControlResponse::Err("控制管道未返回响应".to_string()),
+            }
+        }
+    };
+    unsafe { CloseHandle(handle as _) };
+    client_exit_code(command, &response)
+}
+
+/// One-shot client: unique-instance selection, then one pipe round trip.
+pub fn run_client(command: ControlCommand, instances_dir: &std::path::Path) -> (i32, String) {
+    match select_resident_instance(instances_dir) {
+        InstanceSelection::Unique(_) => send_to_pipe(command),
+        selection => {
+            let message = client_selection_message(&selection);
+            (1, format!("控制命令 {} 失败：{message}", command.as_text()))
+        }
+    }
+}
+
+/// Resident pipe server: one named pipe, one command per connection, replied
+/// to and disconnected so the next client can connect. Runs until the process
+/// exits; the instances lock file is the uniqueness gate on the client side.
+pub fn spawn_control_server(
+    senders: Arc<Mutex<Option<SyncSender<HotkeyEvent>>>>,
+) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>) {
+    spawn_control_server_over(senders, CONTROL_PIPE_NAME)
+}
+
+/// Spawns the resident pipe server on `pipe_name`. The returned receiver fires
+/// once the first `CreateNamedPipeW` succeeds, so tests can wait for a
+/// server-ready handshake instead of racing the server thread.
+pub fn spawn_control_server_over(
+    senders: Arc<Mutex<Option<SyncSender<HotkeyEvent>>>>,
+    pipe_name: &str,
+) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>) {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let pipe_name = pipe_name.to_string();
+    let handle = std::thread::Builder::new()
+        .name("ld-control-server".to_string())
+        .spawn(move || {
+            // One pipe instance for the lifetime of the server: recreating it
+            // per connection left a window in which a client could connect
+            // before `ConnectNamedPipe` ran (ERROR_PIPE_CONNECTED) and have
+            // its connection discarded, losing the command with no reply
+            // (gate19b stop round-trip failure). The handle simply returns to
+            // the listening state after `DisconnectNamedPipe`.
+            let pipe = loop {
+                let name = wide(&pipe_name);
+                let pipe = unsafe {
+                    CreateNamedPipeW(
+                        name.as_ptr(),
+                        PIPE_ACCESS_DUPLEX,
+                        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                        1,
+                        PIPE_BUFFER,
+                        PIPE_BUFFER,
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if pipe != INVALID_HANDLE_VALUE {
+                    break pipe;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            };
+            let _ = ready_tx.send(());
+            loop {
+                let connected = unsafe { ConnectNamedPipe(pipe as _, std::ptr::null_mut()) };
+                let last_error = unsafe { GetLastError() };
+                if connected == 0 && last_error != ERROR_PIPE_CONNECTED {
+                    // The client vanished before the connection completed or
+                    // the pipe was interrupted; keep the handle listening and
+                    // retry instead of destroying the instance.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                if let Some(line) = read_line(pipe as isize) {
+                    let response = match line.as_str() {
+                        "start" => dispatch(&senders, HotkeyEvent::TriggerDown),
+                        "stop" => dispatch(&senders, HotkeyEvent::TriggerUp),
+                        other => ControlResponse::Err(format!("unknown command: {other}")),
+                    };
+                    write_all(pipe as isize, format_control_response(&response).as_bytes());
+                    unsafe {
+                        FlushFileBuffers(pipe as _);
+                    }
+                }
+                unsafe {
+                    DisconnectNamedPipe(pipe as _);
+                }
+            }
+        })
+        .expect("cannot spawn the control pipe server thread");
+    (handle, ready_rx)
+}
+
+fn dispatch(
+    senders: &Arc<Mutex<Option<SyncSender<HotkeyEvent>>>>,
+    event: HotkeyEvent,
+) -> ControlResponse {
+    let sender = senders.lock().ok().and_then(|guard| guard.clone());
+    match sender {
+        Some(sender) => match sender.try_send(event) {
+            Ok(()) => ControlResponse::Ok,
+            Err(error) => ControlResponse::Err(format!("控制事件通道满或已关闭：{error}")),
+        },
+        None => ControlResponse::Err("主实例尚未建立按键事件通道".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RT_PIPE: &str = r"\\.\pipe\LocalDictation.ControlTest.RoundTrip";
+    const NS_PIPE: &str = r"\\.\pipe\LocalDictation.ControlTest.NoServer";
+    const LS_PIPE: &str = r"\\.\pipe\LocalDictation.ControlTest.LateServer";
+
+    #[test]
+    fn control_pipe_round_trip_accepts_start_and_stop() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<HotkeyEvent>(8);
+        let senders: Arc<Mutex<Option<SyncSender<HotkeyEvent>>>> = Arc::new(Mutex::new(Some(tx)));
+        let (_server, ready) = spawn_control_server_over(Arc::clone(&senders), RT_PIPE);
+        // Server-ready handshake removes the gate13 startup race: the client
+        // never connects before the first CreateNamedPipeW succeeded.
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("server ready handshake");
+        let (code, message) = send_over(RT_PIPE, ControlCommand::Start);
+        assert_eq!(code, 0, "start round trip failed: {message}");
+        assert!(matches!(rx.recv(), Ok(HotkeyEvent::TriggerDown)));
+        let (code, message) = send_over(RT_PIPE, ControlCommand::Stop);
+        assert_eq!(code, 0, "stop round trip failed: {message}");
+        assert!(matches!(rx.recv(), Ok(HotkeyEvent::TriggerUp)));
+    }
+
+    #[test]
+    fn consecutive_round_trips_on_one_pipe_never_lose_a_reply() {
+        // gate19b regression: the resident server must recycle connections
+        // without dropping commands, so three back-to-back start/stop pairs
+        // on the same pipe name all reply in order.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<HotkeyEvent>(8);
+        let senders: Arc<Mutex<Option<SyncSender<HotkeyEvent>>>> = Arc::new(Mutex::new(Some(tx)));
+        let (_server, ready) = spawn_control_server_over(Arc::clone(&senders), RT_PIPE);
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("server ready handshake");
+        for round in 0..3 {
+            let (code, message) = send_over(RT_PIPE, ControlCommand::Start);
+            assert_eq!(code, 0, "round {round} start failed: {message}");
+            assert!(matches!(rx.recv(), Ok(HotkeyEvent::TriggerDown)));
+            let (code, message) = send_over(RT_PIPE, ControlCommand::Stop);
+            assert_eq!(code, 0, "round {round} stop failed: {message}");
+            assert!(matches!(rx.recv(), Ok(HotkeyEvent::TriggerUp)));
+        }
+    }
+
+    #[test]
+    fn servers_on_distinct_names_do_not_cross_talk() {
+        // Two resident servers with test-only pipe names must not answer each
+        // other's clients: every event lands on the channel of its own pipe.
+        let (tx_a, rx_a) = std::sync::mpsc::sync_channel::<HotkeyEvent>(8);
+        let (tx_b, rx_b) = std::sync::mpsc::sync_channel::<HotkeyEvent>(8);
+        let senders_a: Arc<Mutex<Option<SyncSender<HotkeyEvent>>>> =
+            Arc::new(Mutex::new(Some(tx_a)));
+        let senders_b: Arc<Mutex<Option<SyncSender<HotkeyEvent>>>> =
+            Arc::new(Mutex::new(Some(tx_b)));
+        let (_server_a, ready_a) = spawn_control_server_over(
+            Arc::clone(&senders_a),
+            r"\.\pipe\LocalDictation.ControlTest.CrossA",
+        );
+        let (_server_b, ready_b) = spawn_control_server_over(
+            Arc::clone(&senders_b),
+            r"\.\pipe\LocalDictation.ControlTest.CrossB",
+        );
+        ready_a
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("server A ready");
+        ready_b
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("server B ready");
+        for pipe in [
+            r"\\.\pipe\LocalDictation.ControlTest.CrossA",
+            r"\\.\pipe\LocalDictation.ControlTest.CrossB",
+            r"\\.\pipe\LocalDictation.ControlTest.CrossA",
+        ] {
+            let (code, message) = send_over(pipe, ControlCommand::Start);
+            assert_eq!(code, 0, "cross talk failed on {pipe}: {message}");
+        }
+        assert!(matches!(rx_a.recv(), Ok(HotkeyEvent::TriggerDown)));
+        assert!(matches!(rx_b.recv(), Ok(HotkeyEvent::TriggerDown)));
+        assert!(matches!(rx_a.recv(), Ok(HotkeyEvent::TriggerDown)));
+        assert_eq!(
+            rx_b.try_recv().unwrap_err(),
+            std::sync::mpsc::TryRecvError::Empty
+        );
+    }
+
+    #[test]
+    fn connect_retry_is_bounded_and_fails_loudly_without_a_server() {
+        let start = std::time::Instant::now();
+        let (code, message) = send_over(NS_PIPE, ControlCommand::Start);
+        let elapsed = start.elapsed();
+        assert_eq!(code, 1, "expected loud failure: {message}");
+        assert!(
+            message.contains("无法连接"),
+            "unexpected message: {message}"
+        );
+        assert!(
+            elapsed >= CONTROL_CONNECT_RETRY_DEADLINE,
+            "retry gave up too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < CONTROL_CONNECT_RETRY_DEADLINE + std::time::Duration::from_millis(500),
+            "retry hung past its deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn late_server_is_absorbed_by_the_bounded_connect_retry() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<HotkeyEvent>(8);
+        let senders: Arc<Mutex<Option<SyncSender<HotkeyEvent>>>> = Arc::new(Mutex::new(Some(tx)));
+        // The server appears 200 ms after the client connects, reproducing
+        // the gate13 race deterministically inside the retry window.
+        std::thread::spawn({
+            let senders = Arc::clone(&senders);
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let (_server, _ready) = spawn_control_server_over(senders, LS_PIPE);
+            }
+        });
+        let (code, message) = send_over(LS_PIPE, ControlCommand::Start);
+        assert_eq!(code, 0, "late-server round trip failed: {message}");
+        assert!(matches!(rx.recv(), Ok(HotkeyEvent::TriggerDown)));
+    }
+}
