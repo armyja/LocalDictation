@@ -92,6 +92,17 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate32 W3 终态分支判定：五次拒绝（harness/Store Notepad/Explorer/Edge textarea/omnibox
+未输入）的产品侧根因是 **CommitGuard 的 control==0 零值检查**：gate31 把 keyboard 档
+guard 钉成 control=0 后，`allow_commit` 的 `self.target.control == 0` 分支恒拒
+UnknownTarget ⇒ 连 open 都过不去（`diag corr fixture target: … 无法确认目标输入框`）。
+焦点取样本身无误：`gui_thread_focus` 用全局 `GetForegroundWindow` + 该线程
+GetGUIThreadInfo；产品采样瞬间 Terminal（CASCADIA_HOSTING）确为前台（W3 的客户端从
+Terminal 发起会抬起该控制台），属测试流程夺焦而非产品 API 错误。修正：control==0 改为
+「window 钉住」契约（window 零值与前台漂移仍响亮拒绝，control 漂移交给调用方身份三元组）；
+native 档 control≠0 保持严格零值/变化检查。W3 控制序列修正：fixture 客户端以隐藏控制台
+发起（`Start-Process -WindowStyle Hidden` 或隐藏宿主），目标应用保持前台后再发命令。
+
 gate31 共享失败路径收口（transient HWND）：W3 终态证据（g31-round-seg.txt）显示
 标准 Edit harness 与 Store Notepad 前台均 3 次同形态失败：捕获的 focused HWND
 （InputSite.WindowClass，控制台宿主/Store 输入站点窗口）**在捕获后毫秒级被重建**，

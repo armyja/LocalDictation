@@ -158,18 +158,26 @@ impl CommitGuard {
         if self.cancelled {
             return CommitDecision::Denied(CommitDenial::Cancelled);
         }
-        // Fail closed on unknown identity, target side first.
-        if self.target.window == 0 || self.target.control == 0 {
+        // Fail closed on unknown identity, target side first. A target
+        // pinned by window alone (control == 0) is the keyboard tier's
+        // transient-HWND contract: the stable identity triple is checked by
+        // the caller, so the control component must not fail it unknown.
+        if self.target.window == 0 {
             return CommitDecision::Denied(CommitDenial::UnknownTarget);
         }
-        if current.window == 0 || current.control == 0 {
+        if current.window == 0 {
             return CommitDecision::Denied(CommitDenial::UnknownTarget);
+        }
+        if self.target.control == 0 {
+            // Window-pinned target: control churn is expected, identity is
+            // the caller's job; both-zero and mismatched windows still deny.
+        } else if current.control == 0 {
+            return CommitDecision::Denied(CommitDenial::UnknownTarget);
+        } else if current.control != self.target.control {
+            return CommitDecision::Denied(CommitDenial::ControlChanged);
         }
         if current.window != self.target.window {
             return CommitDecision::Denied(CommitDenial::WindowChanged);
-        }
-        if current.control != self.target.control {
-            return CommitDecision::Denied(CommitDenial::ControlChanged);
         }
         if current.document_version != self.baseline_version {
             return CommitDecision::Denied(CommitDenial::DocumentVersionChanged);
@@ -186,6 +194,73 @@ impl CommitGuard {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn window_pinned_targets_are_not_unknown_and_stay_fail_closed() {
+        let target = TargetSnapshot {
+            window: 0x100,
+            control: 0,
+            editable: true,
+            password: false,
+        };
+        let guard = CommitGuard::arm(1, target, 0);
+        // Matching window with a churning control: allow (identity is the
+        // caller's keyboard-tier job).
+        assert!(matches!(
+            guard.allow_commit(
+                1,
+                &FocusState {
+                    window: 0x100,
+                    control: 0x999,
+                    document_version: 0
+                }
+            ),
+            CommitDecision::Allow
+        ));
+        // Zero current window still denies unknown.
+        assert!(matches!(
+            guard.allow_commit(
+                1,
+                &FocusState {
+                    window: 0,
+                    control: 0,
+                    document_version: 0
+                }
+            ),
+            CommitDecision::Denied(CommitDenial::UnknownTarget)
+        ));
+        // Moved foreground window denies window-changed.
+        assert!(matches!(
+            guard.allow_commit(
+                1,
+                &FocusState {
+                    window: 0x200,
+                    control: 0x999,
+                    document_version: 0
+                }
+            ),
+            CommitDecision::Denied(CommitDenial::WindowChanged)
+        ));
+        // Control-pinned (native) targets keep the strict zero checks.
+        let native = TargetSnapshot {
+            window: 0x100,
+            control: 0x50,
+            editable: true,
+            password: false,
+        };
+        let native_guard = CommitGuard::arm(2, native, 0);
+        assert!(matches!(
+            native_guard.allow_commit(
+                2,
+                &FocusState {
+                    window: 0x100,
+                    control: 0,
+                    document_version: 0
+                }
+            ),
+            CommitDecision::Denied(CommitDenial::UnknownTarget)
+        ));
+    }
+
     use super::*;
 
     fn edit_target() -> TargetSnapshot {
@@ -330,17 +405,23 @@ mod tests {
             CommitDecision::Denied(CommitDenial::UnknownTarget)
         );
 
-        // Target captured with an unknown control handle.
-        let unknown_control = TargetSnapshot {
+        // Target captured with a window-pinned control handle (control == 0):
+        // the keyboard tier's transient-HWND contract. The guard pins the
+        // window; a churning or zero current control no longer denies unknown.
+        let window_pinned = TargetSnapshot {
             window: 100,
             control: 0,
             editable: true,
             password: false,
         };
-        let guard = CommitGuard::arm(1, unknown_control, 5);
+        let guard = CommitGuard::arm(1, window_pinned, 5);
+        assert_eq!(
+            guard.allow_commit(1, &focus(100, 0, 5)),
+            CommitDecision::Allow
+        );
         assert_eq!(
             guard.allow_commit(1, &focus(100, 200, 5)),
-            CommitDecision::Denied(CommitDenial::UnknownTarget)
+            CommitDecision::Allow
         );
     }
 
