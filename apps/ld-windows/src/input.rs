@@ -391,6 +391,7 @@ pub struct KeyboardTarget {
     written: Vec<u16>,
     written_start: Option<usize>,
     document_readable: bool,
+    facts: ld_core::text_commit_plan::TargetCommitFacts,
 }
 
 impl KeyboardTarget {
@@ -398,11 +399,30 @@ impl KeyboardTarget {
         session_id: u64,
         target: FocusTarget,
         tier: ld_core::text_target::CapabilityTier,
+        observed_uia: Option<ld_core::text_target::UiaObservation>,
     ) -> Result<Self, String> {
         let (document_readable, written_start) = match snapshot_bounded(target.focus) {
             Ok((_, start, end)) => (true, Some(start.min(end.max(start)))),
             Err(_) => (false, None),
         };
+        let text_pattern = crate::uia_metadata::observe_text_pattern();
+        let text_pattern_selection = text_pattern
+            .as_ref()
+            .map_or(false, |observation| observation.supported_selection);
+        let value_pattern_whole = observed_uia.as_ref().map_or(false, |observation| {
+            observation.has_value_pattern
+                && observation.value_readable
+                && observation.value_read_only != Some(true)
+        });
+        let facts = ld_core::text_commit_plan::TargetCommitFacts {
+            edit_messages: document_readable,
+            text_pattern_selection,
+            value_pattern_whole,
+        };
+        crate::app::note(&format!(
+            "diag commit facts: edit={} text-pattern={}",
+            facts.edit_messages, facts.text_pattern_selection
+        ));
         let guard = CommitGuard::arm(
             session_id,
             TargetSnapshot {
@@ -428,6 +448,7 @@ impl KeyboardTarget {
             written: Vec::new(),
             written_start,
             document_readable,
+            facts,
         })
     }
 
@@ -479,16 +500,52 @@ impl KeyboardTarget {
         if replacement.is_empty() && self.written.is_empty() {
             return Ok(());
         }
-        // Replace only this session's own written span when the target answers
-        // the selection messages and the span still matches.
+        // Plan the commit mechanism from observed facts; a requested span
+        // replacement without any span mechanism is a loud refusal, never a
+        // silent downgrade to append or whole-value.
+        let kind = if self.written.is_empty() {
+            ld_core::text_commit_plan::ReplacementKind::FirstWrite
+        } else {
+            ld_core::text_commit_plan::ReplacementKind::Span
+        };
+        let plan =
+            ld_core::text_commit_plan::plan_commit(&self.facts, kind).map_err(|refusal| {
+                crate::app::note(&format!("diag commit plan refused: {}", refusal.code()));
+                format!("无法核对目标选区，已停止上屏（{}）", refusal.code())
+            })?;
+        crate::app::note(&format!("diag commit plan: {}", plan.as_str()));
         let mut delete = false;
-        if self.document_readable {
-            if let Some(start) = self.written_start {
-                let end = start + self.written.len();
-                if win32::set_selection(self.target.focus, start, end).is_ok() {
-                    if let Ok((selected, os, oe)) = snapshot_bounded(self.target.focus) {
-                        if selected == self.written && os == start && oe == end {
-                            delete = true;
+        match plan {
+            ld_core::text_commit_plan::CommitPlan::WholeValue => {
+                return Err("整值替换语义不适用于聚焦键盘目标，已停止上屏".into())
+            }
+            ld_core::text_commit_plan::CommitPlan::TextPatternSpan => {
+                let expected_span = String::from_utf16_lossy(&self.written);
+                let observed = crate::uia_metadata::observe_text_pattern();
+                let matches = observed.as_ref().map_or(false, |observation| {
+                    observation.supported_selection
+                        && observation.selection_text.as_deref() == Some(expected_span.as_str())
+                });
+                if !matches {
+                    return Err("无法核对目标选区，已停止替换".into());
+                }
+                if !crate::uia_metadata::select_first_range() {
+                    return Err("无法核对目标选区，已停止替换".into());
+                }
+                delete = true;
+            }
+            _ => {
+                // Replace only this session's own written span when the target
+                // answers the selection messages and the span still matches.
+                if self.document_readable {
+                    if let Some(start) = self.written_start {
+                        let end = start + self.written.len();
+                        if win32::set_selection(self.target.focus, start, end).is_ok() {
+                            if let Ok((selected, os, oe)) = snapshot_bounded(self.target.focus) {
+                                if selected == self.written && os == start && oe == end {
+                                    delete = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -588,7 +645,10 @@ impl EditTarget {
                 SafeEditTarget::from_focus(session_id, target)?,
             )),
             other => Ok(EditTarget::Keyboard(KeyboardTarget::arm(
-                session_id, target, other,
+                session_id,
+                target,
+                other,
+                observed.uia,
             )?)),
         }
     }
