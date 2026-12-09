@@ -196,6 +196,7 @@ unsafe extern "system" {
     fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
     fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> i32;
     fn GetForegroundWindow() -> Hwnd;
+    fn GetParent(hwnd: Hwnd) -> Hwnd;
     fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
     fn GetGUIThreadInfo(thread_id: u32, info: *mut GuiThreadInfo) -> i32;
     fn IsWindow(hwnd: Hwnd) -> i32;
@@ -845,6 +846,53 @@ fn process_name_from_path(path: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Top-level ancestor of a window (the Edit child's owning top-level
+/// window): `GetParent` returns the direct parent, which for a standard
+/// Edit inside a dialog is already the top-level frame; walking up until
+/// `GetParent == 0` keeps this correct for nested containers too.
+pub fn top_level_root(hwnd: Hwnd) -> Hwnd {
+    let mut current = hwnd;
+    for _ in 0..16 {
+        let parent = unsafe { GetParent(current) };
+        if parent == 0 {
+            break;
+        }
+        current = parent;
+    }
+    current
+}
+
+/// Bounded focus restore for the correction-apply path: put the target's
+/// top-level window back in front and confirm the GUI focus returned to the
+/// target Edit child control. `foreground == control` alone is never success
+/// (GetForegroundWindow is top-level); the pure verdict lives in
+/// `ld_core::win32_ops::focus_restore_verdict`. Fails loudly at the deadline
+/// so the caller stops instead of injecting into the wrong window.
+pub fn refocus_target(control: Hwnd) -> Result<(), String> {
+    let root = top_level_root(control);
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(
+            ld_core::readback::READBACK_RETRY_DEADLINE.as_millis() as u64
+        );
+    loop {
+        unsafe { SetForegroundWindow(root) };
+        let foreground = unsafe { GetForegroundWindow() };
+        let gui_focus = gui_thread_focus().map(|(_active, focus)| focus);
+        let expired = std::time::Instant::now() >= deadline;
+        match ld_core::win32_ops::focus_restore_verdict(
+            foreground, root, gui_focus, control, expired,
+        ) {
+            ld_core::win32_ops::FocusRestoreVerdict::Restored => return Ok(()),
+            ld_core::win32_ops::FocusRestoreVerdict::Retry => {
+                std::thread::sleep(ld_core::readback::READBACK_RETRY_INTERVAL);
+            }
+            ld_core::win32_ops::FocusRestoreVerdict::Failed => {
+                return Err("目标输入框焦点恢复失败，已停止替换".into())
+            }
+        }
+    }
+}
+
 pub fn gui_thread_focus() -> Option<(Hwnd, Hwnd)> {
     let foreground = unsafe { GetForegroundWindow() };
     if foreground == 0 {
@@ -871,6 +919,16 @@ pub fn gui_thread_focus() -> Option<(Hwnd, Hwnd)> {
         },
     };
     (unsafe { GetGUIThreadInfo(thread_id, &mut info) } != 0).then_some((info.active, info.focus))
+}
+
+/// Process id owning `hwnd`, or `None` when the query fails.
+pub fn window_process_id(hwnd: Hwnd) -> Option<u32> {
+    if hwnd == 0 {
+        return None;
+    }
+    let mut process_id = 0;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut process_id) };
+    (thread != 0 && process_id != 0).then_some(process_id)
 }
 
 pub fn window_class(hwnd: Hwnd) -> Result<String, String> {

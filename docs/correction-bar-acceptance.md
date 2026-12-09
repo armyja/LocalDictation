@@ -92,6 +92,16 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate25 焦点恢复（apply 路径）：纠错条被点击时持前台，apply 的 SendInput 前主进程
+会把目标 Edit 的**顶层父窗**恢复为前台并确认 GUI 焦点回到 Edit 子控件（有界 300 ms，
+失败响亮报错「目标输入框焦点恢复失败，已停止替换」且不记忆）。日志语义：
+`target_foreground` 比较的是目标顶层父窗与前台（不是 Edit 子 hwnd）；
+`foreground_is_bar`/`foreground_is_other` 区分条持前台（正常）与 overlay 抢前台（异常）；
+`diag corr replace: failed <固定文案>` 携带失败原因。Windows 复验点：
+(a) 条持前台点 apply → 目标 Edit 内容改变、bar 正常关闭；
+(b) overlay 抢前台时 apply → 恢复成功或明确报错；
+(c) remember_only/cancel 不回归；(d) 普通热键上屏无回归。
+
 | 动作 | 文档 | 个人词库（隔离目录） | 纠错条状态文案 |
 | --- | --- | --- | --- |
 | 应用并记住 | `不然是` 被替换为 `不认识`，选区外文字不变 | corrections 新增 `不然是→不认识` | 本次已改正，并记入个人词库 |

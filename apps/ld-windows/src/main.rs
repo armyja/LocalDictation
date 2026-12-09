@@ -1485,6 +1485,9 @@ pub(crate) mod app {
             return;
         };
         let reader = std::io::BufReader::new(stdout);
+        // The bar is a child process: its pid identifies the foreground
+        // window while the bar is open, for the bounded diagnostics below.
+        let bar_pid = child.id();
         std::thread::spawn(move || {
             let profile = load_runtime_profile(&settings_path).ok();
             let db = ld_core::lexicon_store::LexiconDb::new(ld_core::lexicon_store::lexicon_path(
@@ -1507,13 +1510,22 @@ pub(crate) mod app {
                     CorrectionRequest::InvalidPair { .. } => "invalid_pair",
                     CorrectionRequest::Unknown => "unknown",
                 };
-                // Bounded diagnostics: action name, whether the correction
-                // target is still the foreground window, and the outcome of
-                // each side effect. Names and booleans only - no fixture
-                // text, transcript or lexicon content reaches the log.
+                // Bounded diagnostics: action name, who holds the foreground
+                // (the target's top-level window, the correction bar, or
+                // something else such as an overlay), and the outcome of each
+                // side effect. Names, booleans and fixed messages only - no
+                // fixture text, transcript or lexicon content reaches the log.
+                // `target_foreground` compares the target's top-level root,
+                // because GetForegroundWindow is top-level while the target is
+                // an Edit child control.
+                let target_root = win32::top_level_root(control);
+                let foreground = win32::foreground_window();
+                let foreground_pid = win32::window_process_id(foreground);
                 note(&format!(
-                    "diag corr action: {action_name} target_foreground={}",
-                    control == win32::foreground_window()
+                    "diag corr action: {action_name} target_foreground={} foreground_is_bar={} foreground_is_other={}",
+                    foreground == target_root,
+                    foreground_pid == Some(bar_pid),
+                    foreground != target_root && foreground_pid != Some(bar_pid),
                 ));
                 let reply = match request {
                     CorrectionRequest::Apply {
@@ -1530,7 +1542,10 @@ pub(crate) mod app {
                         );
                         note(&format!(
                             "diag corr replace: {}",
-                            if applied.is_ok() { "ok" } else { "failed" }
+                            match &applied {
+                                Ok(()) => "ok".to_string(),
+                                Err(error) => format!("failed {error}"),
+                            }
                         ));
                         // Python `personalization.remember` raises when
                         // personal learning is paused; mirror that as an

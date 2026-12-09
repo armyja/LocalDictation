@@ -36,6 +36,11 @@ pub fn replace_span_via_control(
     replacement: &str,
     expected_selected: &str,
 ) -> Result<(), String> {
+    // The correction bar holds the foreground while it is open, so SendInput
+    // would type into the bar instead of the document. Restore the target's
+    // top-level window to the foreground and confirm the GUI focus returned
+    // to the Edit child control before injecting (bounded; fails loudly).
+    win32::refocus_target(control)?;
     win32::set_selection(control, start, end)?;
     let (selected_text, observed_start, observed_end) = snapshot_bounded(control)?;
     if selected_text != expected_selected.encode_utf16().collect::<Vec<u16>>()
