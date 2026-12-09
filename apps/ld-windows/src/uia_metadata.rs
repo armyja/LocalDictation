@@ -86,11 +86,137 @@ fn element_identity_of(element: &IUIAutomationElement, window: isize) -> Option<
     })
 }
 
-/// gate43: capture the focused element's identity at arm time, when the
-/// target still holds focus.
-pub fn capture_element_identity(window: isize) -> Option<ElementIdentity> {
-    let element = focused_element_pinned(window)?;
-    element_identity_of(&element, window)
+/// gate46: COM initialization for whichever thread runs a UIA query. The
+/// arm-time capture failed on a thread whose apartment was never initialized
+/// (gate45: `saved=false` while the apply-time thread, which initializes COM
+/// inside the staged probe, saw the Document fine). `CoInitializeEx` is
+/// idempotent: S_FALSE when already initialized, and an MTA thread stays MTA.
+fn ensure_com() -> i32 {
+    unsafe {
+        windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+        .0
+    }
+}
+
+/// gate46: capture the element identity at arm time, bound through the
+/// focused control's own HWND (`ElementFromHandle`), proving it is the same
+/// element that held focus: its native handle equals the focus HWND and its
+/// root ancestor equals the target window. Falls back to the pinned focused
+/// element. Records every stage as numbers/booleans in one diagnostic line.
+pub fn capture_element_identity(window: isize, focus_hwnd: isize) -> ElementCapture {
+    let init_hr = ensure_com();
+    let automation: IUIAutomation =
+        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() } {
+            Some(automation) => automation,
+            None => {
+                return ElementCapture {
+                    identity: None,
+                    stage: "create_failed",
+                    init_hr,
+                    element_hr: 0,
+                    native_match: false,
+                    root_match: false,
+                    control_type: -1,
+                    runtime: false,
+                }
+            }
+        };
+    let element: Result<IUIAutomationElement, _> = unsafe {
+        automation.ElementFromHandle(windows::Win32::Foundation::HWND(focus_hwnd as *mut _))
+    };
+    let element = match element {
+        Ok(element) => element,
+        Err(_) => {
+            // Fallback: the pinned focused element.
+            return match focused_element_pinned(window) {
+                Some(element) => ElementCapture {
+                    identity: element_identity_of(&element, window),
+                    stage: "focus_fallback",
+                    init_hr,
+                    element_hr: 0,
+                    native_match: false,
+                    root_match: true,
+                    control_type: unsafe { element.CurrentControlType().ok() }
+                        .map(|id| id.0)
+                        .unwrap_or(-1),
+                    runtime: runtime_id_of(&element).is_some(),
+                },
+                None => ElementCapture {
+                    identity: None,
+                    stage: "focus_missing",
+                    init_hr,
+                    element_hr: -1,
+                    native_match: false,
+                    root_match: false,
+                    control_type: -1,
+                    runtime: false,
+                },
+            };
+        }
+    };
+    let native_match = unsafe { element.CurrentNativeWindowHandle().ok() }
+        .map(|handle| handle.0 as isize == focus_hwnd)
+        .unwrap_or(false);
+    let root_match = unsafe { element.CurrentNativeWindowHandle().ok() }.map_or(false, |handle| {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetAncestor(handle, GA_ROOT) }.0 as isize
+            == window
+    });
+    let control_type = unsafe { element.CurrentControlType().ok() }
+        .map(|id| id.0)
+        .unwrap_or(-1);
+    let runtime = runtime_id_of(&element).is_some();
+    let identity = if native_match && root_match && runtime {
+        element_identity_of(&element, window)
+    } else {
+        None
+    };
+    let stage = if identity.is_some() {
+        "bound"
+    } else {
+        "unproven"
+    };
+    ElementCapture {
+        identity,
+        stage,
+        init_hr,
+        element_hr: 0,
+        native_match,
+        root_match,
+        control_type,
+        runtime,
+    }
+}
+
+/// gate46: the arm-time capture outcome, with every stage as a number or
+/// boolean. No document text.
+#[derive(Debug, Clone)]
+pub struct ElementCapture {
+    pub identity: Option<ElementIdentity>,
+    pub stage: &'static str,
+    pub init_hr: i32,
+    pub element_hr: i32,
+    pub native_match: bool,
+    pub root_match: bool,
+    pub control_type: i32,
+    pub runtime: bool,
+}
+
+impl ElementCapture {
+    pub fn diagnostic(&self) -> String {
+        format!(
+            "diag element identity capture stage: stage={} init_hr={} element_hr={} native_match={} root_match={} control_type={} runtime={}",
+            self.stage,
+            self.init_hr,
+            self.element_hr,
+            self.native_match,
+            self.root_match,
+            self.control_type,
+            self.runtime
+        )
+    }
 }
 
 /// gate43: every UIA route that can answer for the target window, each with

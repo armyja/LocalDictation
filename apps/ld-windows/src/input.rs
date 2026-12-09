@@ -487,13 +487,12 @@ impl KeyboardTarget {
             "diag commit facts: edit={} text-pattern={}",
             facts.edit_messages, facts.text_pattern_selection
         ));
-        // gate45: record whether the arm-time element identity was saved, so
-        // a later `resolve: candidates=… verdict=None` can be attributed.
-        let saved = crate::uia_metadata::capture_element_identity(target.active);
-        crate::app::note(&format!(
-            "diag element identity capture: saved={}",
-            saved.is_some()
-        ));
+        // gate46: record the arm-time element identity capture with every
+        // stage, so a later `verdict=None` can be attributed to the failing
+        // stage instead of guessed at.
+        let capture = crate::uia_metadata::capture_element_identity(target.active, target.focus);
+        crate::app::note(&capture.diagnostic());
+        let element_identity = capture.identity;
         // gate31: the keyboard tier's control HWND is transient, so the guard
         // pins the stable top-level window and identity is checked separately.
         let guard = CommitGuard::arm(
@@ -533,7 +532,7 @@ impl KeyboardTarget {
             facts,
             identity,
             uia_selection,
-            element_identity: crate::uia_metadata::capture_element_identity(target.active),
+            element_identity,
         })
     }
 

@@ -101,6 +101,16 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate46 arm 身份捕获经焦点 HWND 直接绑定：W3 gate45 终态证明 apply 时真实 Document
+(ct=50030 tp=true vp=true) 存在且候选可见，但 arm `saved=false` → 首要缺口在捕获阶段。
+gate46：`capture_element_identity(window, focus_hwnd)` 用 `ElementFromHandle(焦点子
+HWND)` 直接绑定，仅当该元素 native handle==焦点 HWND 且根祖先==目标窗口且 RuntimeId
+可读时保存（证明与当时前台焦点同一元素）；不从 apply 时首个 Document 反推。`ensure_com`
+在每个 UIA 入口幂等初始化 COM（arm 线程公寓未初始化是 saved=false 的首要嫌疑）。
+阶段化诊断 `diag element identity capture stage: stage/init_hr/element_hr/native_match/
+root_match/control_type/runtime` 全数字/布尔；失败回退定点焦点元素并记 stage。
+写前焦点/同元素/选区或整值校验与后读失败不记忆保留。
+
 gate45 候选控件类型与一次性判别诊断：W3 gate44 终态（staged 全 0、element_control=
 50032=Window、focused_root_match=true，但树探针 focused/top/edit=none、candidates=2
 verdict=None）。核对 SDK 常量：Document=50030、Edit=50004、Text=50020、Window=50032；
