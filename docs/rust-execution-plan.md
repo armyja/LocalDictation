@@ -231,6 +231,19 @@ omnibox 与网页字段。**正常生产听写继续遵循用户实际焦点**�
 ld-input-1/ld-textarea-1/ld-ce-1）+ 页内焦点/值状态条，可可靠观察真实焦点与值。
 回归：纯 `child_focus_verdict`（omnibox 焦点时期望网页字段=Mismatch；无期望=Skip）。
 
-### 6.5 下一轮基础插入实测排期（不等全纠错支持）
+### 6.5 gate49 W3 终态登记与 gate51 归属证明（2026-12-09）
+
+本地测试页 input/textarea/contenteditable 页内 focus= 证实真实 DOM 焦点，但三次
+`expected_present=true actual_present=false verdict=Mismatch` 写前拒绝：字段与 omnibox
+无变化、无错写、零实例。A 仍 3/10；三项网页基础插入未进入，**不从安全拒绝推断产品不能写**。
+W3 源码核对：服务端 corr 协议已有第三 automation_id，官方 CLI 当时只带 PID/class
+（gate50 已补 `--test-fixture-focus-id` 与 wire 第三 token；W3 该轮用同名管道按协议
+发送完整字段）。gate51：`focus_probe` 无文本诊断区分 COM/焦点元素返回/native handle=0/
+归属（根祖先匹配**或子树相等证明**，Chromium 跨进程提供者可能 handle=0 或非本窗子 HWND）/
+AutomationId 属性；归属经根祖先或子树 RuntimeId 相等证明后才取 AutomationId；不可核验仍
+写前拒绝；不从树中按 ID 找到元素视作焦点，不靠页面 focus 状态替代进程内安全门。离线页
+随 debug 包 `fixtures\input-targets.html` 交付。
+
+### 6.6 下一轮基础插入实测排期（不等全纠错支持）
 
 W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ 离线页 input/textarea/contenteditable（带期望 AutomationId）；④ Explorer 地址栏逐字核证；⑤ VS Code 类/Electron。Edge omnibox 已验证不再重跑错误用例直至子控件可确认。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。

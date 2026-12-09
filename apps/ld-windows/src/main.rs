@@ -1485,6 +1485,8 @@ pub(crate) mod app {
         // element before any SendInput; a Chrome top-level class/pid cannot
         // tell an omnibox from a web field. Production dictation keeps
         // following the user's actual focus and is untouched.
+        let focus_probe = ld_windows::uia_metadata::focus_probe(foreground as isize);
+        note(&ld_windows::uia_metadata::format_focus_probe(&focus_probe));
         let actual_focus_id = ld_windows::uia_metadata::focused_automation_id(foreground as isize);
         let child_verdict = ld_core::text_commit_plan::child_focus_verdict(
             expected_focus_id.as_deref(),

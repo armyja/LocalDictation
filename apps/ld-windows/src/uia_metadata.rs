@@ -342,14 +342,198 @@ pub fn focused_runtime_id(window: isize) -> Option<Vec<i32>> {
     runtime_id_of(&focused_element_pinned(window)?)
 }
 
-/// gate49: the focused element's UIA AutomationId pinned to the target
-/// window. Web controls expose their DOM id here, which distinguishes an
-/// omnibox from a web field inside one top-level Chrome window; `None` means
-/// no focused element, no pin, or no readable id.
+/// gate51: text-free focus probe distinguishing every stage that can make
+/// the child-focus check refuse: COM client creation, focused-element
+/// return, native handle zero, window attribution (root-ancestor match OR
+/// subtree equality proof for cross-process providers such as Chromium),
+/// and the AutomationId property itself. Numbers and booleans only.
+#[derive(Debug, Clone, Copy)]
+pub struct FocusProbe {
+    pub com_ok: bool,
+    pub focused_present: bool,
+    pub handle_is_zero: bool,
+    pub handle_root_match: bool,
+    pub subtree_match: bool,
+    pub automation_id_present: bool,
+    pub control_type: i32,
+}
+
+pub fn focus_probe(window: isize) -> FocusProbe {
+    let mut probe = FocusProbe {
+        com_ok: false,
+        focused_present: false,
+        handle_is_zero: false,
+        handle_root_match: false,
+        subtree_match: false,
+        automation_id_present: false,
+        control_type: -1,
+    };
+    ensure_com();
+    let automation: IUIAutomation =
+        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() } {
+            Some(automation) => automation,
+            None => return probe,
+        };
+    probe.com_ok = true;
+    let focused: IUIAutomationElement = match unsafe { automation.GetFocusedElement().ok() } {
+        Some(focused) => focused,
+        None => return probe,
+    };
+    probe.focused_present = true;
+    probe.control_type = unsafe { focused.CurrentControlType().ok() }
+        .map(|id| id.0)
+        .unwrap_or(-1);
+    probe.automation_id_present = unsafe { focused.CurrentAutomationId().ok() }.is_some();
+    let handle = unsafe { focused.CurrentNativeWindowHandle().ok() };
+    let handle_zero = match handle {
+        Some(handle) => handle.0.is_null(),
+        None => true,
+    };
+    probe.handle_is_zero = handle_zero;
+    if !handle_zero {
+        let handle = handle.unwrap();
+        probe.handle_root_match =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetAncestor(handle, GA_ROOT) }.0
+                as isize
+                == window;
+    }
+    // gate51: cross-process UIA providers (Chromium) can report a native
+    // handle of zero or one that is not the pinned window's own child; the
+    // attribution proof then walks the top-level window's subtree looking for
+    // the very element instance the focused handle reports. A bounded node
+    // budget keeps the walk cheap on deep DOM trees.
+    if !probe.handle_root_match {
+        let top = match unsafe {
+            automation
+                .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
+                .ok()
+        } {
+            Some(top) => top,
+            None => return probe,
+        };
+        let focused_runtime = runtime_id_of(&focused);
+        let condition = match unsafe { automation.CreateTrueCondition().ok() } {
+            Some(condition) => condition,
+            None => return probe,
+        };
+        let mut budget = 3000i32;
+        probe.subtree_match =
+            find_runtime_in_subtree(&top, &condition, 6, &mut budget, focused_runtime.as_deref());
+    }
+    probe
+}
+
+fn find_runtime_in_subtree(
+    element: &IUIAutomationElement,
+    condition: &windows::Win32::UI::Accessibility::IUIAutomationCondition,
+    depth: i32,
+    budget: &mut i32,
+    runtime: Option<&[i32]>,
+) -> bool {
+    let Some(runtime) = runtime else {
+        return false;
+    };
+    *budget -= 1;
+    if *budget <= 0 || depth <= 0 {
+        return false;
+    }
+    if runtime_id_of(element).as_deref() == Some(runtime) {
+        return true;
+    }
+    let children = match unsafe { element.FindAll(TreeScope_Children, condition).ok() } {
+        Some(children) => children,
+        None => return false,
+    };
+    let count = match unsafe { children.Length().ok() } {
+        Some(count) => count,
+        None => return false,
+    };
+    for index in 0..count {
+        let child = match unsafe { children.GetElement(index).ok() } {
+            Some(child) => child,
+            None => continue,
+        };
+        if find_runtime_in_subtree(&child, condition, depth - 1, budget, Some(runtime)) {
+            return true;
+        }
+        if *budget <= 0 {
+            return false;
+        }
+    }
+    false
+}
+
+pub fn format_focus_probe(probe: &FocusProbe) -> String {
+    format!(
+        "diag uia focus probe: com={} focused_present={} handle_is_zero={} handle_root_match={} subtree_match={} automation_id_present={} control_type={}",
+        probe.com_ok,
+        probe.focused_present,
+        probe.handle_is_zero,
+        probe.handle_root_match,
+        probe.subtree_match,
+        probe.automation_id_present,
+        probe.control_type
+    )
+}
+
+/// gate51: the focused element's UIA AutomationId, accepted when its
+/// attribution is proven either by root-ancestor match or by subtree equality
+/// (cross-process providers). `None` when unproven or unreadable.
 pub fn focused_automation_id(window: isize) -> Option<String> {
-    let element = focused_element_pinned(window)?;
-    let id = unsafe { element.CurrentAutomationId().ok()? };
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+    let focused: IUIAutomationElement = unsafe { automation.GetFocusedElement().ok()? };
+    let probe = focused_attribution(window, &automation, &focused);
+    if !(probe.handle_root_match || probe.subtree_match) {
+        return None;
+    }
+    let id = unsafe { focused.CurrentAutomationId().ok()? };
     Some(id.to_string())
+}
+
+fn focused_attribution(
+    window: isize,
+    automation: &IUIAutomation,
+    focused: &IUIAutomationElement,
+) -> FocusProbe {
+    let mut probe = FocusProbe {
+        com_ok: true,
+        focused_present: true,
+        handle_is_zero: false,
+        handle_root_match: false,
+        subtree_match: false,
+        automation_id_present: false,
+        control_type: -1,
+    };
+    let handle = unsafe { focused.CurrentNativeWindowHandle().ok() };
+    let handle_zero = match handle {
+        Some(handle) => handle.0.is_null(),
+        None => true,
+    };
+    probe.handle_is_zero = handle_zero;
+    if !handle_zero {
+        probe.handle_root_match = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetAncestor(handle.unwrap(), GA_ROOT)
+        }
+        .0 as isize
+            == window;
+    }
+    if !probe.handle_root_match {
+        let top = unsafe {
+            automation
+                .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
+                .ok()
+        };
+        if let Some(top) = top {
+            let runtime = runtime_id_of(focused);
+            if let Ok(condition) = unsafe { automation.CreateTrueCondition() } {
+                let mut budget = 3000i32;
+                probe.subtree_match =
+                    find_runtime_in_subtree(&top, &condition, 6, &mut budget, runtime.as_deref());
+            }
+        }
+    }
+    probe
 }
 
 /// gate48: the document of one resolved element through its own patterns
