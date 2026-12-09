@@ -67,6 +67,14 @@
 中点终态（执行计划 §6.19）：DOM `sel=5..5` 在 start／stop 前均证实，final 恰一份插入
 「前缀AAA|后缀BBB」之间（`sel=59..59`、`len=64`），代表场景至此关闭；本轮无独立录音落盘，
 不引用旧捕获；不扩为所有浏览器或物理录音通过。
+**gate59 B-V 扩代表（2026-12-09）**：Store Notepad 新空白标签控件起始／途中均为空，
+`Allow` 同元素，一份完整 final 落在可见正确位置；
+`baseline=昨天是 Monday， today is 礼拜二， the day after tomorrow 是星期三`，
+`observed=昨天是 monday， today is 礼八二， the day after tomorrow 是星期三。`，
+`diff=Monday→monday（大小写）; 句末。（标点）; 礼拜二→礼八二（识别错词，非表层格式）`。
+证据 `%TEMP%\g59np-round-seg.txt`、`g59np-before/after.png`，`g59np-capture.wav` SHA-256
+`74DB928E544D9111B98F03282160BFA18512E4F5868FFC430429B8F9E9960563`。
+VS Code 隔离 profile 仅登记有条件编辑区落点证据（真空白未独立确认、无本轮 WAV），不算空白基线通过。
 
 ## 5. 按应用/进程采录设备隔离评估（2026-12-09，不构建）
 

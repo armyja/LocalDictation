@@ -454,3 +454,18 @@ gate59（HEAD `4bbac33`）W3：空白 Edge textarea 经 VB-CABLE 播放受控 `0
    逐目标真机上屏（§6.16 基础矩阵剩余项）；
 3. 物理麦克风（路线 M）：人在场念固定脚本 + 目检截图，未测；
 4. Notepad 等目标的纠错（C 通道）：纠错替换与记忆的真机证据未在本轮覆盖。
+
+### 6.20 gate59 B-V 扩代表终态登记：Store Notepad 通过、VS Code 有条件落点（2026-12-09）
+
+- Store Notepad（新空白标签）：控件起始与途中均为空，`Allow` 同元素，一份完整 final
+  落在可见正确位置，实际全文「昨天是 monday， today is 礼八二， the day after tomorrow 是星期三。」
+  与 MANIFEST 对照分列：`Monday→monday` 大小写与句末标点为表层差异；`礼拜二→礼八二`
+  是识别错词，不作表层格式归类。完整上屏与落点判通过，错词不归因于写入链路。
+  证据：`%TEMP%\g59np-round-seg.txt`、`g59np-before/after.png`、
+  `g59np-capture.wav` SHA-256 `74DB928E544D9111B98F03282160BFA18512E4F5868FFC430429B8F9E9960563`。
+- VS Code（隔离 profile）：PowerShell UIA 确认文件 Edit，真实识别全文只追加一份到旧恢复前缀；
+  初始化真空白未独立确认，进程沿用已存在 capture 路径故无本轮 WAV。仅登记有条件的编辑区
+  落点证据，不算空白基线通过。证据：`%TEMP%\g59vs-before/after.png`、`g59vs-round-seg.txt`。
+- 零实例收口，W3 不立即复测。复用经验已写入手册 `windows-edit-target-ui-playbook.md`：
+  每目标用新临时文件并核编辑器内存全文（不只看磁盘 0 字节）；每目标独立进程、启动前设唯一
+  不存在的 `LD_CAPTURE_WAV` 路径，运行中改调用方 env 不影响已启动进程。
