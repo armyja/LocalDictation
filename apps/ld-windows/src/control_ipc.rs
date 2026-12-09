@@ -289,6 +289,17 @@ mod tests {
     const RT_PIPE: &str = r"\\.\pipe\LocalDictation.ControlTest.RoundTrip";
     const NS_PIPE: &str = r"\\.\pipe\LocalDictation.ControlTest.NoServer";
     const LS_PIPE: &str = r"\\.\pipe\LocalDictation.ControlTest.LateServer";
+    // gate20: every test owns a distinct pipe name, and every name uses the
+    // canonical `\\.\pipe\` prefix. Two faults caused the gate20 ready-handshake
+    // timeouts: (a) the cross-talk servers used `\ .\pipe\` (missing the
+    // leading double backslash), which CreateNamedPipeW rejects, so the
+    // create-retry loop never succeeded and ready never fired; (b) two tests
+    // shared RT_PIPE, and under parallel scheduling the winner's resident
+    // server holds the single instance for the process lifetime while the
+    // loser retries CreateNamedPipeW forever until its ready times out.
+    const RT2_PIPE: &str = r"\\.\pipe\LocalDictation.ControlTest.RoundTrip2";
+    const CROSS_A_PIPE: &str = r"\\.\pipe\LocalDictation.ControlTest.CrossA";
+    const CROSS_B_PIPE: &str = r"\\.\pipe\LocalDictation.ControlTest.CrossB";
 
     #[test]
     fn control_pipe_round_trip_accepts_start_and_stop() {
@@ -315,15 +326,15 @@ mod tests {
         // on the same pipe name all reply in order.
         let (tx, rx) = std::sync::mpsc::sync_channel::<HotkeyEvent>(8);
         let senders: Arc<Mutex<Option<SyncSender<HotkeyEvent>>>> = Arc::new(Mutex::new(Some(tx)));
-        let (_server, ready) = spawn_control_server_over(Arc::clone(&senders), RT_PIPE);
+        let (_server, ready) = spawn_control_server_over(Arc::clone(&senders), RT2_PIPE);
         ready
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("server ready handshake");
         for round in 0..3 {
-            let (code, message) = send_over(RT_PIPE, ControlCommand::Start);
+            let (code, message) = send_over(RT2_PIPE, ControlCommand::Start);
             assert_eq!(code, 0, "round {round} start failed: {message}");
             assert!(matches!(rx.recv(), Ok(HotkeyEvent::TriggerDown)));
-            let (code, message) = send_over(RT_PIPE, ControlCommand::Stop);
+            let (code, message) = send_over(RT2_PIPE, ControlCommand::Stop);
             assert_eq!(code, 0, "round {round} stop failed: {message}");
             assert!(matches!(rx.recv(), Ok(HotkeyEvent::TriggerUp)));
         }
@@ -339,25 +350,15 @@ mod tests {
             Arc::new(Mutex::new(Some(tx_a)));
         let senders_b: Arc<Mutex<Option<SyncSender<HotkeyEvent>>>> =
             Arc::new(Mutex::new(Some(tx_b)));
-        let (_server_a, ready_a) = spawn_control_server_over(
-            Arc::clone(&senders_a),
-            r"\.\pipe\LocalDictation.ControlTest.CrossA",
-        );
-        let (_server_b, ready_b) = spawn_control_server_over(
-            Arc::clone(&senders_b),
-            r"\.\pipe\LocalDictation.ControlTest.CrossB",
-        );
+        let (_server_a, ready_a) = spawn_control_server_over(Arc::clone(&senders_a), CROSS_A_PIPE);
+        let (_server_b, ready_b) = spawn_control_server_over(Arc::clone(&senders_b), CROSS_B_PIPE);
         ready_a
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("server A ready");
         ready_b
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("server B ready");
-        for pipe in [
-            r"\\.\pipe\LocalDictation.ControlTest.CrossA",
-            r"\\.\pipe\LocalDictation.ControlTest.CrossB",
-            r"\\.\pipe\LocalDictation.ControlTest.CrossA",
-        ] {
+        for pipe in [CROSS_A_PIPE, CROSS_B_PIPE, CROSS_A_PIPE] {
             let (code, message) = send_over(pipe, ControlCommand::Start);
             assert_eq!(code, 0, "cross talk failed on {pipe}: {message}");
         }
