@@ -572,10 +572,32 @@ fn settings_launch_arguments(settings_path: &Path) -> [std::ffi::OsString; 2] {
 }
 
 fn spawn_settings_executable(settings_exe: &Path, settings_path: &Path) -> Result<Child, String> {
-    Command::new(settings_exe)
-        .args(settings_launch_arguments(settings_path))
-        .spawn()
-        .map_err(|error| format!("启动设置程序失败：{} ({error})", settings_exe.display()))
+    spawn_settings_with(settings_exe, settings_path, real_settings_spawner)
+}
+
+fn real_settings_spawner(exe: &Path, args: Vec<std::ffi::OsString>) -> std::io::Result<Child> {
+    Command::new(exe).args(args).spawn()
+}
+
+/// gate27/gate28 follow-up: the spawner is injectable so the failure-branch
+/// formatting test runs against a deterministic bounded mock instead of the
+/// real `CreateProcessW` probe, which stalled over 60 s twice (gate27, gate28)
+/// under 0.3-0.5 GB FreePhys while every other harness finished. The production
+/// path above is unchanged; the mock replaces only the OS call, not the
+/// message contract under test.
+fn spawn_settings_with<R, F>(
+    settings_exe: &Path,
+    settings_path: &Path,
+    spawner: F,
+) -> Result<R, String>
+where
+    F: FnOnce(&Path, Vec<std::ffi::OsString>) -> std::io::Result<R>,
+{
+    spawner(
+        settings_exe,
+        settings_launch_arguments(settings_path).to_vec(),
+    )
+    .map_err(|error| format!("启动设置程序失败：{} ({error})", settings_exe.display()))
 }
 
 unsafe extern "system" fn window_proc(
@@ -1261,7 +1283,30 @@ mod settings_launch_tests {
 
     #[test]
     fn settings_process_start_failure_reports_path_and_os_error() {
-        let directory = isolated_temp_dir("invalid");
+        // Deterministic bounded mock: the failure-branch contract (path +
+        // fixed message + OS error) is spawner independent. The real
+        // CreateProcessW probe of a non-PE file is covered by the ignored
+        // test below for manual Windows runs when memory is healthy.
+        let directory = isolated_temp_dir("invalid-mock");
+        let settings_exe = directory.join("ld-settings.exe");
+        let settings_path = directory.join("settings.toml");
+        fs::write(&settings_exe, b"not a Windows executable").unwrap();
+
+        let error = spawn_settings_with(&settings_exe, &settings_path, |_, _| {
+            Err(std::io::Error::from_raw_os_error(193))
+        })
+        .unwrap_err();
+        assert!(error.contains(settings_exe.to_string_lossy().as_ref()));
+        assert!(error.contains("启动设置程序失败"));
+        assert!(error.contains("193"));
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[ignore = "real CreateProcessW probe; manual Windows run only (gate27/28 stall under low FreePhys)"]
+    #[test]
+    fn settings_process_start_failure_real_spawn_probe() {
+        let directory = isolated_temp_dir("invalid-real");
         let settings_exe = directory.join("ld-settings.exe");
         let settings_path = directory.join("settings.toml");
         fs::write(&settings_exe, b"not a Windows executable").unwrap();
