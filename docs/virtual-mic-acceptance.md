@@ -62,6 +62,8 @@
 证据 `%TEMP%\g59-round-seg.txt`、`g59-mid-target/textarea-after.png`，capture SHA-256
 `404B5BF9F5120E1A3707493B2A4E91A79A7FFAF0B0D0E3217412456935B77034`，零实例。
 路线 M（物理麦克风）未测；与 MANIFEST 的大小写/标点/拆词差异按上行 diff 单列，不计写入缺陷。
+短轮（执行计划 §6.18）：同窗换另一空白字段后 `Refuse same_element=false` 零写入，安全通过；
+已有正文场景中点无可信 caret 证据、未测，待可见 DOM 选区偏移夹具补测。
 
 ## 5. 按应用/进程采录设备隔离评估（2026-12-09，不构建）
 
