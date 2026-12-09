@@ -37,6 +37,27 @@ pub fn focus_restore_verdict(
     }
 }
 
+/// Pure formatting for the target-rejection diagnostic (gate27): the focused
+/// HWND/PID/class and the foreground top-level HWND/PID/class at the moment
+/// of the refusal. A missing focus is recorded as an explicit `0` instead of
+/// being guessed via WindowFromPoint. No window title, document text or
+/// lexicon content is included.
+pub fn format_focus_diag(
+    focused_hwnd: isize,
+    focused_pid: Option<u32>,
+    focused_class: &str,
+    foreground_hwnd: isize,
+    foreground_pid: Option<u32>,
+    foreground_class: &str,
+) -> String {
+    let pid = |value: Option<u32>| value.map_or(0, |value| value);
+    format!(
+        "diag focus state: focused_hwnd={focused_hwnd} focused_pid={} focused_class={focused_class} foreground_hwnd={foreground_hwnd} foreground_pid={} foreground_class={foreground_class}",
+        pid(focused_pid),
+        pid(foreground_pid),
+    )
+}
+
 /// The document expected after replacing UTF-16 range `[start, end)` with
 /// `replacement` (the post-replacement read-back contract for the
 /// correction apply path). Out-of-range bounds clamp instead of panicking so
@@ -86,6 +107,34 @@ mod tests {
     #[test]
     fn unknown_messages_get_a_stable_hex_label() {
         assert_eq!(send_message_op_name(0x0123), "message-0123");
+    }
+
+    #[test]
+    fn focus_diag_records_zero_focus_explicitly_and_no_text() {
+        let line = format_focus_diag(0, None, "", 0x1D90A42, Some(300576), "LDEditHarnessWindow");
+        assert!(line.contains("focused_hwnd=0"), "{line}");
+        assert!(line.contains("focused_pid=0"), "{line}");
+        assert!(
+            line.contains(&format!("foreground_hwnd={}", 0x1D90A42)),
+            "{line}"
+        );
+        assert!(
+            line.contains("foreground_class=LDEditHarnessWindow"),
+            "{line}"
+        );
+        // A present focus is recorded verbatim, still without titles/text.
+        let line = format_focus_diag(
+            0x200,
+            Some(7),
+            "Edit",
+            0x100,
+            Some(300576),
+            "LDEditHarnessWindow",
+        );
+        assert!(
+            line.contains("focused_hwnd=512 focused_pid=7 focused_class=Edit"),
+            "{line}"
+        );
     }
 
     #[test]

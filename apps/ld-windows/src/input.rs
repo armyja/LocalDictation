@@ -84,6 +84,20 @@ impl SafeEditTarget {
             return Err("当前前台窗口无法确认，已停止听写".into());
         }
         let class = win32::window_class(target.focus)?;
+        // Bounded rejection diagnostic (gate27): focused and foreground
+        // HWND/PID/class at refusal time. A missing focus would have
+        // returned above, so `focused_hwnd` is nonzero here; the formatter
+        // still records 0 explicitly when a caller passes none.
+        crate::app::note(&ld_core::win32_ops::format_focus_diag(
+            target.focus,
+            win32::window_process_id(target.focus),
+            &class,
+            win32::foreground_window(),
+            win32::window_process_id(win32::foreground_window()),
+            win32::window_class(win32::foreground_window())
+                .unwrap_or_default()
+                .as_str(),
+        ));
         let style = win32::window_style(target.focus);
         let (initial, start, end) = with_readable_edit_snapshot(&class, style, || {
             if win32::ime_composition_active(target.focus)? {

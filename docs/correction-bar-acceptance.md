@@ -92,6 +92,12 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate27 拒绝诊断（只读证据）：`SafeEditTarget::open` 在类门拒绝时记一行
+`diag focus state: focused_hwnd=… focused_pid=… focused_class=… foreground_hwnd=…
+foreground_pid=… foreground_class=…`；focus 缺失记显式 0，不用 WindowFromPoint 猜；
+不记窗口标题、文本或词条内容。用于区分「Edit 未获焦点的预期安全拒绝」与
+「焦点查找/宿主控件缺陷」。
+
 gate26 注入路径（apply）：纠错替换改用 **EM_REPLACESEL**（wParam=1 保留撤销），
 经目标 Edit 自身消息队列直达，**不依赖前台**——纠错条或 overlay 持前台均不影响落点；
 有界 SendMessageTimeout（75 ms）+ 替换后整篇读回核对（期望拼接由纯函数
