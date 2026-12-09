@@ -882,24 +882,39 @@ pub fn apply_keyboard_span(
         candidate_ids.len(),
         resolve
     ));
-    let element = match resolve {
+    let outcome = match resolve {
         ld_core::text_commit_plan::ElementResolveVerdict::Unique => {
             crate::uia_metadata::resolve_saved_element(
                 state.active,
                 saved_runtime.as_deref().unwrap_or(&[]),
             )
         }
-        ld_core::text_commit_plan::ElementResolveVerdict::Multiple => None,
-        ld_core::text_commit_plan::ElementResolveVerdict::None => None,
+        _ => crate::uia_metadata::ResolveOutcome {
+            element: None,
+            raw_matches: 0,
+            distinct: 0,
+            compare_conflicts: 0,
+        },
     };
-    let element = match element {
+    crate::app::note(&format!(
+        "diag corr apply resolve element: raw={} distinct={} compare_conflicts={}",
+        outcome.raw_matches, outcome.distinct, outcome.compare_conflicts
+    ));
+    let element = match outcome.element {
         Some(element) => element,
         None => {
             return Err("元素身份不可唯一核验，apply 已在按键前停止".into());
         }
     };
-    if crate::uia_metadata::focused_runtime_id(state.active).as_deref() != saved_runtime.as_deref()
-    {
+    // gate47: the pre-write focus check is recorded, not inferred from the
+    // Unique verdict or the identity match.
+    let focus_precheck = crate::uia_metadata::focused_runtime_id(state.active).as_deref()
+        == saved_runtime.as_deref();
+    crate::app::note(&format!(
+        "diag corr apply focus precheck: match={}",
+        focus_precheck
+    ));
+    if !focus_precheck {
         return Err("焦点归属未指向已保存元素，apply 已在按键前停止".into());
     }
     let text_pattern = crate::uia_metadata::element_has_text_pattern(&element);

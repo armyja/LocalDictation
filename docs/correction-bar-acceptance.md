@@ -101,6 +101,14 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate47 Unique 后拒绝分支拆实：W3 gate46 终态（arm bound ct=50030、match=1 Unique，
+仍报「元素身份不可唯一核验」）定位为 `resolve_saved_element` 重新枚举把同一元素按多路
+重复算多份（focused pinned + 子树walk 各返回一次 → len=2 → None）。修复：保存的
+RuntimeId 即元素身份，重复引用经窗口归属核对后折叠（归属不符记 conflict 并丢弃）；
+`ResolveOutcome{raw/distinct/compare_conflicts}` 入诊断 `diag corr apply resolve element:`；
+写前焦点核验独立记录 `diag corr apply focus precheck: match=`，不以 Unique 或身份匹配
+代替安全核验；单一快照持实际元素引用用于选区/整值/后读。
+
 gate46 arm 身份捕获经焦点 HWND 直接绑定：W3 gate45 终态证明 apply 时真实 Document
 (ct=50030 tp=true vp=true) 存在且候选可见，但 arm `saved=false` → 首要缺口在捕获阶段。
 gate46：`capture_element_identity(window, focus_hwnd)` 用 `ElementFromHandle(焦点子

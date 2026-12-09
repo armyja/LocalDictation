@@ -94,7 +94,8 @@ flowchart TD
 | Mac (W1) | 2026-12-09 gate37 apply 身份时序：先焦点恢复后评身份 + 数值/布尔身份诊断（gate37 包） | W1 | 完成（gate37 待跑） | `apply_keyboard_span` 改为恢复前台在前、身份三元组+线程焦点在后；`format_identity_diag` 纯诊断（+1 测试）；workspace 404/404。gate36 不能证明 native apply（harness 该轮 keyboard-only）已记录。 |
 | Mac (W1) | 2026-12-09 gate38 坐标映射：错文相对 span 经写入偏移换算文档坐标（gate38 包） | W1 | 完成（gate38 待跑） | 纯 `absolute_span`（+1 测试）+ `absolute_correction_span`（native prefix_len / keyboard written_start）；不可映射响亮出诊断不出条；workspace 405/405。 |
 | Mac (W1) | 2026-12-09 gate39 EM_REPLACESEL 常量钉住 + 后读回诊断 + 候选绑定纯回归（gate39 包） | W1 | 完成（gate39 待跑） | `EM_REPLACESEL=0x00C2`/`EM_SETRECTNP=0x00B4` 常量+映射+测试；`diag replace readback:` 数值诊断；`select_candidate` 纯方法+测试（UIA Invoke=CUA 能力问题记录）；workspace 407/407。 |
-| Mac (W1) | 2026-12-09 gate46 arm 身份捕获经焦点 HWND 直接绑定 + ensure_com + 阶段诊断（gate46 包） | W1 | 完成（gate46 待跑） | ElementFromHandle(焦点 HWND) 绑定+双重归属证明；ensure_com 幂等初始化；capture stage 诊断。 |
+| Mac (W1) | 2026-12-09 gate47 Unique 后拒绝分支拆实：重复引用折叠 + resolve/focus 诊断（gate47 包） | W1 | 完成（gate47 待跑） | ResolveOutcome+归属折叠；resolve element/focus precheck 诊断。 |
+| Mac (W1) | 2026-12-09 gate46 arm 身份捕获经焦点 HWND 直接绑定 + ensure_com + 阶段诊断（gate46 包） | W1 | 完成（gate46 实测：bound+Unique 仍拒绝=重枚举重复计数） | ElementFromHandle(焦点 HWND) 绑定+双重归属证明；ensure_com 幂等初始化；capture stage 诊断。 |
 | Mac (W1) | 2026-12-09 gate45 候选控件类型扩 Document/Text + 去重 + 一次性判别诊断（gate45 包） | W1 | 完成（gate45 实测：Document 候选存在但 saved=false） | 候选搜索 {50004,50030,50020}；RuntimeId 去重；identity 携带 ct/tp/vp；capture/candidates 诊断。 |
 | Mac (W1) | 2026-12-09 gate44 阶段化只读诊断 + GA_ROOT 子控件定点（gate44 包） | W1 | 完成（gate44 实测：staged 全 0、50032=Window、树探针 none、candidates=2 None） | staged_probe HRESULT/线程诊断；focused pin 改根祖先比较；Cargo windows features 补齐。 |
 | Mac (W1) | 2026-12-09 gate43 同元素安全绑定 + 树探针 + Value 整值路线（gate43 包） | W1 | 完成（gate43 实测：探针全 none，写前拒绝） | RuntimeId 保存/唯一解析/焦点归属重验；纯 resolve/route verdicts（+1 测试）；ValueWholeSplice 路线；树探针诊断。 |

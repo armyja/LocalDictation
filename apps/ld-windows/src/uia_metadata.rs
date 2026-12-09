@@ -360,13 +360,35 @@ pub fn element_has_value(element: &IUIAutomationElement) -> bool {
 /// gate43: resolve the saved identity to exactly one live element across the
 /// same candidate routes; several matches or none give `None` so the caller
 /// refuses instead of guessing.
-pub fn resolve_saved_element(window: isize, runtime: &[i32]) -> Option<IUIAutomationElement> {
+/// gate47: the re-resolution outcome, with the duplicate-reference counts so
+/// a multi-route repeat of the same element is not mistaken for ambiguity.
+#[derive(Debug, Clone)]
+pub struct ResolveOutcome {
+    pub element: Option<IUIAutomationElement>,
+    pub raw_matches: usize,
+    pub distinct: usize,
+    pub compare_conflicts: usize,
+}
+
+pub fn resolve_saved_element(window: isize, runtime: &[i32]) -> ResolveOutcome {
+    let empty = ResolveOutcome {
+        element: None,
+        raw_matches: 0,
+        distinct: 0,
+        compare_conflicts: 0,
+    };
     let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
-    let top: IUIAutomationElement = unsafe {
+        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() } {
+            Some(automation) => automation,
+            None => return empty,
+        };
+    let top: IUIAutomationElement = match unsafe {
         automation
             .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
-            .ok()?
+            .ok()
+    } {
+        Some(top) => top,
+        None => return empty,
     };
     let mut matches: Vec<IUIAutomationElement> = Vec::new();
     let mut visit = |element: &IUIAutomationElement| {
@@ -378,12 +400,48 @@ pub fn resolve_saved_element(window: isize, runtime: &[i32]) -> Option<IUIAutoma
         visit(&element);
     }
     visit(&top);
-    let condition = unsafe { automation.CreateTrueCondition().ok()? };
+    let condition = match unsafe { automation.CreateTrueCondition().ok() } {
+        Some(condition) => condition,
+        None => return empty,
+    };
     collect_matches(&top, &condition, 3, runtime, &mut matches);
-    if matches.len() == 1 {
-        Some(matches.pop().unwrap())
+    // gate47: the same element can be reached through several routes (pinned
+    // focus and the descendant walk). The saved RuntimeId is the element
+    // identity: duplicate references that carry it and still attribute to
+    // the target window are collapsed; a reference whose root attribution
+    // no longer matches counts as a conflict and is dropped.
+    let raw_matches = matches.len();
+    let mut distinct: Vec<IUIAutomationElement> = Vec::new();
+    let mut compare_conflicts = 0usize;
+    for element in matches {
+        let attributed =
+            unsafe { element.CurrentNativeWindowHandle().ok() }.map_or(false, |handle| {
+                unsafe { windows::Win32::UI::WindowsAndMessaging::GetAncestor(handle, GA_ROOT) }.0
+                    as isize
+                    == window
+            });
+        if !attributed {
+            compare_conflicts += 1;
+            continue;
+        }
+        match distinct.first() {
+            None => distinct.push(element),
+            Some(_) => {
+                // Duplicate reference to the element already held.
+            }
+        }
+    }
+    let element = if distinct.len() == 1 {
+        Some(distinct.pop().unwrap())
     } else {
         None
+    };
+    let distinct_count = distinct.len();
+    ResolveOutcome {
+        element,
+        raw_matches,
+        distinct: distinct_count,
+        compare_conflicts,
     }
 }
 
