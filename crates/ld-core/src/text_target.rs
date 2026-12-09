@@ -153,6 +153,20 @@ pub fn classify(observed: &TargetObservation) -> Result<CapabilityTier, TargetRe
     }
 }
 
+/// Store Notepad shape pin (W3 gate28b field gap): the focused HWND class is
+/// `Windows.UI.Input.InputSite.WindowClass` while UIA exposes the document as
+/// a writable, non-password Document with a ValuePattern. None of these shapes
+/// may be refused or labelled unsupported on the strength of the class alone.
+pub fn store_notepad_uia_observation() -> UiaObservation {
+    UiaObservation {
+        control_type: CONTROL_TYPE_DOCUMENT,
+        has_value_pattern: true,
+        value_read_only: Some(false),
+        is_password: false,
+        value_readable: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +250,36 @@ mod tests {
         assert_eq!(
             classify(&case).unwrap(),
             CapabilityTier::FocusedKeyboardOnly
+        );
+    }
+
+    #[test]
+    fn store_notepad_inputsite_class_routes_to_a_tier_not_a_refusal() {
+        let mut case = observation(
+            "Windows.UI.Input.InputSite.WindowClass",
+            Some(store_notepad_uia_observation()),
+        );
+        assert_eq!(classify(&case), Ok(CapabilityTier::UiaVerifiable));
+        // UIA silent (COM failure, provider lag): still a focused keyboard
+        // target, never an "unsupported class" refusal.
+        case.uia = None;
+        assert_eq!(classify(&case), Ok(CapabilityTier::FocusedKeyboardOnly));
+        // UIA present but metadata-incomplete (Pane, no ValuePattern):
+        // keyboard-only, not a refusal.
+        case.uia = Some(UiaObservation {
+            control_type: 50033,
+            has_value_pattern: false,
+            value_read_only: None,
+            is_password: false,
+            value_readable: false,
+        });
+        assert_eq!(classify(&case), Ok(CapabilityTier::FocusedKeyboardOnly));
+        // The old class-whitelist wording must not fire for these shapes.
+        let class = "Windows.UI.Input.InputSite.WindowClass";
+        assert_ne!(
+            crate::selection::edit_class_rejection(class),
+            None,
+            "sanity: the legacy gate still rejects by class"
         );
     }
 

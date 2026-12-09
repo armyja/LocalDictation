@@ -1411,7 +1411,14 @@ pub(crate) mod app {
         let target = match EditTarget::open(*corr_counter) {
             Ok(target) => target,
             Err(error) => {
-                note_error(&format!("diag corr fixture target: {error}"));
+                // Own pid in the line: with several ld-* instances alive the
+                // control pipe is owned by the oldest one, and a stale
+                // instance answering the fixture is otherwise indistinguishable
+                // from the current build refusing the target (gate28b W3 round).
+                note_error(&format!(
+                    "diag corr fixture target: pid={} {error}",
+                    std::process::id()
+                ));
                 window.set_status(&format!("纠错夹具未上屏 · {error}"), false);
                 window.notify("纠错夹具未上屏", &error);
                 return;

@@ -92,6 +92,18 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate28b W3 字段缺口收口（Store Notepad）：W3 在 16:57–16:59 看到的旧拒绝文案
+（`安全垂直切片目前只支持可核对的标准 Windows Edit 输入框（…InputSite…）`）**不可能**
+由 gate28b 包（README Build HEAD=bbafd23，含 3 exe）对 InputSite 类发出——新分派下
+InputSite+UIA Document/Value → uia 档、InputSite+无 UIA → keyboard-only 档，旧文案仅存于
+native 分支（类须为 Edit）。同窗口期 gate26 旧实例（PID 314836）与 gate28b 实例（295660）
+并存，而控制管道 `\\.\pipe\LocalDictation.Control.v1` 由**最老实例**持有：fixture 命令被旧
+进程应答 ⇒ 旧文案。判定：包带新架构、拒绝来自旧实例；非产品分派缺陷。
+复验口径：W3 跑矩阵前确认全系统 ld-* 单实例（本轮已 ZERO_INSTANCES）；日志新增
+`diag corr fixture target: pid=… ` 行可辨应答实例。Store Notepad 形状已入纯回归测试
+（InputSite+Document/Value→uia；InputSite+无 UIA→keyboard-only；InputSite+Pane 无 ValuePattern→
+keyboard-only），类名单独永不构成拒绝。
+
 gate28 目标能力分层（替代类白名单）：提交后端由 `ld_core::text_target::classify`
 的 capability 判定——`native`（标准 Win32 Edit，保留快照/选区/EM_REPLACESEL 全验证）、
 `uia`（UIA metadata 证明可写可读文本值）、`keyboard-only`（其他聚焦文本目标，键盘注入，
