@@ -101,6 +101,16 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate45 候选控件类型与一次性判别诊断：W3 gate44 终态（staged 全 0、element_control=
+50032=Window、focused_root_match=true，但树探针 focused/top/edit=none、candidates=2
+verdict=None）。核对 SDK 常量：Document=50030、Edit=50004、Text=50020、Window=50032；
+Notepad 的 RichEdit 子控件是 **Document**，旧搜索只找 Edit 故 edit=none。gate45：候选
+搜索扩到 {Edit,Document,Text}；同一元素多路重复按 RuntimeId 去重（勿挑首个、勿放宽
+身份/焦点/全文核验）；ElementIdentity 携带控件类型与 Pattern 可用性；arm 记
+`diag element identity capture: saved=…`；apply 记 `diag corr apply candidates:
+match=… dup=… saved=(ct,tp,vp) candidates=…` 与树探针 `focused_present`，一轮区分
+"arm 未保存/候选无 RuntimeId/匹配数/同元素重复/Pattern 实际不可用"五类。
+
 gate44 阶段化只读诊断 + 子控件句柄定点修复：W3 gate43 终态（树探针全 none、
 candidates=0、写前拒绝；native 实拍通过）要求先实证定位探针全 none 的原因。gate44：
 `staged_probe` 记 CoInitializeEx/CoCreateInstance/ElementFromHandle/GetFocusedElement

@@ -94,7 +94,8 @@ flowchart TD
 | Mac (W1) | 2026-12-09 gate37 apply 身份时序：先焦点恢复后评身份 + 数值/布尔身份诊断（gate37 包） | W1 | 完成（gate37 待跑） | `apply_keyboard_span` 改为恢复前台在前、身份三元组+线程焦点在后；`format_identity_diag` 纯诊断（+1 测试）；workspace 404/404。gate36 不能证明 native apply（harness 该轮 keyboard-only）已记录。 |
 | Mac (W1) | 2026-12-09 gate38 坐标映射：错文相对 span 经写入偏移换算文档坐标（gate38 包） | W1 | 完成（gate38 待跑） | 纯 `absolute_span`（+1 测试）+ `absolute_correction_span`（native prefix_len / keyboard written_start）；不可映射响亮出诊断不出条；workspace 405/405。 |
 | Mac (W1) | 2026-12-09 gate39 EM_REPLACESEL 常量钉住 + 后读回诊断 + 候选绑定纯回归（gate39 包） | W1 | 完成（gate39 待跑） | `EM_REPLACESEL=0x00C2`/`EM_SETRECTNP=0x00B4` 常量+映射+测试；`diag replace readback:` 数值诊断；`select_candidate` 纯方法+测试（UIA Invoke=CUA 能力问题记录）；workspace 407/407。 |
-| Mac (W1) | 2026-12-09 gate44 阶段化只读诊断 + GA_ROOT 子控件定点（gate44 包） | W1 | 完成（gate44 待跑） | staged_probe HRESULT/线程诊断；focused pin 改根祖先比较；Cargo windows features 补齐。 |
+| Mac (W1) | 2026-12-09 gate45 候选控件类型扩 Document/Text + 去重 + 一次性判别诊断（gate45 包） | W1 | 完成（gate45 待跑） | 候选搜索 {50004,50030,50020}；RuntimeId 去重；identity 携带 ct/tp/vp；capture/candidates 诊断。 |
+| Mac (W1) | 2026-12-09 gate44 阶段化只读诊断 + GA_ROOT 子控件定点（gate44 包） | W1 | 完成（gate44 实测：staged 全 0、50032=Window、树探针 none、candidates=2 None） | staged_probe HRESULT/线程诊断；focused pin 改根祖先比较；Cargo windows features 补齐。 |
 | Mac (W1) | 2026-12-09 gate43 同元素安全绑定 + 树探针 + Value 整值路线（gate43 包） | W1 | 完成（gate43 实测：探针全 none，写前拒绝） | RuntimeId 保存/唯一解析/焦点归属重验；纯 resolve/route verdicts（+1 测试）；ValueWholeSplice 路线；树探针诊断。 |
 | Mac (W1) | 2026-12-09 gate42 文档读取窗口路由 + 片段锚定（gate42 包） | W1 | 完成（gate42 实测：Notepad 两路 TextPattern 均 false，写前安全拒绝） | 焦点路由回退窗口路由（ElementFromHandle+Edit 搜索）；纯片段锚定 verdict（+1 测试）；能力探针诊断。 |
 | Mac (W1) | 2026-12-09 gate41 键盘 apply 改可核验 UIA 通道：precondition/post 读回 + 能力不足拒绝（gate41 包） | W1 | 完成（gate41 待跑） | 纯 `apply_precondition_verdict`/`apply_post_verdict`（+1 测试）；`observe_document_text`/`select_document_span`；precondition/post 诊断。 |

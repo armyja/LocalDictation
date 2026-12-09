@@ -24,6 +24,40 @@ use windows::Win32::UI::WindowsAndMessaging::GA_ROOT;
 pub struct ElementIdentity {
     pub runtime_id: Vec<i32>,
     pub window: isize,
+    /// gate45: the control type and actual pattern availability captured with
+    /// the identity, so the apply diagnostics can distinguish Value-only,
+    /// Document and Edit candidates without another W3 round.
+    pub control_type: i32,
+    pub text_pattern: bool,
+    pub value_pattern: bool,
+}
+
+/// gate45: the control types a candidate text target may carry. Notepad's
+/// RichEdit child reports `Document` (50030), not `Edit` (50004); searching
+/// for Edit alone never found it (gate44: edit=none).
+fn candidate_control_types() -> [i32; 3] {
+    [
+        windows::Win32::UI::Accessibility::UIA_EditControlTypeId.0,
+        windows::Win32::UI::Accessibility::UIA_DocumentControlTypeId.0,
+        windows::Win32::UI::Accessibility::UIA_TextControlTypeId.0,
+    ]
+}
+
+fn describe_element(element: &IUIAutomationElement) -> Option<ElementIdentity> {
+    Some(ElementIdentity {
+        runtime_id: runtime_id_of(element)?,
+        window: 0,
+        control_type: unsafe { element.CurrentControlType().ok() }
+            .map(|id| id.0)
+            .unwrap_or(-1),
+        text_pattern: pattern_of(element).is_some(),
+        value_pattern: unsafe {
+            element
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+        }
+        .is_some(),
+    })
 }
 
 /// gate43: read a UIA element's RuntimeId (one-dimensional VT_I4 array).
@@ -47,8 +81,8 @@ fn runtime_id_of(element: &IUIAutomationElement) -> Option<Vec<i32>> {
 
 fn element_identity_of(element: &IUIAutomationElement, window: isize) -> Option<ElementIdentity> {
     Some(ElementIdentity {
-        runtime_id: runtime_id_of(element)?,
         window,
+        ..describe_element(element)?
     })
 }
 
@@ -90,6 +124,18 @@ pub fn candidate_identities(window: isize) -> Vec<ElementIdentity> {
         None => return identities,
     };
     collect_edit_identities(&top, &condition, 3, window, &mut identities, 0);
+    // gate45: the same element can arrive through several routes (pinned
+    // focus and the descendant walk); deduplicate by RuntimeId before the
+    // verdict so a repeated route is not mistaken for ambiguity.
+    let mut seen: Vec<Vec<i32>> = Vec::new();
+    identities.retain(|identity| {
+        if seen.contains(&identity.runtime_id) {
+            false
+        } else {
+            seen.push(identity.runtime_id.clone());
+            true
+        }
+    });
     identities
 }
 
@@ -101,8 +147,8 @@ fn collect_edit_identities(
     identities: &mut Vec<ElementIdentity>,
     level: i32,
 ) {
-    let is_edit = unsafe { element.CurrentControlType().ok() }.map(|id| id.0) == Some(50004);
-    if is_edit {
+    let control = unsafe { element.CurrentControlType().ok() }.map(|id| id.0);
+    if control.is_some_and(|control| candidate_control_types().contains(&control)) {
         if let Some(identity) = element_identity_of(element, window) {
             identities.push(identity);
         }
@@ -280,6 +326,9 @@ pub fn select_span_on_element(
 /// and boolean fields only; the caller formats one diagnostic line.
 #[derive(Debug, Clone, Copy)]
 pub struct TreeProbe {
+    /// gate45: whether a focused element exists at all, separate from whether
+    /// the pin binds it to the target window.
+    pub focused_present: bool,
     pub focused: Option<(i32, bool, bool)>,
     pub top: Option<(i32, bool, bool)>,
     pub edit: Option<(i32, i32, bool, bool)>,
@@ -291,6 +340,7 @@ pub fn tree_probe(window: isize) -> TreeProbe {
             Some(automation) => automation,
             None => {
                 return TreeProbe {
+                    focused_present: false,
                     focused: None,
                     top: None,
                     edit: None,
@@ -310,6 +360,7 @@ pub fn tree_probe(window: isize) -> TreeProbe {
         .is_some();
         (control, text, value)
     };
+    let focused_present = focused_element_pinned(window).is_some();
     let focused = focused_element_pinned(window).as_ref().map(describe);
     let top = unsafe {
         automation
@@ -320,7 +371,14 @@ pub fn tree_probe(window: isize) -> TreeProbe {
     let mut edit = None;
     let condition = match unsafe { automation.CreateTrueCondition().ok() } {
         Some(condition) => condition,
-        None => return TreeProbe { focused, top, edit },
+        None => {
+            return TreeProbe {
+                focused_present: false,
+                focused,
+                top,
+                edit,
+            }
+        }
     };
     if let Some(top) = unsafe {
         automation
@@ -329,7 +387,12 @@ pub fn tree_probe(window: isize) -> TreeProbe {
     } {
         edit = find_edit_probe(&top, &condition, 3, 0);
     }
-    TreeProbe { focused, top, edit }
+    TreeProbe {
+        focused_present,
+        focused,
+        top,
+        edit,
+    }
 }
 
 fn find_edit_probe(
@@ -338,7 +401,8 @@ fn find_edit_probe(
     depth: i32,
     level: i32,
 ) -> Option<(i32, i32, bool, bool)> {
-    let is_edit = unsafe { element.CurrentControlType().ok() }.map(|id| id.0) == Some(50004);
+    let control = unsafe { element.CurrentControlType().ok() }.map(|id| id.0);
+    let is_edit = control.is_some_and(|control| candidate_control_types().contains(&control));
     if is_edit {
         let control = unsafe { element.CurrentControlType().ok() }
             .map(|id| id.0)
@@ -366,6 +430,39 @@ fn find_edit_probe(
     None
 }
 
+/// gate45: one diagnostic line for the saved identity and every candidate,
+/// with control types, pattern availability, match count and duplication.
+/// Booleans and numbers only; no document text.
+pub fn format_candidate_diag(
+    saved: Option<&ElementIdentity>,
+    candidates: &[ElementIdentity],
+    match_count: usize,
+) -> String {
+    let describe = |identity: &ElementIdentity| {
+        format!(
+            "(ct={} tp={} vp={})",
+            identity.control_type, identity.text_pattern, identity.value_pattern
+        )
+    };
+    let saved = match saved {
+        Some(identity) => describe(identity),
+        None => "none".to_string(),
+    };
+    let candidates: Vec<String> = candidates.iter().map(describe).collect();
+    format!(
+        "diag corr apply candidates: match={} dup={} saved={} candidates={}",
+        match_count,
+        candidates.len()
+            != candidates
+                .iter()
+                .map(|c| c.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+        saved,
+        candidates.join(",")
+    )
+}
+
 pub fn format_tree_probe(probe: &TreeProbe) -> String {
     let describe = |entry: Option<(i32, bool, bool)>| match entry {
         Some((control, text, value)) => format!(
@@ -382,7 +479,8 @@ pub fn format_tree_probe(probe: &TreeProbe) -> String {
         None => "edit=none".to_string(),
     };
     format!(
-        "diag uia tree probe: focused={} top={} {}",
+        "diag uia tree probe: focused_present={} focused={} top={} {}",
+        probe.focused_present,
         describe(probe.focused),
         describe(probe.top),
         edit
