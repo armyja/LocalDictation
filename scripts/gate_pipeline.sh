@@ -138,6 +138,7 @@ say "PACK sha=$LOCAL_SHA"
 "${LD_DELIVERY_SH:-$HOME/projects/ld-delivery/deliver-zip-to-team.sh}" "$LOCAL_ZIP" 2>&1 | tee -a "$EVID"
 # machine-generated delivery manifest next to the Team zip: HEAD, SHA,
 # official commands; never hand-typed.
+TEAM_DIR="${LD_TEAM_DIR:-/Volumes/Team/LocalDictation-Debug-Packages}"
 MANIFEST="${TEAM_DIR}/LocalDictation-${GATE}.DELIVERY.txt"
 {
   echo "gate=${GATE}"
