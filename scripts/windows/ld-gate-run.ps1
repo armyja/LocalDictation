@@ -19,7 +19,7 @@ function Set-Status([string]$s) { Set-Content -Path (Join-Path $Logs 'status.txt
 function Stop-Tree([int]$ProcId) {
   if ($ProcId -gt 0) { & taskkill /T /F /PID $ProcId 2>&1 | Out-Null }
 }
-function Invoke-Capped([string]$Name, [string]$Command) {
+function Invoke-Capped([string]$Name, [string]$Command, [switch]$NoThrow) {
   # D3's proven bat pattern: the exit code is written by cmd itself into a
   # file (Start-Process .ExitCode was unreliable over SSH), and the 14-minute
   # watchdog kills the whole process tree on expiry.
@@ -40,8 +40,9 @@ function Invoke-Capped([string]$Name, [string]$Command) {
   }
   $raw = Get-Content -Path $exitLog -ErrorAction SilentlyContinue
   if ($raw -notmatch 'EXITCODE=(\d+)') { $code = 'UNKNOWN'; Set-Status "${Name}_FAIL" } else { $code = $Matches[1] }
-  if ($code -ne '0') { throw "$Name FAIL exit=$code" }
-  Set-Status "$Name DONE"
+  if ($code -ne '0' -and -not $NoThrow) { throw "$Name FAIL exit=$code" }
+  Set-Status "$Name DONE exit=$code"
+  return $code
 }
 try {
   Set-Status 'STEP0 prebuilt-cache RUNNING'
@@ -67,7 +68,9 @@ try {
   Invoke-Capped '02-fmt' 'cargo fmt --all -- --check'
   Invoke-Capped '03-check' 'cargo check --workspace'
   Invoke-Capped '04-check-tests' 'cargo check --workspace --tests'
-  Invoke-Capped '05-test-no-run' 'cargo test --workspace --no-run'
+  # gate35: 05 must not throw before the OOM retry can run - the retry was
+  # unreachable because Invoke-Capped threw on the first OOM failure.
+  $code5 = Invoke-Capped '05-test-no-run' 'cargo test --workspace --no-run' -NoThrow
 
   Set-Status 'STEP5b OOM retry RUNNING'
   $oomLog = Join-Path $Logs '05-test-no-run.out.log'
@@ -76,6 +79,8 @@ try {
   } else { $false }
   if ($oom) {
     Invoke-Capped '05b-test-no-run' 'cargo test --workspace --no-run'
+  } elseif ($code5 -ne '0') {
+    throw "05-test-no-run FAIL exit=$code5"
   } else { Set-Status 'STEP5b no-OOM skip' }
 
   Invoke-Capped '06-build-exes' 'cargo build -p ld-windows -p ld-settings -p ld-edit-harness'
