@@ -93,6 +93,7 @@ flowchart TD
 | Mac (W1) | 2026-12-09 gate36 Store Notepad apply 缺口：目标派生身份 + 诚实读回 provenance（gate36 包） | W1 | 完成（gate36 待跑） | identity 改目标顶层窗口+pid+线程+线程焦点存在（纠错条夺前台不再破身份，纯测试钉）；`readback_provenance_label` 长度感知（+1 测试）；workspace 402/402+1。 |
 | Mac (W1) | 2026-12-09 gate37 apply 身份时序：先焦点恢复后评身份 + 数值/布尔身份诊断（gate37 包） | W1 | 完成（gate37 待跑） | `apply_keyboard_span` 改为恢复前台在前、身份三元组+线程焦点在后；`format_identity_diag` 纯诊断（+1 测试）；workspace 404/404。gate36 不能证明 native apply（harness 该轮 keyboard-only）已记录。 |
 | Mac (W1) | 2026-12-09 gate38 坐标映射：错文相对 span 经写入偏移换算文档坐标（gate38 包） | W1 | 完成（gate38 待跑） | 纯 `absolute_span`（+1 测试）+ `absolute_correction_span`（native prefix_len / keyboard written_start）；不可映射响亮出诊断不出条；workspace 405/405。 |
+| Mac (W1) | 2026-12-09 gate39 EM_REPLACESEL 常量钉住 + 后读回诊断 + 候选绑定纯回归（gate39 包） | W1 | 完成（gate39 待跑） | `EM_REPLACESEL=0x00C2`/`EM_SETRECTNP=0x00B4` 常量+映射+测试；`diag replace readback:` 数值诊断；`select_candidate` 纯方法+测试（UIA Invoke=CUA 能力问题记录）；workspace 407/407。 |
 | D3 (gate28) | gate28 Windows 验证：冻结快照 978a23f 的 Debug 全量门禁 + 目标能力分层实测支持 | D3 | 待执行 | 14 分钟上限保留；STEP7 复发悬挂按上行口径报现场；W3 实测矩阵每目标记录 `diag target tier` 与上屏/纠错/取消结果（用户支持矩阵证据）。 |
 | D3 (gate27-old) | gate27 Windows 验证（原行） | D3 | 进行中 | 归档 SHA-256 AE37E4BD…（TS 20261209-153619），变更 input.rs/win32_ops.rs/docs；新 target\gate27 跑 Debug 门禁、bat ERRORLEVEL deadline 与 ZIP 团队盘交付。 |
 | Mac (W1) | 2026-12-09 目标拒绝焦点诊断（gate27） | W1 | 完成（待 D3 gate27 + W3 取证） | `SafeEditTarget::open` 拒绝时记 `diag focus state` 行：focused/foreground 的 HWND/PID/class；focus=0 显式记 0；纯格式化 `format_focus_diag` + Mac 测试；不记标题/文本/词条。安全门与用户可见行为不变。 |

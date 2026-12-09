@@ -101,6 +101,14 @@ pub fn expected_replaced_document(
     out
 }
 
+/// gate39: the message constant the native replacement must send. 0x00B4 is
+/// EM_SETRECTNP (no text change); EM_REPLACESEL is 0x00C2. Gate38 W3 evidence:
+/// sending 0x00B4 left the document untouched and the post-replacement
+/// read-back failed closed.
+pub const EM_REPLACESEL: u32 = 0x00C2;
+/// EM_SETRECTNP: the constant gate26..38 accidentally sent instead.
+pub const EM_SETRECTNP: u32 = 0x00B4;
+
 pub fn send_message_op_name(message: u32) -> String {
     match message {
         0x000C => "WM_SETTEXT".into(),
@@ -109,12 +117,22 @@ pub fn send_message_op_name(message: u32) -> String {
         0x00B0 => "EM_GETSEL".into(),
         0x00B1 => "EM_SETSEL".into(),
         0x00C2 => "EM_REPLACESEL".into(),
+        0x00B4 => "EM_SETRECTNP".into(),
         other => format!("message-{other:04X}"),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate39_em_replace_sel_constant_is_pinned() {
+        assert_eq!(EM_REPLACESEL, 0x00C2);
+        assert_eq!(EM_SETRECTNP, 0x00B4);
+        assert_ne!(EM_REPLACESEL, EM_SETRECTNP);
+        assert_eq!(send_message_op_name(EM_REPLACESEL), "EM_REPLACESEL");
+        assert_eq!(send_message_op_name(EM_SETRECTNP), "EM_SETRECTNP");
+    }
+
     #[test]
     fn selection_verification_uses_the_slice_not_the_whole_document() {
         // Document "不然是记下来，" (7 UTF-16 units), expected slice "不然是".

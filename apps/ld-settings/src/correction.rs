@@ -39,6 +39,12 @@ pub struct CorrectionApp {
 }
 
 impl CorrectionApp {
+    /// gate39: candidate selection is its own method so the binding is
+    /// testable without the immediate-mode UI.
+    pub fn select_candidate(&mut self, candidate: &str) {
+        self.right = candidate.to_string();
+    }
+
     pub fn new(
         init: &CorrectionInit,
         incoming: Receiver<String>,
@@ -103,7 +109,7 @@ impl App for CorrectionApp {
             let candidates = self.candidates.clone();
             for candidate in candidates {
                 if ui.button(format_args!("{candidate}")).clicked() {
-                    self.right = candidate;
+                    self.select_candidate(&candidate);
                 }
             }
             if ui.button("应用并记住").clicked() {
@@ -139,6 +145,31 @@ pub fn run_correction(
 
 #[cfg(test)]
 mod tests {
+    /// gate39: the candidate-click binding is product logic independent of
+    /// the input path; UIA Invoke on cpui's owner-drawn buttons is a CUA
+    /// capability question, but the binding itself must select the candidate.
+    #[test]
+    fn candidate_click_selects_the_candidate_as_right() {
+        let init = CorrectionInit {
+            wrong: "礼八二".to_string(),
+            right: String::new(),
+            candidates: vec!["礼拜二".to_string()],
+            personal_terms: Vec::new(),
+            notice: String::new(),
+            replace_mode: "native".to_string(),
+            title_prefix: "刚才".to_string(),
+            hide_expand: true,
+            auto_dismiss_ms: 4500,
+            rect: None,
+            has_rect: false,
+        };
+        let (_incoming_tx, incoming) = mpsc::channel();
+        let (outgoing_tx, _outgoing) = mpsc::channel();
+        let mut app = CorrectionApp::new(&init, incoming, outgoing_tx);
+        app.select_candidate("礼拜二");
+        assert_eq!(app.right, "礼拜二");
+    }
+
     use std::sync::mpsc;
 
     use super::*;

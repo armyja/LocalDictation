@@ -75,6 +75,17 @@ pub fn replace_span_via_control(
     let after: Vec<u16> = snapshot_bounded(control)?.0;
     let expected_after = ld_core::win32_ops::expected_replaced_document(&before, start, end, &next);
     if after != expected_after {
+        // gate39: fixed numeric diagnostics for the post-replacement check -
+        // lengths and span offsets only, no text.
+        crate::app::note(&format!(
+            "diag replace readback: before_len={} after_len={} expected_len={} span={}..{} replacement_len={}",
+            before.len(),
+            after.len(),
+            expected_after.len(),
+            start,
+            end,
+            next.len(),
+        ));
         return Err("替换后读回核对失败，已停止确认".into());
     }
     Ok(())

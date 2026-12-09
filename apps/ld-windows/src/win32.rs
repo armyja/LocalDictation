@@ -900,7 +900,10 @@ pub fn replace_selection_em_replace(hwnd: Hwnd, text: &[u16]) -> Result<(), Stri
     units.push(0);
     let replaced = send_message(
         hwnd,
-        0x00B4, /* EM_REPLACESEL */
+        // gate39: 0x00B4 was EM_SETRECTNP (no text change); EM_REPLACESEL is
+        // 0x00C2. The wrong constant left the document untouched and failed
+        // the post-replacement read-back closed (gate38 W3 round).
+        ld_core::win32_ops::EM_REPLACESEL,
         1,
         units.as_ptr() as isize,
     )?;

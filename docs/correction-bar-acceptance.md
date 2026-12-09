@@ -101,6 +101,18 @@ Release 行为不变。
 主进程响应（日志 `diag corr action/replace/remember/reply` 行），再点下一步。
 任一步无法确认按钮归属或响应时，该动作记「未测」，不得推测。
 
+gate39 native 替换常量修复 + 候选按钮口径：W3 gate38 证据「替换后读回核对失败」根因
+是 `replace_selection_em_replace` 发送 **0x00B4（EM_SETRECTNP，不改文本）** 而非
+EM_REPLACESEL 0x00C2（gate26 起注释写错常量）⇒ 文档未变 ⇒ 后读回核对响亮失败、不记忆、
+不关条（安全行为正确但能力无效）。修复：`win32_ops::EM_REPLACESEL=0x00C2` /
+`EM_SETRECTNP=0x00B4` 常量钉住 + 名称映射 + 纯测试；失败分支加
+`diag replace readback: before_len/after_len/expected_len/span/replacement_len` 固定
+数值诊断；读回本就有 snapshot_bounded 有界重试（readback transport retry）。
+**候选按钮 UIA Invoke 无效 = CUA 能力问题，非产品缺陷**：纠错条为 cpui 0.1.4
+即时模式 owner-draw UI，候选按钮非 Win32 BUTTON 控件，UIA Invoke 不映射到
+`ui.button(...).clicked()`；产品绑定抽为纯 `CorrectionApp::select_candidate`
+（+1 测试）可回归；W3 鼠标点击或 UIA SetValue 均为受支持路径。
+
 gate38 坐标映射修复：W3 gate37 Notepad 拒绝「纠错选区不在自有写入片段内」根因是
 **坐标空间错配**——suggestion 的错文 span 在夹具文本内相对偏移（0..3），而自有写入
 片段在文档坐标从残留文档 caret（7）起算；纯 `absolute_span(write_offset, rel_start,
