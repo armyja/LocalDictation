@@ -32,7 +32,7 @@ pub enum HotkeyEvent {
     /// the integration layer intercepts it before `handle` (see main.rs).
     /// gate35: the fixture's intended-target expectation (pid, class) from
     /// the control client; `None` entries skip the corresponding check.
-    CorrFixture(Option<u32>, Option<String>),
+    CorrFixture(Option<u32>, Option<String>, Option<String>),
 }
 
 /// Actions the integration layer must carry out.
@@ -156,7 +156,10 @@ mod tests {
     #[test]
     fn corr_fixture_event_is_ignored_and_leaves_the_machine_idle() {
         let mut machine = HoldHotkeyMachine::new();
-        assert_eq!(machine.handle(HotkeyEvent::CorrFixture(None, None)), None);
+        assert_eq!(
+            machine.handle(HotkeyEvent::CorrFixture(None, None, None)),
+            None
+        );
         // The fixture must not consume a session id or change state: the
         // next physical press still starts session 1.
         assert_eq!(

@@ -293,7 +293,13 @@ pub fn spawn_control_server_over(
                                     None => None,
                                 };
                                 let class = words.next().map(|value| value.to_string());
-                                dispatch(&senders, HotkeyEvent::CorrFixture(pid, class))
+                                // gate49: optional third expectation - the UIA
+                                // AutomationId of the intended sub-control.
+                                let focus_id = match words.next() {
+                                    None | Some("-") => None,
+                                    Some(value) => Some(value.to_string()),
+                                };
+                                dispatch(&senders, HotkeyEvent::CorrFixture(pid, class, focus_id))
                             }
                             other => ControlResponse::Err(format!(
                                 "unknown command: {}",

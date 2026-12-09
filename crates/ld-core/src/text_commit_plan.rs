@@ -288,6 +288,30 @@ pub fn apply_route_verdict(text_pattern: bool, value_pattern: bool) -> ApplyRout
     }
 }
 
+/// gate49: the fixture child-focus verdict. The synthetic-acceptance fixture
+/// compares the intended sub-control (UIA AutomationId of the focused element)
+/// against the real focused element before any SendInput; production dictation
+/// keeps following the user's actual focus and is untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildFocusVerdict {
+    /// No expected id was supplied: the child check does not apply.
+    Skip,
+    Proceed,
+    /// The focused element is absent, unpinned, or carries a different id:
+    /// refuse before writing.
+    Mismatch,
+}
+
+pub fn child_focus_verdict(expected: Option<&str>, actual: Option<&str>) -> ChildFocusVerdict {
+    let Some(expected) = expected else {
+        return ChildFocusVerdict::Skip;
+    };
+    match actual {
+        Some(actual) if actual == expected => ChildFocusVerdict::Proceed,
+        _ => ChildFocusVerdict::Mismatch,
+    }
+}
+
 /// gate42: fragment-anchored precondition. The document is located through
 /// the target window (not the global focus, which the correction bar holds
 /// while open), and the own written fragment anchors the coordinates: the
@@ -470,6 +494,27 @@ pub fn keyboard_span_strategy(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate49_child_focus_verdict_refuses_omnibox_for_web_fields() {
+        // No expectation: the child check does not apply.
+        assert_eq!(child_focus_verdict(None, None), ChildFocusVerdict::Skip);
+        // Focused on the omnibox (a different or missing id) while the fixture
+        // expects a web field: refuse before writing.
+        assert_eq!(
+            child_focus_verdict(Some("ld-textarea-1"), None),
+            ChildFocusVerdict::Mismatch
+        );
+        assert_eq!(
+            child_focus_verdict(Some("ld-textarea-1"), Some("omnibox-entry")),
+            ChildFocusVerdict::Mismatch
+        );
+        // The intended sub-control really holds focus: proceed.
+        assert_eq!(
+            child_focus_verdict(Some("ld-textarea-1"), Some("ld-textarea-1")),
+            ChildFocusVerdict::Proceed
+        );
+    }
+
     #[test]
     fn gate43_element_resolve_and_route_verdicts_fail_closed() {
         let saved = vec![42i32, 7i32];

@@ -342,6 +342,16 @@ pub fn focused_runtime_id(window: isize) -> Option<Vec<i32>> {
     runtime_id_of(&focused_element_pinned(window)?)
 }
 
+/// gate49: the focused element's UIA AutomationId pinned to the target
+/// window. Web controls expose their DOM id here, which distinguishes an
+/// omnibox from a web field inside one top-level Chrome window; `None` means
+/// no focused element, no pin, or no readable id.
+pub fn focused_automation_id(window: isize) -> Option<String> {
+    let element = focused_element_pinned(window)?;
+    let id = unsafe { element.CurrentAutomationId().ok()? };
+    Some(id.to_string())
+}
+
 /// gate48: the document of one resolved element through its own patterns
 /// (TextPattern document first, ValuePattern value second), so the anchor and
 /// the post-read are same-element evidence.

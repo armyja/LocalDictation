@@ -834,7 +834,9 @@ pub(crate) mod app {
             let mut corr_session_counter: u64 = 0;
             while let Ok(event) = hotkey_events.try_recv() {
                 note(&format!("diag loop recv {event:?}"));
-                if let HotkeyEvent::CorrFixture(expected_pid, expected_class) = &event {
+                if let HotkeyEvent::CorrFixture(expected_pid, expected_class, expected_focus_id) =
+                    &event
+                {
                     run_corr_fixture(
                         &mut session,
                         &settings_path,
@@ -842,6 +844,7 @@ pub(crate) mod app {
                         &mut corr_session_counter,
                         *expected_pid,
                         expected_class.clone(),
+                        expected_focus_id.clone(),
                     );
                     continue;
                 }
@@ -1423,6 +1426,7 @@ pub(crate) mod app {
         corr_counter: &mut u64,
         expected_pid: Option<u32>,
         expected_class: Option<String>,
+        expected_focus_id: Option<String>,
     ) {
         if session.is_some() {
             note_error("diag corr fixture: busy");
@@ -1474,6 +1478,31 @@ pub(crate) mod app {
                 window.notify("纠错夹具未注入", "前台目标与期望 HWND/PID/类不符，已停止");
                 return;
             }
+        }
+        // gate49: child-focus precheck. The synthetic fixture compares the
+        // intended sub-control (UIA AutomationId) against the real focused
+        // element before any SendInput; a Chrome top-level class/pid cannot
+        // tell an omnibox from a web field. Production dictation keeps
+        // following the user's actual focus and is untouched.
+        let actual_focus_id = ld_windows::uia_metadata::focused_automation_id(foreground as isize);
+        let child_verdict = ld_core::text_commit_plan::child_focus_verdict(
+            expected_focus_id.as_deref(),
+            actual_focus_id.as_deref(),
+        );
+        note(&format!(
+            "diag fixture child focus: expected_present={} actual_present={} verdict={:?}",
+            expected_focus_id.is_some(),
+            actual_focus_id.is_some(),
+            child_verdict
+        ));
+        if child_verdict == ld_core::text_commit_plan::ChildFocusVerdict::Mismatch {
+            note_error("diag corr fixture: child focus mismatch");
+            window.set_status("纠错夹具未注入 · 焦点子控件与期望不符", false);
+            window.notify(
+                "纠错夹具未注入",
+                "焦点子控件（UIA AutomationId）与期望不符或不可核验，已停止",
+            );
+            return;
         }
         *corr_counter += 1;
         let target = match EditTarget::open(*corr_counter) {

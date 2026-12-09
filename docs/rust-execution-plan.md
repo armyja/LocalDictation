@@ -195,17 +195,17 @@ Notepad 的纠错阻塞（gate38–47 线）**不阻塞**其他输入框的 A/B 
 | 1 | Win32 Edit 多行（LDEditHarness） | 已验证（W3 全文截图 g39/g41/g43/g46） | 未测 | 已验证（g41/g43/g46 全文+confirm+关条） |
 | 2 | Win32 Edit 单行（传统 Notepad/搜索框类） | 未测 | 未测 | 未测 |
 | 3 | RichEdit / Store Notepad | 已验证（g40–g47 注入全文截图/读回） | 未测 | gate47 实测：route=TextPatternSpan 但选区读回不符、未替换无确认；gate48 包待复测 |
-| 4 | Explorer 地址栏 | 仅日志、未验实文 | 未测 | 未测 |
-| 5 | 浏览器地址栏（Edge） | 仅日志、未验实文 | 未测 | 未测 |
+| 4 | Explorer 地址栏 | 注入日志+画面变化、未逐字核证=未验证 | 未测 | 未测 |
+| 5 | 浏览器地址栏（Edge omnibox） | 已验证（g48：UIA 值精确「不然是记下来，」+Escape 恢复无导航） | 未测 | 未测 |
 | 6 | 网页 input | 仅日志、未验实文 | 未测 | 未测 |
-| 7 | 网页 textarea | 仅日志、未验实文 | 未测 | 未测 |
+| 7 | 网页 textarea | 能力未判定（g48：UIA 点击未真实聚焦，fixture 写进同窗 omnibox） | 未测 | 未测 |
 | 8 | contenteditable | 仅日志、未验实文 | 未测 | 未测 |
 | 9 | 现代编辑器（VS Code 类） | 未测 | 未测 | 未测 |
 | 10 | Electron 客户端输入框 | 未测 | 未测 | 未测 |
 
 **安全拒绝单列（不宽放安全门）**：密码框、只读文档、无前台/失焦、自有窗口。拒绝判定为单元+日志口径已验证；真机复测（密码框/只读）待排期。
 
-**已验证数量/分母**：A 通道 2/10（20%）；C 通道 1 已验证 + 1 待证据；B 通道 0/10。确有不支持：暂无（尚无目标被证明确不支持；Explorer/Edge/HTML 为未验实文而非确不支持）。
+**已验证数量/分母**：A 通道 3/10（30%，gate48 登记：多行 Edit+Store Notepad+Edge omnibox）；C 通道 1 已验证 + 1 待证据；B 通道 0/10。确有不支持：暂无（尚无目标被证明确不支持；Explorer/Edge/HTML 为未验实文而非确不支持）。
 
 ### 6.2 为什么原 93% 不代表新范围
 
@@ -220,6 +220,17 @@ W3 源码建议已采纳两项：ResolveOutcome 的 distinct_count 在 pop 前�
 distinct=0 却放行）；选区不符诊断记 expected_len/observed_len（长度/偏移口径，不记正文、
 不弱化校验）。锚定改读**已解析元素自身文档**（同元素证据）。gate48 包待复测。
 
-### 6.4 下一轮基础插入实测排期（不等全纠错支持）
+### 6.4 gate48 §6.4 登记与 fixture 验收边界（2026-12-09）
 
-W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ Explorer 地址栏；④ Edge 地址栏；⑤ 网页 input/textarea/contenteditable；⑥ VS Code 类/Electron。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。
+Edge omnibox 已验证（A 通道 3/10）；Explorer 保留未验证；textarea 能力未判定（点击未
+真实聚焦、fixture 误写同窗 omnibox）。**fixture 验收边界（gate49）**：合成夹具在进程内
+注入前比对真正焦点的可验证元素标识（UIA AutomationId；网页控件暴露 DOM id），身份不符
+或不可核验即写前拒绝（`diag fixture child focus:`）；Chrome 顶层 class/PID 不能区分
+omnibox 与网页字段。**正常生产听写继续遵循用户实际焦点**，安全门不宽放。离线测试页
+`tests/fixtures/input-targets.html`：独立 input/textarea/contenteditable（id
+ld-input-1/ld-textarea-1/ld-ce-1）+ 页内焦点/值状态条，可可靠观察真实焦点与值。
+回归：纯 `child_focus_verdict`（omnibox 焦点时期望网页字段=Mismatch；无期望=Skip）。
+
+### 6.5 下一轮基础插入实测排期（不等全纠错支持）
+
+W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ 离线页 input/textarea/contenteditable（带期望 AutomationId）；④ Explorer 地址栏逐字核证；⑤ VS Code 类/Electron。Edge omnibox 已验证不再重跑错误用例直至子控件可确认。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。
