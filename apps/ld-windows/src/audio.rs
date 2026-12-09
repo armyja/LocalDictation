@@ -183,9 +183,45 @@ fn select_native_16k_mono(candidates: &[InputFormatCandidate]) -> Option<usize> 
 
 pub fn start() -> Result<Capture, String> {
     let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .ok_or_else(|| "Windows has no default microphone device".to_string())?;
+    // gate55: process-scoped capture device override. The global default may
+    // point at a different endpoint than the virtual cable the test player
+    // renders to; selecting by name inside this process avoids touching the
+    // system routing. An explicit override that matches nothing fails loudly.
+    let (device, device_note) = match std::env::var("LD_CAPTURE_DEVICE") {
+        Ok(requested) if !requested.trim().is_empty() => {
+            let requested = requested.trim().to_string();
+            let matches: Vec<_> = host
+                .devices()
+                .map_err(|e| format!("cannot enumerate input devices: {e}"))?
+                .filter(|candidate| {
+                    candidate
+                        .name()
+                        .map(|name| name.eq_ignore_ascii_case(&requested))
+                        .unwrap_or(false)
+                })
+                .collect();
+            match matches.into_iter().next() {
+                Some(device) => (device, format!("explicit=true found=true name={requested}")),
+                None => {
+                    return Err(format!(
+                        "LD_CAPTURE_DEVICE={requested} matched no input device"
+                    ))
+                }
+            }
+        }
+        _ => {
+            let device = host
+                .default_input_device()
+                .ok_or_else(|| "Windows has no default microphone device".to_string())?;
+            let name = device.name().unwrap_or_else(|_| "unknown".to_string());
+            (device, format!("explicit=false found=true name={name}"))
+        }
+    };
+    let device_note_message = format!("diag capture device: {device_note}");
+    #[cfg(windows)]
+    crate::app::note(&device_note_message);
+    #[cfg(not(windows))]
+    let _ = device_note_message;
     // Prefer a native 16 kHz mono endpoint so the common path needs no
     // resampling. Otherwise use the device default and the filtered converter.
     let supported_configs: Vec<_> = device

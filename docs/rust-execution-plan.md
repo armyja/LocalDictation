@@ -319,6 +319,23 @@ Windows 11 另有按应用输入设置但属系统级每应用路由、影响同
 评估期不构建；env 覆盖为未来最小候选，待 Lead 排期。B 证据继续分列：受控 WAV（路线 V）
 与物理麦克风（路线 M）分别记录，首条路线 V 证据待只读核后登记。
 
-### 6.11 下一轮基础插入实测排期（不等全纠错支持）
+### 6.11 gate54r B 路线 V 首轮分流与 gate55 采录设备诊断（2026-12-09）
+
+gate54r：0.wav 正式 start/stop 经 VB-CABLE；dry/child Proceed；**实际完整正文空**；
+worker 44100Hz 双声道 1920 packets；capture closed samples=308992；session end 正常无 1460；
+未重试、零实例、音频默认未改。Mac 只读分流结论：
+- 捕获处于**重采样后**阶段（16 kHz mono，618028B=44+308992×2，19.31s 与 elapsed 一致）；
+- 波形**缺言语**：仅首 1s 内有 burst（peak 8373；>−50dBFS 仅 916/308992 帧），其余 18.3s 数字全零；
+- 同模型/参数离线解码（ld-replay）：原始 0.wav → 完整转写（14 partials）；本次 capture →
+  **空 final、0 partials**；capture SHA `9A1F43F9…7BE49` 与 W3 报告一致；
+- 故失败阶段在**音频送达捕获端点**（路由/播放器写入端点），非 ASR、非 commit 接线：
+  空 final 被正确传播（空提交、无 1460、session end 正常）；synthetic 夹具绕开音频故不受影响。
+- 播放器脚本显式 waveOut→"CABLE Input"；捕获端点名称当前构建不记录 ⇒ 下一包补
+  `diag capture device:`（显式覆盖/默认+设备名）与 `LD_CAPTURE_DEVICE` 进程内覆盖（找不到响亮报错）。
+- **A=9/10 登记；B 仅此代表目标未通过；物理麦克风未测。** B 证据分列：受控 WAV 与物理麦分别记录。
+- Windows 交付文档随包说明：包内 README.txt + SHA256SUMS + Team 侧 DELIVERY 清单钉 HEAD/SHA；
+  docs 不随包，按 DELIVERY 的 head 在仓库 checkout `docs/` 对应读取（ld-package.ps1 README 增说明）。
+
+### 6.12 下一轮基础插入实测排期（不等全纠错支持）
 
 W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ 离线页 input/textarea/contenteditable（带期望 AutomationId）；④ Explorer 地址栏逐字核证；⑤ VS Code 类/Electron。Edge omnibox 已验证不再重跑错误用例直至子控件可确认。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。
