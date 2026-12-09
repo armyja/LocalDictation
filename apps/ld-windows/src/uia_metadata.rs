@@ -223,6 +223,29 @@ impl ElementCapture {
 /// its RuntimeId. The apply layer requires exactly one match of the saved
 /// identity; several matches (two identical controls) or none refuse.
 pub fn candidate_identities(window: isize) -> Vec<ElementIdentity> {
+    let raw = candidate_identities_raw(window);
+    let mut seen: Vec<Vec<i32>> = Vec::new();
+    raw.into_iter()
+        .filter(|identity| {
+            if seen.contains(&identity.runtime_id) {
+                false
+            } else {
+                seen.push(identity.runtime_id.clone());
+                true
+            }
+        })
+        .collect()
+}
+
+/// gate47: the raw candidate enumeration before RuntimeId deduplication, so
+/// the duplication diagnostic reports actual element identities instead of
+/// comparing (control type, TP, VP) strings that several distinct Text
+/// elements would share.
+pub fn candidate_identities_raw(window: isize) -> Vec<ElementIdentity> {
+    candidate_identities_inner(window)
+}
+
+fn candidate_identities_inner(window: isize) -> Vec<ElementIdentity> {
     let mut identities = Vec::new();
     let automation: IUIAutomation =
         match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() } {
@@ -250,18 +273,6 @@ pub fn candidate_identities(window: isize) -> Vec<ElementIdentity> {
         None => return identities,
     };
     collect_edit_identities(&top, &condition, 3, window, &mut identities, 0);
-    // gate45: the same element can arrive through several routes (pinned
-    // focus and the descendant walk); deduplicate by RuntimeId before the
-    // verdict so a repeated route is not mistaken for ambiguity.
-    let mut seen: Vec<Vec<i32>> = Vec::new();
-    identities.retain(|identity| {
-        if seen.contains(&identity.runtime_id) {
-            false
-        } else {
-            seen.push(identity.runtime_id.clone());
-            true
-        }
-    });
     identities
 }
 
@@ -561,6 +572,7 @@ fn find_edit_probe(
 /// Booleans and numbers only; no document text.
 pub fn format_candidate_diag(
     saved: Option<&ElementIdentity>,
+    raw: &[ElementIdentity],
     candidates: &[ElementIdentity],
     match_count: usize,
 ) -> String {
@@ -575,15 +587,17 @@ pub fn format_candidate_diag(
         None => "none".to_string(),
     };
     let candidates: Vec<String> = candidates.iter().map(describe).collect();
+    let mut distinct: Vec<Vec<i32>> = Vec::new();
+    for identity in raw {
+        if !distinct.contains(&identity.runtime_id) {
+            distinct.push(identity.runtime_id.clone());
+        }
+    }
     format!(
-        "diag corr apply candidates: match={} dup={} saved={} candidates={}",
+        "diag corr apply candidates: match={} raw={} dup={} saved={} candidates={}",
         match_count,
-        candidates.len()
-            != candidates
-                .iter()
-                .map(|c| c.clone())
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
+        raw.len(),
+        raw.len() != distinct.len(),
         saved,
         candidates.join(",")
     )

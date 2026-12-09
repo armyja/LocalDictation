@@ -852,6 +852,8 @@ pub fn apply_keyboard_span(
         .element_identity
         .as_ref()
         .map(|identity| identity.runtime_id.clone());
+    // gate47: one candidate snapshot feeds both the log and the decision.
+    let raw_candidates = crate::uia_metadata::candidate_identities_raw(state.active);
     let candidates = crate::uia_metadata::candidate_identities(state.active);
     let match_count = candidates
         .iter()
@@ -863,14 +865,14 @@ pub fn apply_keyboard_span(
         .count();
     crate::app::note(&crate::uia_metadata::format_candidate_diag(
         state.element_identity.as_ref(),
+        &raw_candidates,
         &candidates,
         match_count,
     ));
-    let candidate_ids: Vec<Option<Vec<i32>>> =
-        crate::uia_metadata::candidate_identities(state.active)
-            .into_iter()
-            .map(|identity| Some(identity.runtime_id))
-            .collect();
+    let candidate_ids: Vec<Option<Vec<i32>>> = candidates
+        .into_iter()
+        .map(|identity| Some(identity.runtime_id))
+        .collect();
     let resolve = ld_core::text_commit_plan::resolve_element_verdict(
         saved_runtime.as_deref(),
         &candidate_ids,
