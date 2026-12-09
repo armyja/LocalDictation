@@ -119,3 +119,13 @@
 3. 若 Release Notes 窗口抢占焦点：先关闭该窗口再点击编辑器区；以产品 `diag uia focus probe:` 与页内/界面可见状态确认真实焦点后再发输入。
 4. VS Code 不重复计独立 Electron：Electron 通道需另外的独立 Electron 应用实例，VS Code 计入自身目标行。
 5. harness 单行模式：`ld-edit-harness.exe --single-line`（默认多行保留），用于 legacy Notepad 类回归。
+
+## 针对性启用真 editable 态（gate54b 短轮排期）
+
+- **Explorer**：点面包屑只产生路径按钮（dry 仅见 Window 50032、无可读文本）。改用
+  **Ctrl+L 或 Alt+D** 直接进入编辑地址栏态，再发 dry/insert；以 `diag uia focus probe:`
+  出现 Edit/Document 控件与 automation_id 可读为准。
+- **VS Code**：隔离 profile 启动后文件 Edit 报不可访问且 bounds 0（未开可访问性树）。
+  按页面提示开 **screen reader optimized mode**（命令面板 `View: Toggle Screen Reader
+  Accessibility Mode` 或首启提示按钮）后再验文件 Edit 焦点与正文。
+- 独立 Electron：无现成实例时记阻塞，不为该目标新造宿主。

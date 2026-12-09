@@ -294,6 +294,16 @@ A 保持 7/10：本轮补 fixture 安全门证据，不新增覆盖项。W3 下�
 给出路线 V（VB-CABLE 受控基准，MANIFEST 期望转写）与路线 M（物理麦克风，无固定基准、
 人工目检）的最短步骤与判据；应用采集=系统默认录音设备（无选择 UI），路线切换靠改默认。
 
-### 6.9 下一轮基础插入实测排期（不等全纠错支持）
+### 6.9 gate54 剩余短轮登记与针对性启用排期（2026-12-09）
+
+gate54b 短轮：Explorer 点击后仍面包屑、dry 只见 Window 50032、无可读文本、未发 insert；
+VS Code 文件标签已选中但文件 Edit 报不可访问且 bounds 0、未写；独立 Electron 无实例。
+A 仍 7/10。W3 下一小轮只做针对性启用真 editable 态：Explorer 明确聚焦编辑地址栏
+（Ctrl+L / Alt+D 进入编辑态而非点面包屑）；VS Code 隔离 profile 按页面提示开
+screen reader optimized mode 后再验文件 Edit；沿用 gate54 包，不建新包。
+B 通道证据分列（路线 V 受控音频**不要求人在场**；路线 M 才要求）：实际识别全文与
+MANIFEST 基准逐字对照，差异原文记录不静默接受（见 docs/virtual-mic-acceptance.md）。
+
+### 6.10 下一轮基础插入实测排期（不等全纠错支持）
 
 W3 一轮基础插入矩阵（合成插入+实际正文证明），顺序：① 多行 Edit 回归；② 传统 Notepad 单行；③ 离线页 input/textarea/contenteditable（带期望 AutomationId）；④ Explorer 地址栏逐字核证；⑤ VS Code 类/Electron。Edge omnibox 已验证不再重跑错误用例直至子控件可确认。每目标：注入合成夹具→读回或截图精确全文→记日志行。纠错 C 通道证据随 gate47 包单独收口，不与 A/B 排期互相阻塞。
