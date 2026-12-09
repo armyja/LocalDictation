@@ -26,8 +26,12 @@ function Invoke-Capped([string]$Name, [string]$Command) {
   Set-Status "$Name RUNNING"
   $outLog = Join-Path $Logs "$Name.out.log"
   $exitLog = Join-Path $Logs "$Name.exit"
-  $cmdLine = "$Command > `"$outLog`" 2>&1 & echo EXITCODE=%ERRORLEVEL% > `"$exitLog`""
-  $job = Start-Process -FilePath cmd.exe -ArgumentList '/c', $cmdLine -PassThru -NoNewWindow
+  # gate35: `&` separates the two commands but %ERRORLEVEL% expands at cmd
+  # parse time, so every step recorded the startup value (0) even when cargo
+  # failed (gate35 false green: 06-build-exes failed, exes missing). `/v:on`
+  # plus delayed expansion reads the ERRORLEVEL after the command ran.
+  $cmdLine = "$Command > `"$outLog`" 2>&1 & echo EXITCODE=!ERRORLEVEL! > `"$exitLog`""
+  $job = Start-Process -FilePath cmd.exe -ArgumentList '/v:on', '/c', $cmdLine -PassThru -NoNewWindow
   if (-not $job.WaitForExit($StepTimeoutMinutes * 60 * 1000)) {
     Stop-Tree $job.Id
     Set-Content -Path $exitLog -Value "EXITCODE=-1 TIMEOUT" -Encoding ASCII
