@@ -714,18 +714,29 @@ pub(crate) mod app {
                                     );
                                 } else {
                                     // Arm the post-voice-edit learning watch
-                                    // (Python `_EditWatch`) for 12 seconds.
-                                    let (watch_active, watch_control) =
-                                        session.as_ref().expect("live session").target_ids();
-                                    let watch_app_id = win32::foreground_process_name(watch_active)
-                                        .unwrap_or_default();
-                                    let _ = worker_sender.send(WorkerCommand::EditWatchArmed {
-                                        control: watch_control,
-                                        final_text: text.clone(),
-                                        raw_text: text.clone(),
-                                        utterance_id: ld_core::utterance_store::next_uuid_hex(),
-                                        app_id: watch_app_id,
-                                    });
+                                    // (Python `_EditWatch`) for 12 seconds;
+                                    // Python only arms it when personal
+                                    // learning is on and the text is <= 512
+                                    // characters.
+                                    let learn_profile = load_runtime_profile(&settings_path).ok();
+                                    if learn_profile
+                                        .as_ref()
+                                        .is_some_and(|profile| profile.learning_enabled())
+                                        && text.chars().count() <= 512
+                                    {
+                                        let (watch_active, watch_control) =
+                                            session.as_ref().expect("live session").target_ids();
+                                        let watch_app_id =
+                                            win32::foreground_process_name(watch_active)
+                                                .unwrap_or_default();
+                                        let _ = worker_sender.send(WorkerCommand::EditWatchArmed {
+                                            control: watch_control,
+                                            final_text: text.clone(),
+                                            raw_text: text.clone(),
+                                            utterance_id: ld_core::utterance_store::next_uuid_hex(),
+                                            app_id: watch_app_id,
+                                        });
+                                    }
                                     // Post-final correction bar: offer a fix
                                     // when the finalized text ends with a
                                     // high-confidence near-homophone span.
@@ -1678,6 +1689,12 @@ pub(crate) mod app {
                         if pending_final_acceptance == Some(session_id) {
                             rolling_context.push_final(&formatted);
                             pending_final_acceptance = None;
+                        }
+                        // Python touches matched hotword frequencies after a
+                        // successful commit (windows.py `touch_matched_hotwords`).
+                        let touched = profile.touch_matched_hotwords(&formatted);
+                        if touched > 0 {
+                            note(&format!("diag hotword touch: matched={touched}"));
                         }
                     }
                     Ok(WorkerCommand::Cancel { session_id }) => {
