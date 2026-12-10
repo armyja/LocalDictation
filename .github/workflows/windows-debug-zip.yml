@@ -2,6 +2,11 @@ name: Windows Debug ZIP
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - build/windows-debug-manual-20261210
+    paths:
+      - .github/workflows/windows-debug-zip.yml
 
 permissions:
   contents: read
