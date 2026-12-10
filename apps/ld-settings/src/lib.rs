@@ -67,6 +67,7 @@ pub struct LexiconState {
 pub struct PreviewState {
     /// The user's raw input sentence.
     pub input: String,
+    pub expanded: bool,
     /// Processed output of the last preview (empty until 查看结果 runs).
     pub output: String,
     /// Deduplicated `a → b` match descriptions (Python `dict.fromkeys` order).
@@ -645,6 +646,7 @@ impl SettingsApp {
 impl App for SettingsApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         ui.set_title("LocalDictation 设置");
+        let previous_page = self.page;
         ui.row().fill().children(|ui| {
             ui.column().w(180).h_fill().p(8).gap(2).children(|ui| {
                 ui.sidebar_label("LocalDictation");
@@ -656,6 +658,9 @@ impl App for SettingsApp {
                 ui.sidebar_item(&mut self.page, Page::General, "通用");
                 ui.sidebar_item(&mut self.page, Page::About, "关于");
             });
+            if previous_page != self.page {
+                self.voice_page_changed();
+            }
             self.poll_binding_detection(ui);
             match self.page {
                 Page::Lexicon => self.lexicon_page(ui),
@@ -754,7 +759,10 @@ impl SettingsApp {
 
         ui.column().fill().p(16).gap(8).children(|ui| {
             ui.heading("个人词库");
-            ui.text("维护专有词、缩写和识别变体。").text_sm();
+            ui.text(
+                "让听写更容易识别姓名、专有词和缩写。要改写已经识别出来的文字，请用「文本替换」。",
+            )
+            .text_sm();
             ui.checkbox(&mut learning_enabled, "启用个人学习");
             if !self.lexicon.learning_status.is_empty() {
                 ui.text(&self.lexicon.learning_status).text_sm();
@@ -853,7 +861,17 @@ impl SettingsApp {
     }
 
     fn lexicon_preview(&mut self, ui: &mut Ui<'_>) {
-        ui.collapsible("试句预览").children(|ui| {
+        if ui
+            .button(if self.preview.expanded {
+                "收起试句预览"
+            } else {
+                "展开试句预览"
+            })
+            .clicked()
+        {
+            self.preview.expanded = !self.preview.expanded;
+        }
+        if self.preview.expanded {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text_input(&mut self.preview.input)
                     .w_fill()
@@ -868,7 +886,7 @@ impl SettingsApp {
             if !self.preview.status.is_empty() {
                 ui.text(&self.preview.status).text_sm();
             }
-        });
+        }
     }
 
     fn lexicon_editor(&mut self, ui: &mut Ui<'_>) {
@@ -884,10 +902,7 @@ impl SettingsApp {
             ui.heading(format_args!("编辑词条「{term}」"));
             ui.scroll().fill().children(|ui| {
                 ui.column().w_fill().gap(8).children(|ui| {
-                    ui.checkbox(
-                        &mut self.lexicon.edit_abbreviation,
-                        "缩写（2–32 个英文字母，如 MA）",
-                    );
+                    ui.checkbox(&mut self.lexicon.edit_abbreviation, "设为缩写");
                     if self.lexicon.edit_abbreviation {
                         ui.text("缩写字母");
                         ui.text_input(&mut self.lexicon.abbreviation_letters)
@@ -955,22 +970,15 @@ impl SettingsApp {
         let export_status = self.transfer.export_status.clone();
         let import_status = self.transfer.import_status.clone();
         let migration_status = self.transfer.migration_status.clone();
-        let settings_display = self
-            .settings_path
-            .as_ref()
-            .map(|path| path.to_string_lossy().to_string());
         let current = self.current_counts().unwrap_or((0, 0));
 
         ui.column().p(16).gap(10).children(|ui| {
             ui.heading("导入/导出");
-            ui.text("与 Python 版相同的个人词库 JSON 格式（lexicon export/import）；离线本地文件，无云端。");
+            ui.text("备份个人词库，或把词库带到另一台电脑。文件保存在本地。");
             ui.card().children(|ui| {
                 ui.column().gap(6).children(|ui| {
-                    ui.text("迁移旧配置（[corrections] 与 hotwords）到个人词库；设置文件其余内容与注释保持不变。");
-                    if let Some(path) = &settings_display {
-                        ui.text(format_args!("{}", path));
-                    }
-                    if ui.button("迁移旧配置").clicked() {
+                    ui.text("把旧版设置中的热词和自动替换迁入个人词库。");
+                    if ui.button("迁移旧版词库").clicked() {
                         migrate_clicked = true;
                     }
                     if !migration_status.is_empty() {
@@ -1101,7 +1109,7 @@ impl SettingsApp {
             ui.card().children(|ui| {
                 ui.column().gap(6).children(|ui| {
                     ui.checkbox(&mut live_output, "实时上屏");
-                    ui.text("开启后，支持的输入框会在录音时显示识别文字。设置从下一次听写生效。");
+                    ui.text("开启后，记事本、浏览器地址栏等支持的输入框会边说边显示文字。关闭后，录音结束才写入。");
                     if !self.general.live_output_status.is_empty() {
                         ui.text(&self.general.live_output_status);
                     }
@@ -1126,10 +1134,8 @@ impl SettingsApp {
     fn about_page(&mut self, ui: &mut Ui<'_>) {
         ui.column().p(16).gap(8).children(|ui| {
             ui.heading("关于");
-            ui.text(
-                "LocalDictation 设置（CPUI）。听写主流程在独立进程中运行，关闭本窗口不影响听写。",
-            );
-            ui.text("后续节点：数据导入导出、识别设置、托盘联动。");
+            ui.text("LocalDictation 是在本机运行的听写工具。");
+            ui.text("关闭设置后仍可听写。要退出程序，请打开系统托盘里的 LocalDictation 菜单。");
         });
     }
 }
@@ -1977,6 +1983,15 @@ mod tests {
 
         context.frame(&mut screen, &mut app);
         context.frame(&mut screen, &mut app);
+        click("展开试句预览", &mut context, &mut screen, &mut app);
+        assert!(app.preview.expanded);
+        assert!(context
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("查看结果")));
+        click("收起试句预览", &mut context, &mut screen, &mut app);
+        assert!(!app.preview.expanded);
         click("听写键", &mut context, &mut screen, &mut app);
         assert_eq!(app.page, Page::DictationKeys);
         let keys_tree = context.accessibility();

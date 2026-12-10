@@ -41,7 +41,7 @@ impl LiteralRulesEditor {
                     ui.heading("文本替换");
                     back = ui.button("返回个人词库").clicked();
                 });
-            ui.text("按原样替换识别文字，个人学习关闭时也生效。列表用 ␣ 标出空格。")
+            ui.text("改写已经识别出来的文字，例如把「空格 杠 空格」换成短横线。␣ 表示一个空格。")
                 .text_sm();
             ui.scroll().fill().children(|ui| {
                 ui.column().w_fill().gap(8).children(|ui| {
@@ -52,6 +52,9 @@ impl LiteralRulesEditor {
                                 .w_fill()
                                 .placeholder("例如：␣-␣（实际输入空格）");
                             ui.text("替换为");
+                            if !self.source.is_empty() {
+                                ui.text("规则草稿，点击「保存规则」生效。").text_sm();
+                            }
                             ui.text_input(&mut self.result)
                                 .w_fill()
                                 .placeholder("例如：-");

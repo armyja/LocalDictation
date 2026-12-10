@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpui::Ui;
 use ld_core::hotkey_binding::DictationBinding;
@@ -10,6 +10,15 @@ use ld_core::voice_settings::{
 use ld_core::{save_boolean_setting, StoreError};
 
 use crate::{Page, SettingsApp};
+
+fn binding_label(binding: DictationBinding) -> String {
+    match binding {
+        DictationBinding::Mouse4 => "鼠标侧键 4（MOUSE4）".into(),
+        DictationBinding::Mouse5 => "鼠标侧键 5（MOUSE5）".into(),
+        DictationBinding::RightCtrl => "右 Ctrl".into(),
+        DictationBinding::FunctionKey(_) => binding.canonical(),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BindingTarget {
@@ -36,6 +45,7 @@ struct TemplateDraft {
 pub(super) struct VoicePages {
     settings: VoiceSettings,
     status: String,
+    saved_until: Option<Instant>,
     snippet_binding_input: String,
     silence_ms: u32,
     opacity_percent: u32,
@@ -58,6 +68,7 @@ impl VoicePages {
             opacity_percent: (settings.recording_indicator_opacity * 100.0).round() as u32,
             settings,
             status,
+            saved_until: None,
             template: None,
             detection: None,
         }
@@ -65,6 +76,25 @@ impl VoicePages {
 }
 
 impl SettingsApp {
+    pub(super) fn voice_page_changed(&mut self) {
+        self.voice.status.clear();
+        self.voice.saved_until = None;
+    }
+
+    fn render_voice_feedback(&mut self, ui: &mut Ui<'_>) {
+        if let Some(deadline) = self.voice.saved_until {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.voice_page_changed();
+            } else {
+                ui.request_repaint_after(remaining);
+            }
+        }
+        if !self.voice.status.is_empty() {
+            ui.text(&self.voice.status).text_sm();
+        }
+    }
+
     pub(super) fn reload_voice(&mut self) {
         if let Some(path) = self.settings_path.as_deref() {
             match read_voice_settings(path) {
@@ -86,9 +116,11 @@ impl SettingsApp {
                 return false;
             }
         };
+        self.voice.saved_until = None;
         match result {
             Ok(()) => {
                 self.voice.status = success.into();
+                self.voice.saved_until = Some(Instant::now() + Duration::from_secs(3));
                 self.reload_voice();
                 true
             }
@@ -133,6 +165,7 @@ impl SettingsApp {
                 self.voice.status.clear();
             }
         } else if ui.button("按键识别").clicked() {
+            self.voice.saved_until = None;
             match detect::Capture::start() {
                 Ok(capture) => {
                     self.voice.detection = Some((target, capture));
@@ -151,7 +184,10 @@ impl SettingsApp {
                 ui.card().children(|ui| {
                     ui.column().gap(8).children(|ui| {
                         ui.heading("快捷键").text_size(17);
-                        ui.text(format_args!("当前按键 · {}", self.general.current));
+                        ui.text(format_args!(
+                            "已绑定：{}",
+                            binding_label(self.voice.settings.hotkey)
+                        ));
                         ui.text_input(&mut self.general.binding_input)
                             .w_fill()
                             .placeholder("例如 MOUSE5、F9 或 right ctrl");
@@ -165,14 +201,16 @@ impl SettingsApp {
                             {
                                 self.save_hotkey();
                                 self.voice.status = self.general.status.clone();
+                                self.voice.saved_until = self
+                                    .voice
+                                    .status
+                                    .starts_with("听写键已保存")
+                                    .then(|| Instant::now() + Duration::from_secs(3));
                             }
                         });
                         ui.text("支持鼠标侧键、F1–F12 和右 Ctrl。").text_sm();
                         if self.voice.detection.is_some() {
                             ui.text("请按下并松开要绑定的按键。").text_sm();
-                        }
-                        if !self.general.status.is_empty() && self.voice.status.is_empty() {
-                            ui.text(&self.general.status).text_sm();
                         }
                     });
                 });
@@ -192,13 +230,27 @@ impl SettingsApp {
                         let mut auto_stop = self.voice.settings.toggle_silence_auto_stop;
                         ui.checkbox(&mut auto_stop, "静音后自动结束")
                             .disabled(!toggle);
-                        ui.text("点按开始后即计时，检测到说话时重新计算静音。")
-                            .text_sm();
-                        ui.text("静音时长（毫秒）");
+                        if !toggle {
+                            ui.text("选择「按一次开始，再按一次定稿」后，才能设置自动结束。")
+                                .text_sm();
+                        } else {
+                            ui.text("开始录音后即计时；检测到说话会重新计算静音。")
+                                .text_sm();
+                        }
+                        let mut tenths = self.voice.silence_ms / 100;
+                        ui.text(format_args!(
+                            "静音时长 · {}.{:01} 秒",
+                            tenths / 10,
+                            tenths % 10
+                        ));
                         ui.row().gap(8).items_center().children(|ui| {
-                            ui.number_input(&mut self.voice.silence_ms, 800..=10_000)
-                                .step(100)
-                                .disabled(!toggle);
+                            if toggle {
+                                let prior = tenths;
+                                ui.slider(&mut tenths, 8..=100).step(1);
+                                if tenths != prior {
+                                    self.voice.silence_ms = tenths * 100;
+                                }
+                            }
                             let save = ui.button("保存时长").disabled(!toggle).clicked();
                             if save || auto_stop != self.voice.settings.toggle_silence_auto_stop {
                                 let ms = self.voice.silence_ms;
@@ -246,9 +298,7 @@ impl SettingsApp {
                         }
                     });
                 });
-                if !self.voice.status.is_empty() {
-                    ui.text(&self.voice.status);
-                }
+                self.render_voice_feedback(ui);
             });
         });
     }
@@ -285,15 +335,11 @@ impl SettingsApp {
         ui.scroll().fill().children(|ui| {
             ui.column().p(16).gap(12).children(|ui| {
                 ui.heading("语音模板");
-                ui.text("按住模板快捷键说出口令，松开后插入对应文本。");
+                ui.text("按住模板键说「插入日报」，松开后插入你准备好的整段文字。");
                 ui.card().children(|ui| {
                     ui.column().gap(8).children(|ui| {
                         ui.heading("模板快捷键").text_size(17);
-                        let binding = self
-                            .voice
-                            .settings
-                            .snippet_hotkey
-                            .map(|key| key.canonical());
+                        let binding = self.voice.settings.snippet_hotkey.map(binding_label);
                         ui.text(format_args!(
                             "当前按键 · {}",
                             binding.as_deref().unwrap_or("未设置")
@@ -323,9 +369,7 @@ impl SettingsApp {
                         });
                     });
                 });
-                if !self.voice.status.is_empty() {
-                    ui.text(&self.voice.status);
-                }
+                self.render_voice_feedback(ui);
                 ui.row()
                     .w_fill()
                     .gap(8)
@@ -339,7 +383,7 @@ impl SettingsApp {
                         }
                     });
                 if self.voice.settings.snippets.is_empty() {
-                    ui.text("还没有模板。");
+                    ui.text("还没有模板。点「新建模板」填写口令和要插入的文字。");
                 }
                 let mut edit = None;
                 let mut remove = None;
