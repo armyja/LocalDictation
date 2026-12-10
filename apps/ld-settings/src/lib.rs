@@ -15,9 +15,6 @@
 //! The 试句预览 (sentence preview) card reuses the same `settings.toml` +
 //! lexicon DB → `RuntimeProfile` → `finalize_text` path as live dictation and
 //! is strictly read-only (no learning events, no lexicon writes).
-//!
-//! Not in this slice (P2 backlog): abbreviation branch, virtual list for very
-//! large lexicons.
 
 use std::path::{Path, PathBuf};
 
@@ -290,7 +287,7 @@ impl SettingsApp {
             .as_ref()
             .map(|group| group.candidates.join("\n"))
             .unwrap_or_default();
-        self.lexicon.status = format!("正在编辑「{term}」。");
+        self.lexicon.status.clear();
         Ok(())
     }
 
@@ -309,11 +306,6 @@ impl SettingsApp {
         let Some(term) = self.lexicon.editing.clone() else {
             return Ok(());
         };
-        // Python `LexiconEditor.request` gates the save path on learning.
-        if !self.lexicon.learning_enabled {
-            self.lexicon.status = "本地学习已暂停，请先在设置中开启。".to_string();
-            return Ok(());
-        }
         let manual_corrections = std::collections::BTreeMap::new();
         let outcome = ld_core::save_entry(
             &self.db,
@@ -696,199 +688,195 @@ impl SettingsApp {
     }
 
     fn lexicon_page(&mut self, ui: &mut Ui<'_>) {
+        if self.lexicon.editing.is_some() {
+            self.lexicon_editor(ui);
+            return;
+        }
+
         let mut query = self.lexicon.query.clone();
         let mut new_term = self.lexicon.new_term.clone();
-        let mut preview_input = self.preview.input.clone();
-        let mut preview_clicked = false;
-        let mut add_clicked = false;
-        let mut removed: Option<String> = None;
-        let mut edited: Option<String> = None;
         let mut learning_enabled = self.lexicon.learning_enabled;
-        ui.column().p(16).gap(10).children(|ui| {
+        let mut add = false;
+        let mut edit = None;
+        let mut remove = None;
+
+        ui.column().fill().p(16).gap(8).children(|ui| {
             ui.heading("个人词库");
-            ui.text("识别变体与个人词条，离线保存在本地 SQLite（lexicon.sqlite3）。");
-            ui.card().children(|ui| {
-                ui.column().gap(6).children(|ui| {
-                    ui.text("个人学习：保存主动确认的纠错并应用个人词库；关闭后暂停读写个人词库（与 Python learning_enabled 一致）。");
-                    ui.checkbox(&mut learning_enabled, "启用个人学习");
-                    if !learning_enabled {
-                        ui.text("个人学习已暂停：词库仍可查看，但不再参与加权与学习。");
-                    }
-                    if !self.lexicon.learning_status.is_empty() {
-                        ui.text(format_args!("{}", self.lexicon.learning_status));
-                    }
-                });
+            ui.checkbox(&mut learning_enabled, "启用个人学习");
+            if !self.lexicon.learning_status.is_empty() {
+                ui.text(&self.lexicon.learning_status).text_sm();
+            }
+            ui.text_input(&mut query)
+                .w_fill()
+                .placeholder("搜索词条或变体");
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.text_input(&mut new_term).w_fill().placeholder("新词条");
+                add = ui.button("新增").clicked();
             });
-            ui.card().children(|ui| {
-                ui.column().gap(6).children(|ui| {
-                    ui.text("试句预览");
-                    ui.text("输入一句文本，用与运行时相同的个人规则与格式化路径（finalize）预览处理结果；仅确定性规则预览，不模拟语音识别，也不写入学习数据。");
-                    ui.text_input(&mut preview_input)
-                        .placeholder("例如：用瑞迪斯测试，M A、M A S 和 MAS");
-                    if ui.button("查看结果").clicked() {
-                        preview_clicked = true;
+
+            let query_changed = query != self.lexicon.query;
+            if query_changed {
+                self.lexicon.query = query;
+                self.lexicon.page = 0;
+                self.refresh();
+            }
+            let total = self.lexicon.entries.len();
+            let (start, end) = self.lexicon_window();
+            let mut page_changed = false;
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if total == 0 {
+                    ui.text(if self.lexicon.query.trim().is_empty() {
+                        "词库为空"
+                    } else {
+                        "没有匹配的词条"
+                    });
+                } else if start == 0 && end == total {
+                    ui.text(format_args!("共 {total} 条"));
+                } else {
+                    ui.text(format_args!("第 {}–{end} 条，共 {total} 条", start + 1));
+                    if ui.button("上一页").disabled(start == 0).clicked() {
+                        self.prev_page();
+                        page_changed = true;
                     }
-                    let output = self.preview.output.clone();
-                    let status = self.preview.status.clone();
-                    if !output.is_empty() {
-                        ui.text(format_args!("{}", output));
+                    if ui.button("下一页").disabled(end == total).clicked() {
+                        self.next_page();
+                        page_changed = true;
                     }
-                    if !status.is_empty() {
-                        ui.text(format_args!("{}", status));
-                    }
-                });
-            });
-            ui.text_input(&mut query).placeholder("搜索词条或变体");
-            ui.row().gap(8).children(|ui| {
-                ui.text_input(&mut new_term)
-                    .placeholder("新词条（正确写法）");
-                if ui.button("新增").clicked() {
-                    add_clicked = true;
                 }
             });
-            let total = self.lexicon.entries.len();
-            let (window_start, window_end) = self.lexicon_window();
-            let mut page_delta = 0i32;
-            ui.card().children(|ui| {
-                ui.row().gap(8).children(|ui| {
-                    if total == 0 {
-                        ui.text("词库为空。");
-                    } else {
-                        ui.text(format_args!(
-                            "第 {}–{} 条，共 {} 条",
-                            window_start + 1,
-                            window_end,
-                            total
-                        ));
-                    }
-                    if ui.button("上一页").clicked() {
-                        page_delta = -1;
-                    }
-                    if ui.button("下一页").clicked() {
-                        page_delta = 1;
-                    }
-                });
-            });
-            self.lexicon.page = ld_core::lexicon_list::clamp_page(
-                total,
-                (self.lexicon.page as i32 + page_delta).max(0) as usize,
-            );
-            let entries: Vec<EntryRow> = self.lexicon.entries[window_start..window_end].to_vec();
-            for entry in entries {
-                let term = entry.term.clone();
-                let aliases: Vec<String> = entry.aliases.clone();
-                let mut edit_this = false;
-                let mut remove_this = false;
-                ui.card().children(|ui| {
-                    ui.row().gap(8).children(|ui| {
-                        ui.column().children(|ui| {
-                            ui.text(format_args!("{}", term));
-                            ui.text(format_args!("变体 {} 个", aliases.len()));
-                        });
+            let (start, end) = self.lexicon_window();
+            let entries = &self.lexicon.entries[start..end];
+            let list = ui
+                .list(entries.len())
+                .row_height(46)
+                .fill()
+                .bordered()
+                .rounded_md()
+                .show(|ui, row| {
+                    let entry = &entries[row];
+                    ui.row().fill().px(8).gap(8).items_center().children(|ui| {
+                        ui.text(&entry.term).w_fill().truncate();
+                        ui.text(format_args!("{} 个变体", entry.aliases.len()))
+                            .text_sm();
                         if ui.button("编辑").clicked() {
-                            edit_this = true;
+                            edit = Some(entry.term.clone());
                         }
                         if ui.button("删除").clicked() {
-                            remove_this = true;
+                            remove = Some(entry.term.clone());
                         }
                     });
                 });
-                if edit_this {
-                    edited = Some(term.clone());
-                }
-                if remove_this {
-                    removed = Some(term.clone());
-                }
+            if query_changed || page_changed {
+                ui.set_scroll_offset(&list, 0);
             }
-            if self.lexicon.editing.is_some() {
-                // cpui edits the referenced `String` in place, so the text
-                // fields point straight at state: typing survives every
-                // redraw instead of being cloned into a frame-local copy
-                // that is only written back on save/cancel (the settings-page
-                // draft defect). Live issues are computed from this frame's
-                // draft after the textareas, and the save button gates on it.
-                let existing_terms: Vec<String> = self
-                    .lexicon
-                    .entries
-                    .iter()
-                    .filter(|entry| Some(entry.term.as_str()) != self.lexicon.editing.as_deref())
-                    .map(|entry| entry.term.clone())
-                    .collect();
-                let mut save_clicked = false;
-                let mut cancel_clicked = false;
-                ui.card().children(|ui| {
-                    ui.column().gap(6).children(|ui| {
-                        let abbreviation = self.lexicon.edit_abbreviation;
-                        if abbreviation {
-                            ui.text("缩写模式：变体由正确写法派生（spaced 形式进入 automatic），下方输入框不参与保存。");
-                        }
-                        ui.checkbox(
-                            &mut self.lexicon.edit_abbreviation,
-                            "缩写（2–32 个英文字母，如 MA 或 MAVE）",
-                        );
-                        ui.text("整句替换变体（automatic）：");
-                        ui.textarea(&mut self.lexicon.edit_automatic)
-                            .placeholder("每行一个变体");
-                        ui.text("只作候选变体（candidates）：");
-                        ui.textarea(&mut self.lexicon.edit_candidates)
-                            .placeholder("每行一个候选");
-                        let issues = ld_core::lexicon_list::validate_edit_card(
-                            self.lexicon.editing.as_deref().unwrap_or(""),
-                            &self.lexicon.edit_automatic,
-                            &self.lexicon.edit_candidates,
-                            self.lexicon.edit_abbreviation,
-                            &existing_terms,
-                        );
-                        for line in issues.term.iter().chain(
-                            issues.abbreviation.iter(),
-                        ).chain(issues.automatic.iter()).chain(issues.candidates.iter()) {
-                            ui.text(format_args!("⚠ {line}"));
-                        }
-                        if ui
-                            .button("保存编辑")
-                            .disabled(!issues.is_empty())
-                            .clicked()
-                        {
-                            save_clicked = true;
-                        }
-                        if ui.button("取消").clicked() {
-                            cancel_clicked = true;
-                        }
-                    });
-                });
-                if save_clicked {
-                    // save_edit consumes the draft straight from state.
-                    let _ = self.save_edit();
-                } else if cancel_clicked {
-                    // cancel discards the draft; reopening reloads from the db.
-                    self.cancel_edit();
-                }
-            }
+
             if !self.lexicon.status.is_empty() {
-                ui.text(format_args!("{}", self.lexicon.status.clone()));
+                ui.text(&self.lexicon.status).text_sm();
             }
+            self.lexicon_preview(ui);
         });
-        if add_clicked {
-            let _ = self.add_term(&new_term);
-        }
-        if let Some(term) = edited {
-            let _ = self.begin_edit(&term);
-        }
-        if let Some(term) = removed {
-            let _ = self.remove_term(&term);
-        }
-        // Persist the query/new-term buffers back into the state.
-        self.lexicon.query = query;
+
         self.lexicon.new_term = new_term;
-        self.preview.input = preview_input;
-        if preview_clicked {
-            self.run_preview();
+        if add {
+            let term = self.lexicon.new_term.clone();
+            if let Err(error) = self.add_term(&term) {
+                self.lexicon.status = format!("新增失败：{error}");
+            }
         }
-        // Persist the learning switch when the user toggled it.
+        if let Some(term) = edit {
+            if let Err(error) = self.begin_edit(&term) {
+                self.lexicon.status = format!("无法打开词条：{error}");
+            }
+        }
+        if let Some(term) = remove {
+            if let Err(error) = self.remove_term(&term) {
+                self.lexicon.status = format!("删除失败：{error}");
+            }
+        }
         if learning_enabled != self.lexicon.learning_enabled {
             self.set_learning_enabled(learning_enabled);
         }
         self.refresh();
+    }
+
+    fn lexicon_preview(&mut self, ui: &mut Ui<'_>) {
+        ui.collapsible("试句预览").children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.text_input(&mut self.preview.input)
+                    .w_fill()
+                    .placeholder("输入一句话预览词库规则");
+                if ui.button("查看结果").clicked() {
+                    self.run_preview();
+                }
+            });
+            if !self.preview.output.is_empty() {
+                ui.text(&self.preview.output);
+            }
+            if !self.preview.status.is_empty() {
+                ui.text(&self.preview.status).text_sm();
+            }
+        });
+    }
+
+    fn lexicon_editor(&mut self, ui: &mut Ui<'_>) {
+        let term = self
+            .lexicon
+            .editing
+            .as_deref()
+            .unwrap_or_default()
+            .to_owned();
+        let mut save = false;
+        let mut cancel = false;
+        ui.column().fill().p(16).gap(10).children(|ui| {
+            ui.heading(format_args!("编辑词条「{term}」"));
+            ui.scroll().fill().children(|ui| {
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.checkbox(
+                        &mut self.lexicon.edit_abbreviation,
+                        "缩写（2–32 个英文字母，如 MA）",
+                    );
+                    if self.lexicon.edit_abbreviation {
+                        ui.text("自动生成带空格的变体，例如 MA → M A。");
+                    } else {
+                        ui.text("整句替换变体");
+                        ui.textarea(&mut self.lexicon.edit_automatic)
+                            .w_fill()
+                            .multiline(3)
+                            .placeholder("每行一个变体");
+                        ui.text("只作候选变体");
+                        ui.textarea(&mut self.lexicon.edit_candidates)
+                            .w_fill()
+                            .multiline(3)
+                            .placeholder("每行一个候选");
+                    }
+                    let issues = self.edit_card_issues();
+                    for issue in issues
+                        .term
+                        .iter()
+                        .chain(&issues.abbreviation)
+                        .chain(&issues.automatic)
+                        .chain(&issues.candidates)
+                    {
+                        ui.text(issue);
+                    }
+                    if !self.lexicon.status.is_empty() {
+                        ui.text(&self.lexicon.status);
+                    }
+                });
+            });
+            let valid = self.edit_card_issues().is_empty();
+            ui.row().w_fill().gap(8).children(|ui| {
+                save = ui.button("保存编辑").disabled(!valid).clicked();
+                cancel = ui.button("取消并返回词库").clicked();
+            });
+        });
+        if save {
+            if let Err(error) = self.save_edit() {
+                self.lexicon.status = format!("保存失败：{error}");
+            }
+        } else if cancel {
+            self.cancel_edit();
+        }
     }
 
     fn transfer_page(&mut self, ui: &mut Ui<'_>) {
@@ -1161,6 +1149,74 @@ mod tests {
         let (start, end) = app.lexicon_window();
         assert!(end <= 65 && start < end);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn scrolling_reaches_the_sixteenth_entry_and_edit_replaces_the_list() {
+        let (mut app, path) = temp_app("scroll-and-edit");
+        for n in 1..=16 {
+            app.add_term(&format!("词条 {n:02}")).unwrap();
+        }
+        let last = app.lexicon.entries.last().unwrap().term.clone();
+        let mut screen = cpui::Offscreen::new(720.0, 420.0, 1.0).unwrap();
+        let mut context = cpui::Context::new(cpui::Theme::light());
+        context.frame(&mut screen, &mut app);
+        context.frame(&mut screen, &mut app);
+        let tree = context.accessibility();
+        assert!(!tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some(&last)));
+        let first_edit = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("编辑"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("the first row can be edited");
+        context.input.pointer = Some((
+            ((first_edit.x0 + first_edit.x1) * 0.5) as f32,
+            ((first_edit.y0 + first_edit.y1) * 0.5) as f32,
+        ));
+        context.input.scroll = 2_000.0;
+        context.frame(&mut screen, &mut app);
+        context.frame(&mut screen, &mut app);
+
+        let tree = context.accessibility();
+        let last_row = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.value() == Some(&last))
+            .and_then(|(_, node)| node.bounds())
+            .expect("scroll reaches the last entry");
+        let row_center = (last_row.y0 + last_row.y1) * 0.5;
+        let edit = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some("编辑"))
+            .filter_map(|(_, node)| node.bounds())
+            .find(|rect| (rect.y0..rect.y1).contains(&row_center))
+            .expect("the last row has a visible edit button");
+        context.input.pointer = Some((((edit.x0 + edit.x1) * 0.5) as f32, row_center as f32));
+        context.input.pressed = true;
+        context.input.down = true;
+        context.frame(&mut screen, &mut app);
+        context.input.down = false;
+        context.input.released = true;
+        context.frame(&mut screen, &mut app);
+        context.frame(&mut screen, &mut app);
+
+        assert_eq!(app.lexicon.editing.as_deref(), Some(last.as_str()));
+        let editor_heading = format!("编辑词条「{last}」");
+        let tree = context.accessibility();
+        for label in [editor_heading.as_str(), "保存编辑", "取消并返回词库"] {
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(label)),
+                "missing {label}"
+            );
+        }
+        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -1792,7 +1848,7 @@ mod tests {
     }
 
     #[test]
-    fn abbreviation_save_gated_by_learning_switch() {
+    fn manual_edit_saves_even_with_learning_disabled() {
         let dir = temp_mig_dir("abbr-gate");
         let settings = dir.join("settings.toml");
         std::fs::write(&settings, "learning_enabled = false\n").unwrap();
@@ -1802,10 +1858,13 @@ mod tests {
         app.begin_edit("MA").unwrap();
         app.lexicon.edit_abbreviation = true;
         app.save_edit().unwrap();
-        // Python `LexiconEditor.request` gates the save path on learning.
-        assert_eq!(app.lexicon.status, "本地学习已暂停，请先在设置中开启。");
-        let corrections = app.db.load_corrections().unwrap();
-        assert!(!corrections.iter().any(|(original, _)| original == "M A"));
+        assert_eq!(app.lexicon.status, "已保存");
+        assert!(!app.lexicon.learning_enabled);
+        assert!(app
+            .db
+            .load_corrections()
+            .unwrap()
+            .contains(&("M A".into(), "MA".into())));
         std::fs::remove_dir_all(&dir).ok();
     }
 
