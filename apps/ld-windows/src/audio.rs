@@ -6,12 +6,26 @@ use std::sync::mpsc::{
 };
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, SampleRate, Stream, StreamConfig};
 
-pub struct CapturePacket(pub Vec<f32>);
+pub struct CapturePacket(pub Vec<f32>, Instant);
+
+impl CapturePacket {
+    #[cfg(test)]
+    pub fn new(samples: Vec<f32>) -> Self {
+        Self(samples, Instant::now())
+    }
+
+    fn discard_before(&mut self, cutoff: Instant, sample_rate: u32, channels: usize) {
+        let nanos = cutoff.saturating_duration_since(self.1).as_nanos();
+        let frames = (nanos * u128::from(sample_rate)).div_ceil(1_000_000_000);
+        let samples = (frames * channels as u128).min(self.0.len() as u128) as usize;
+        self.0.drain(..samples);
+    }
+}
 
 pub struct Capture {
     packets: Option<Receiver<CapturePacket>>,
@@ -98,9 +112,27 @@ fn build_stream<T: ToF32 + cpal::SizedSample>(
     device
         .build_input_stream(
             config,
-            move |data: &[T], _| {
-                let packet = CapturePacket(data.iter().map(|sample| sample.to_f32()).collect());
-                enqueue_packet(&sender, packet, &overflowed, &consumer_gone);
+            {
+                let sample_rate = config.sample_rate.0;
+                let channels = usize::from(config.channels);
+                move |data: &[T], info| {
+                    let timestamp = info.timestamp();
+                    let now = Instant::now();
+                    let elapsed = timestamp
+                        .callback
+                        .duration_since(&timestamp.capture)
+                        .unwrap_or_else(|| {
+                            Duration::from_secs_f64(
+                                (data.len() / channels) as f64 / f64::from(sample_rate),
+                            )
+                        });
+                    let captured = now.checked_sub(elapsed).unwrap_or(now);
+                    let packet = CapturePacket(
+                        data.iter().map(|sample| sample.to_f32()).collect(),
+                        captured,
+                    );
+                    enqueue_packet(&sender, packet, &overflowed, &consumer_gone);
+                }
             },
             move |stream_error| {
                 if let Ok(mut slot) = error.lock() {
@@ -299,7 +331,7 @@ pub struct CaptureInfo {
 
 enum RouterCommand {
     Arm(SyncSender<CapturePacket>, Sender<usize>),
-    Disarm(Sender<()>),
+    Disarm(Instant, Sender<()>),
     Shutdown,
 }
 
@@ -368,7 +400,11 @@ impl Router {
 
     pub fn disarm(&self) {
         let (reply, acknowledged) = channel();
-        if self.commands.send(RouterCommand::Disarm(reply)).is_ok() {
+        if self
+            .commands
+            .send(RouterCommand::Disarm(Instant::now(), reply))
+            .is_ok()
+        {
             let _ = acknowledged.recv();
         }
     }
@@ -411,6 +447,8 @@ struct PreRoll {
     packets: VecDeque<CapturePacket>,
     samples: usize,
     limit: usize,
+    sample_rate: u32,
+    channels: usize,
 }
 
 impl PreRoll {
@@ -419,6 +457,8 @@ impl PreRoll {
             packets: VecDeque::new(),
             samples: 0,
             limit: (sample_rate as usize * PRE_ROLL_MS / 1000) * channels,
+            sample_rate,
+            channels,
         }
     }
 
@@ -444,12 +484,17 @@ impl PreRoll {
         }
     }
 
+    fn clear(&mut self) {
+        self.packets.clear();
+        self.samples = 0;
+    }
+
     fn replay(&self) -> CapturePacket {
         let mut samples = Vec::with_capacity(self.samples);
         for packet in &self.packets {
             samples.extend_from_slice(&packet.0);
         }
-        CapturePacket(samples)
+        CapturePacket(samples, Instant::now())
     }
 }
 
@@ -461,25 +506,33 @@ fn route_packets(
     consumer_gone: &AtomicBool,
 ) {
     let mut armed = None;
-    let forward = |packet: CapturePacket,
+    let mut cutoff = None;
+    let forward = |mut packet: CapturePacket,
                    armed: &Option<SyncSender<CapturePacket>>,
-                   pre_roll: &mut PreRoll| {
-        if let Some(sender) = armed {
-            enqueue_packet(
-                sender,
-                CapturePacket(packet.0.clone()),
-                overflowed,
-                consumer_gone,
-            );
+                   pre_roll: &mut PreRoll,
+                   cutoff: Option<Instant>| {
+        if let Some(cutoff) = cutoff {
+            packet.discard_before(cutoff, pre_roll.sample_rate, pre_roll.channels);
         }
-        pre_roll.push(packet);
+        if packet.0.is_empty() {
+            return;
+        }
+        if let Some(sender) = armed {
+            enqueue_packet(sender, packet, overflowed, consumer_gone);
+        } else {
+            pre_roll.push(packet);
+        }
     };
     loop {
         match commands.try_recv() {
             Ok(RouterCommand::Arm(sender, reply)) => {
+                for packet in packets.try_iter().take(AUDIO_QUEUE_CAPACITY) {
+                    forward(packet, &armed, &mut pre_roll, cutoff);
+                }
                 overflowed.store(false, Ordering::Release);
                 consumer_gone.store(false, Ordering::Release);
                 let replay = pre_roll.replay();
+                pre_roll.clear();
                 let pre_roll_samples = replay.0.len();
                 if !replay.0.is_empty() {
                     enqueue_packet(&sender, replay, overflowed, consumer_gone);
@@ -487,18 +540,24 @@ fn route_packets(
                 armed = Some(sender);
                 let _ = reply.send(pre_roll_samples);
             }
-            Ok(RouterCommand::Disarm(reply)) => {
-                for packet in packets.try_iter().take(AUDIO_QUEUE_CAPACITY) {
-                    forward(packet, &armed, &mut pre_roll);
+            Ok(RouterCommand::Disarm(released_at, reply)) => {
+                if armed.is_some() {
+                    for packet in packets.try_iter().take(AUDIO_QUEUE_CAPACITY) {
+                        forward(packet, &armed, &mut pre_roll, cutoff);
+                    }
+                    // Anything captured before release belongs to the old
+                    // turn, even when WASAPI delivers it after this command.
+                    cutoff = Some(released_at);
+                    pre_roll.clear();
+                    armed = None;
                 }
-                armed = None;
                 let _ = reply.send(());
             }
             Ok(RouterCommand::Shutdown) | Err(TryRecvError::Disconnected) => return,
             Err(TryRecvError::Empty) => {}
         }
         match packets.recv_timeout(Duration::from_millis(5)) {
-            Ok(packet) => forward(packet, &armed, &mut pre_roll),
+            Ok(packet) => forward(packet, &armed, &mut pre_roll, cutoff),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -661,8 +720,8 @@ mod tests {
     #[test]
     fn pre_roll_keeps_the_last_400_ms_of_complete_stereo_frames() {
         let mut pre_roll = PreRoll::new(10, 2);
-        pre_roll.push(CapturePacket(vec![0.0, 1.0, 2.0, 3.0]));
-        pre_roll.push(CapturePacket(vec![4.0, 5.0, 6.0, 7.0, 8.0, 9.0]));
+        pre_roll.push(CapturePacket::new(vec![0.0, 1.0, 2.0, 3.0]));
+        pre_roll.push(CapturePacket::new(vec![4.0, 5.0, 6.0, 7.0, 8.0, 9.0]));
 
         assert_eq!(
             pre_roll.replay().0,
@@ -687,31 +746,63 @@ mod tests {
             let (sender, receiver) = sync_channel(AUDIO_QUEUE_CAPACITY);
             let (reply, acknowledged) = channel();
             commands.send(RouterCommand::Arm(sender, reply)).unwrap();
-            acknowledged.recv_timeout(Duration::from_secs(1)).unwrap();
-            receiver
+            let replayed = acknowledged.recv_timeout(Duration::from_secs(1)).unwrap();
+            (receiver, replayed)
         };
         let disarm = || {
             let (reply, acknowledged) = channel();
-            commands.send(RouterCommand::Disarm(reply)).unwrap();
+            commands
+                .send(RouterCommand::Disarm(Instant::now(), reply))
+                .unwrap();
             acknowledged.recv_timeout(Duration::from_secs(1)).unwrap();
         };
 
-        input.send(CapturePacket(vec![1.0, 2.0])).unwrap();
-        disarm(); // Flush any pending microphone packets into the idle buffer.
-        let first = arm();
-        assert_eq!(first.try_recv().unwrap().0, vec![1.0, 2.0]);
-        input.send(CapturePacket(vec![3.0, 4.0])).unwrap();
+        input.send(CapturePacket::new(vec![1.0, 2.0])).unwrap();
+        let (first, replayed) = arm();
+        assert_eq!(replayed, 2);
+        assert_eq!(
+            first.recv_timeout(Duration::from_secs(1)).unwrap().0,
+            vec![1.0, 2.0]
+        );
+        input.send(CapturePacket::new(vec![3.0, 4.0])).unwrap();
         disarm();
         assert_eq!(first.try_recv().unwrap().0, vec![3.0, 4.0]);
         assert!(matches!(first.try_recv(), Err(TryRecvError::Disconnected)));
 
-        input.send(CapturePacket(vec![5.0, 6.0])).unwrap();
+        let (second, replayed) = arm();
+        assert_eq!(replayed, 0);
+        assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
+        input
+            .send(CapturePacket(
+                vec![3.0, 4.0],
+                Instant::now() - Duration::from_secs(1),
+            ))
+            .unwrap();
+        input.send(CapturePacket::new(vec![5.0, 6.0])).unwrap();
+        assert_eq!(
+            second.recv_timeout(Duration::from_secs(1)).unwrap().0,
+            vec![5.0, 6.0]
+        );
+
         disarm();
-        let second = arm();
-        assert_eq!(second.try_recv().unwrap().0, vec![3.0, 4.0, 5.0, 6.0]);
+        input.send(CapturePacket::new(vec![7.0, 8.0])).unwrap();
+        let (third, replayed) = arm();
+        assert_eq!(replayed, 2);
+        assert_eq!(
+            third.recv_timeout(Duration::from_secs(1)).unwrap().0,
+            vec![7.0, 8.0]
+        );
 
         commands.send(RouterCommand::Shutdown).unwrap();
         router.join().unwrap();
+    }
+
+    #[test]
+    fn a_late_packet_keeps_only_frames_at_or_after_release() {
+        let start = Instant::now();
+        let mut packet = CapturePacket(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], start);
+        packet.discard_before(start + Duration::from_millis(100), 10, 2);
+        assert_eq!(packet.0, vec![3.0, 4.0, 5.0, 6.0]);
     }
 
     #[test]
@@ -723,7 +814,7 @@ mod tests {
         for index in 0..(AUDIO_QUEUE_CAPACITY * 3) {
             enqueue_packet(
                 &sender,
-                CapturePacket(vec![index as f32; 16]),
+                CapturePacket::new(vec![index as f32; 16]),
                 &overflowed,
                 &consumer_gone,
             );
@@ -748,7 +839,7 @@ mod tests {
         for index in 0..400 {
             enqueue_packet(
                 &sender,
-                CapturePacket(vec![index as f32; 16]),
+                CapturePacket::new(vec![index as f32; 16]),
                 &overflowed,
                 &consumer_gone,
             );
@@ -1017,7 +1108,7 @@ mod tests {
         let consumer_gone = AtomicBool::new(false);
         enqueue_packet(
             &sender,
-            CapturePacket(vec![0.0]),
+            CapturePacket::new(vec![0.0]),
             &overflowed,
             &consumer_gone,
         );
@@ -1028,12 +1119,12 @@ mod tests {
     #[test]
     fn bounded_capture_queue_overflow_is_reported_to_the_owner() {
         let (sender, _receiver) = sync_channel(1);
-        assert!(sender.send(CapturePacket(vec![0.0])).is_ok());
+        assert!(sender.send(CapturePacket::new(vec![0.0])).is_ok());
         let overflowed = AtomicBool::new(false);
         let consumer_gone = AtomicBool::new(false);
         enqueue_packet(
             &sender,
-            CapturePacket(vec![1.0]),
+            CapturePacket::new(vec![1.0]),
             &overflowed,
             &consumer_gone,
         );

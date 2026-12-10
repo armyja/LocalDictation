@@ -2971,7 +2971,7 @@ hotword_score = 2.25
                         .map(|sample| *sample as f32 / 32768.0)
                         .collect();
                     audio_tx
-                        .send(CapturePacket(packet))
+                        .send(CapturePacket::new(packet))
                         .map_err(|error| format!("cannot send test audio: {error}"))?;
                 }
                 drop(audio_tx);
