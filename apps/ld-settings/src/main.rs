@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! `ld-settings [--settings <path>]` — the CPUI settings window.
 //!
 //! Closing this window does not stop dictation: the dictation runtime lives

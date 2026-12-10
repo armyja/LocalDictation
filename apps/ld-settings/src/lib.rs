@@ -19,6 +19,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod correction;
+mod literal_rules_editor;
 mod voice_pages;
 
 use cpui::{App, FileDialog, Ui};
@@ -50,6 +51,7 @@ pub struct LexiconState {
     pub status: String,
     /// Abbreviation mode of the open edit (Python `request.abbreviation`).
     pub edit_abbreviation: bool,
+    pub abbreviation_letters: String,
     /// Persisted personal-learning choice, which defaults to off.
     pub learning_enabled: bool,
     pub learning_status: String,
@@ -94,6 +96,7 @@ pub struct SettingsApp {
     pub transfer: TransferState,
     pub general: GeneralState,
     voice: voice_pages::VoicePages,
+    literal_rules: Option<literal_rules_editor::LiteralRulesEditor>,
     /// Legacy settings file (`settings.toml`/`settings.json`) the migration
     /// reads from; derived from the lexicon location when not given.
     pub settings_path: Option<PathBuf>,
@@ -132,6 +135,7 @@ impl SettingsApp {
                 ..GeneralState::default()
             },
             voice: voice_pages::VoicePages::load(&settings_path),
+            literal_rules: None,
             settings_path: Some(settings_path.clone()),
             debug_log: ld_core::debug_log::DebugLog::open("ld-settings-debug.log"),
         };
@@ -283,6 +287,12 @@ impl SettingsApp {
             .collect();
         let group = ld_core::editor_group(&rule_map, &entries, term);
         self.lexicon.editing = Some(term.to_string());
+        self.lexicon.abbreviation_letters =
+            if ld_core::lexicon_editor::abbreviation_term_valid(term) {
+                term.to_string()
+            } else {
+                String::new()
+            };
         self.lexicon.previous = group.clone();
         self.lexicon.edit_abbreviation = false;
         self.lexicon.edit_automatic = group
@@ -303,6 +313,7 @@ impl SettingsApp {
         self.lexicon.edit_automatic.clear();
         self.lexicon.edit_candidates.clear();
         self.lexicon.edit_abbreviation = false;
+        self.lexicon.abbreviation_letters.clear();
         self.lexicon.status = String::new();
     }
 
@@ -312,14 +323,24 @@ impl SettingsApp {
         let Some(term) = self.lexicon.editing.clone() else {
             return Ok(());
         };
+        let replacement_term = if self.lexicon.edit_abbreviation {
+            self.lexicon.abbreviation_letters.trim()
+        } else {
+            term.as_str()
+        };
+        let previous = if replacement_term == term {
+            self.lexicon.previous.clone()
+        } else {
+            None
+        };
         let manual_corrections = std::collections::BTreeMap::new();
         let outcome = ld_core::save_entry(
             &self.db,
             SaveRequest {
-                term: &term,
+                term: replacement_term,
                 automatic_text: &self.lexicon.edit_automatic,
                 candidates_text: &self.lexicon.edit_candidates,
-                previous: self.lexicon.previous.clone(),
+                previous,
                 remove: false,
                 abbreviation: self.lexicon.edit_abbreviation,
                 manual_corrections: &manual_corrections,
@@ -682,7 +703,11 @@ impl SettingsApp {
             .map(|entry| entry.term.clone())
             .collect();
         ld_core::lexicon_list::validate_edit_card(
-            &term,
+            if abbreviation {
+                &self.lexicon.abbreviation_letters
+            } else {
+                &term
+            },
             if abbreviation {
                 ""
             } else {
@@ -699,6 +724,12 @@ impl SettingsApp {
     }
 
     fn lexicon_page(&mut self, ui: &mut Ui<'_>) {
+        if let (Some(editor), Some(path)) = (&mut self.literal_rules, &self.settings_path) {
+            if editor.show(ui, path) {
+                self.literal_rules = None;
+            }
+            return;
+        }
         if self.lexicon.editing.is_some() {
             self.lexicon_editor(ui);
             return;
@@ -712,7 +743,23 @@ impl SettingsApp {
         let mut remove = None;
 
         ui.column().fill().p(16).gap(8).children(|ui| {
-            ui.heading("个人词库");
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .children(|ui| {
+                    ui.heading("个人词库");
+                    if ui
+                        .button("文本替换")
+                        .disabled(self.settings_path.is_none())
+                        .clicked()
+                    {
+                        self.literal_rules = self
+                            .settings_path
+                            .as_deref()
+                            .map(literal_rules_editor::LiteralRulesEditor::open);
+                    }
+                });
             ui.checkbox(&mut learning_enabled, "启用个人学习");
             if !self.lexicon.learning_status.is_empty() {
                 ui.text(&self.lexicon.learning_status).text_sm();
@@ -847,7 +894,15 @@ impl SettingsApp {
                         "缩写（2–32 个英文字母，如 MA）",
                     );
                     if self.lexicon.edit_abbreviation {
-                        ui.text("自动生成带空格的变体，例如 MA → M A。");
+                        ui.text("缩写字母");
+                        ui.text_input(&mut self.lexicon.abbreviation_letters)
+                            .w_fill()
+                            .placeholder("输入 2–32 个英文字母，例如 ABC");
+                        ui.text("自动生成带空格的识别变体，例如 A B C → ABC。")
+                            .text_sm();
+                        if self.lexicon.abbreviation_letters.trim() != term {
+                            ui.text("改用其他字母时，保存为新的缩写词条。").text_sm();
+                        }
                     } else {
                         ui.text("整句替换变体");
                         ui.textarea(&mut self.lexicon.edit_automatic)
@@ -1835,6 +1890,38 @@ mod tests {
     }
 
     #[test]
+    fn abbreviation_editor_exposes_letters_and_saves_a_new_abbreviation() {
+        let (mut app, path) = temp_app("abbr-letters");
+        app.add_term("原词条").unwrap();
+        app.begin_edit("原词条").unwrap();
+        app.lexicon.edit_abbreviation = true;
+        assert!(!app.edit_card_issues().is_empty());
+        app.lexicon.abbreviation_letters = "ABC".into();
+        assert!(app.edit_card_issues().is_empty());
+        let mut screen = cpui::Offscreen::new(850.0, 500.0, 1.0).unwrap();
+        let mut context = cpui::Context::new(cpui::Theme::light());
+        context.frame(&mut screen, &mut app);
+        context.frame(&mut screen, &mut app);
+        assert!(context
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.value() == Some("ABC") }));
+        app.save_edit().unwrap();
+        assert!(app
+            .db
+            .load_corrections()
+            .unwrap()
+            .contains(&("A B C".into(), "ABC".into())));
+        assert!(app
+            .lexicon
+            .entries
+            .iter()
+            .any(|entry| entry.term == "原词条"));
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
     fn manual_edit_saves_even_with_learning_disabled() {
         let dir = temp_mig_dir("abbr-gate");
         let settings = dir.join("settings.toml");
@@ -1935,10 +2022,13 @@ mod tests {
             .nodes
             .iter()
             .any(|(_, node)| node.label() == Some("保存语音模板")));
-        assert!(editor_tree
+        let editor_bounds = editor_tree
             .nodes
             .iter()
-            .any(|(_, node)| node.value() == Some("第一行\n第二行")));
+            .find(|(_, node)| node.value() == Some("第一行\n第二行"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("multiline template body");
+        assert!(editor_bounds.x1 - editor_bounds.x0 > 600.0);
         std::fs::remove_dir_all(dir).ok();
     }
 

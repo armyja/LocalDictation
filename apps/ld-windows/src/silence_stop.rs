@@ -1,4 +1,4 @@
-//! Toggle recording ends only after recognized speech activity and sustained quiet.
+//! Continuous silence is counted from the start of a toggle recording.
 
 const BLOCK_SAMPLES: usize = 640; // 40 ms at the recognizer's 16 kHz rate.
 const BLOCK_MS: u32 = 40;
@@ -7,8 +7,6 @@ pub(crate) struct SilenceAutoStop {
     threshold_ms: u32,
     samples: usize,
     squares: u64,
-    recent_activity: [bool; 3],
-    next_activity: usize,
     speech_seen: bool,
     peak: f64,
     quiet_ms: u32,
@@ -20,8 +18,6 @@ impl SilenceAutoStop {
             threshold_ms,
             samples: 0,
             squares: 0,
-            recent_activity: [false; 3],
-            next_activity: 0,
             speech_seen: false,
             peak: 0.0,
             quiet_ms: 0,
@@ -54,24 +50,16 @@ impl SilenceAutoStop {
         false
     }
 
+    pub(crate) fn speech_seen(&self) -> bool {
+        self.speech_seen
+    }
+
     fn observe_block(&mut self, rms: f64) -> bool {
-        if !self.speech_seen {
-            self.recent_activity[self.next_activity] = rms >= 50.0;
-            self.next_activity = (self.next_activity + 1) % self.recent_activity.len();
-            self.speech_seen = self
-                .recent_activity
-                .iter()
-                .filter(|&&active| active)
-                .count()
-                >= 2;
-            if !self.speech_seen {
-                return false;
-            }
-        }
         self.peak = self.peak.max(rms);
         if rms <= 120.0_f64.max(self.peak * 0.08) {
             self.quiet_ms = self.quiet_ms.saturating_add(BLOCK_MS);
         } else {
+            self.speech_seen = true;
             self.quiet_ms = 0;
         }
         self.quiet_ms >= self.threshold_ms
@@ -83,14 +71,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn silence_starts_only_after_speech_and_survives_split_packets() {
-        let mut gate = SilenceAutoStop::new(800);
-        assert!(!gate.push(&vec![0; BLOCK_SAMPLES * 25]));
-        assert!(!gate.push(&vec![1000; BLOCK_SAMPLES * 2]));
-        for _ in 0..79 {
+    fn initial_silence_ends_at_three_seconds_and_survives_split_packets() {
+        let mut gate = SilenceAutoStop::new(3000);
+        for _ in 0..299 {
             assert!(!gate.push(&[0; BLOCK_SAMPLES / 4]));
         }
         assert!(gate.push(&[0; BLOCK_SAMPLES / 4]));
+        assert!(!gate.speech_seen());
     }
 
     #[test]

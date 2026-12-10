@@ -23,6 +23,7 @@ pub mod hotkey_binding;
 pub mod lexicon_editor;
 pub mod lexicon_list;
 pub mod lexicon_store;
+pub mod literal_rules;
 pub mod phonetic;
 mod pinyin_if_table;
 mod pinyin_table;

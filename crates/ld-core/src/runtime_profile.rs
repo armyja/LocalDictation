@@ -435,6 +435,7 @@ pub struct RuntimeSettings {
     pub join_letters: LetterMode,
     pub letter_words: Vec<String>,
     pub join_spaced_uppercase: bool,
+    pub literal_replacements: BTreeMap<String, String>,
     /// "off" | "arabic" | "math".
     pub number_style: String,
     pub final_punctuation: bool,
@@ -452,6 +453,7 @@ impl Default for RuntimeSettings {
             join_letters: LetterMode::Known,
             letter_words: Vec::new(),
             join_spaced_uppercase: false,
+            literal_replacements: BTreeMap::new(),
             number_style: "math".to_string(),
             final_punctuation: true,
             context_hotwords: false,
@@ -916,6 +918,14 @@ impl RuntimeProfile {
         if self.settings.number_style != "off" {
             text = formatting::to_arabic(&text, self.settings.number_style == "math");
         }
+        if !self.settings.literal_replacements.is_empty() {
+            text = crate::literal_rules::apply(
+                &text,
+                &self.settings.literal_replacements,
+                &mut on_match,
+            );
+        }
+        text = crate::literal_rules::spoken_separators(&text);
         if self.settings.final_punctuation {
             text = normalize_cjk_punctuation(&text, is_final);
         }

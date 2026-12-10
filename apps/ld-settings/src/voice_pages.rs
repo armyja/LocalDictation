@@ -192,7 +192,7 @@ impl SettingsApp {
                         let mut auto_stop = self.voice.settings.toggle_silence_auto_stop;
                         ui.checkbox(&mut auto_stop, "静音后自动结束")
                             .disabled(!toggle);
-                        ui.text("开关模式下，检测到说话后开始计算连续静音。")
+                        ui.text("点按开始后即计时，检测到说话时重新计算静音。")
                             .text_sm();
                         ui.text("静音时长（毫秒）");
                         ui.row().gap(8).items_center().children(|ui| {
@@ -395,7 +395,7 @@ impl SettingsApp {
                 "新建语音模板"
             });
             ui.scroll().fill().children(|ui| {
-                ui.column().gap(8).children(|ui| {
+                ui.column().w_fill().gap(8).children(|ui| {
                     ui.text("口令");
                     ui.text_input(&mut draft.trigger)
                         .w_fill()
@@ -403,7 +403,7 @@ impl SettingsApp {
                     ui.text("展开内容");
                     ui.textarea(&mut draft.body)
                         .w_fill()
-                        .multiline(7)
+                        .multiline(10)
                         .placeholder("可包含多行文字");
                     if !self.voice.status.is_empty() {
                         ui.text(&self.voice.status);

@@ -298,7 +298,7 @@ pub struct CaptureInfo {
 }
 
 enum RouterCommand {
-    Arm(SyncSender<CapturePacket>, Sender<()>),
+    Arm(SyncSender<CapturePacket>, Sender<usize>),
     Disarm(Sender<()>),
     Shutdown,
 }
@@ -351,7 +351,7 @@ impl Router {
         }
     }
 
-    pub fn arm(&self) -> Result<Receiver<CapturePacket>, String> {
+    pub fn arm(&self) -> Result<(Receiver<CapturePacket>, usize), String> {
         if let Some(error) = self.stream_fault() {
             return Err(error);
         }
@@ -360,10 +360,10 @@ impl Router {
         self.commands
             .send(RouterCommand::Arm(sender, reply))
             .map_err(|_| "microphone packet router stopped".to_string())?;
-        acknowledged
+        let pre_roll_samples = acknowledged
             .recv()
             .map_err(|_| "microphone packet router stopped".to_string())?;
-        Ok(receiver)
+        Ok((receiver, pre_roll_samples / self.capture.channels))
     }
 
     pub fn disarm(&self) {
@@ -480,11 +480,12 @@ fn route_packets(
                 overflowed.store(false, Ordering::Release);
                 consumer_gone.store(false, Ordering::Release);
                 let replay = pre_roll.replay();
+                let pre_roll_samples = replay.0.len();
                 if !replay.0.is_empty() {
                     enqueue_packet(&sender, replay, overflowed, consumer_gone);
                 }
                 armed = Some(sender);
-                let _ = reply.send(());
+                let _ = reply.send(pre_roll_samples);
             }
             Ok(RouterCommand::Disarm(reply)) => {
                 for packet in packets.try_iter().take(AUDIO_QUEUE_CAPACITY) {

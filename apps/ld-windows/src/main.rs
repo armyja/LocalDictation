@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(any(windows, test))]
 #[allow(dead_code)]
 mod audio;
@@ -98,6 +100,7 @@ pub(crate) mod app {
             process_name: String,
             template: bool,
             silence_ms: Option<u32>,
+            pre_roll_frames: usize,
         },
         FinalAccepted {
             session_id: u64,
@@ -261,6 +264,8 @@ pub(crate) mod app {
         pending: Vec<i16>,
         template: bool,
         silence: Option<SilenceAutoStop>,
+        silence_skip_samples: usize,
+        silent_auto_stop: bool,
         finalizing: bool,
         process_name: String,
         /// Packets consumed by the decoder, for bounded progress logging.
@@ -518,6 +523,7 @@ pub(crate) mod app {
         let (worker_sender, worker_thread) =
             spawn_recognizer(model_dir, settings_path.clone(), ui_sender.clone());
         let mut ready = false;
+        let mut model_loading = true;
         let mut machine = HoldHotkeyMachine::new();
         let mut session: Option<LiveSession> = None;
         // gate63: fixture session counter and deterministic-apply pending
@@ -720,11 +726,13 @@ pub(crate) mod app {
                     UiEvent::Worker(worker_event) => match worker_event {
                         WorkerEvent::Ready => {
                             ready = true;
+                            model_loading = false;
                             note("diag ready true");
                             window.set_status(&ready_status(&voice_settings), false);
                         }
                         WorkerEvent::StartupFailed(error) => {
                             ready = false;
+                            model_loading = false;
                             note_error(&format!("diag ready false: {error}"));
                             window.set_status("模型不可用", false);
                             window.notify("X-ASR 加载失败", &error);
@@ -972,13 +980,6 @@ pub(crate) mod app {
                     continue;
                 }
                 let template = matches!(&event, HotkeyEvent::TemplateDown);
-                if matches!(&event, HotkeyEvent::TriggerDown | HotkeyEvent::TemplateDown)
-                    && session.is_none()
-                    && win32::foreground_process_name(win32::foreground_window())
-                        .is_ok_and(|name| name.eq_ignore_ascii_case("ld-settings.exe"))
-                {
-                    continue;
-                }
                 let action =
                     machine.handle_with_mode(event, voice_settings.mode == DictationMode::Toggle);
                 note(&format!("diag machine action {}", action_name(action)));
@@ -990,8 +991,18 @@ pub(crate) mod app {
                         ));
                         if !ready || session.is_some() {
                             machine.handle(HotkeyEvent::Cancel);
-                            window.set_status("暂时无法听写 · 模型仍在加载或上一会话未结束", false);
-                            window.notify("暂时无法听写", "模型仍在加载或上一会话尚未结束");
+                            if model_loading {
+                                window.set_status("正在加载本地 X-ASR", false);
+                                window.notify("正在加载语音模型", "模型就绪后，请再按一次听写键。");
+                            } else if !ready {
+                                window.notify(
+                                    "听写尚不可用",
+                                    "请查看托盘状态获取模型或按键监听错误。",
+                                );
+                            } else {
+                                window
+                                    .notify("正在处理上一段录音", "定稿完成后即可开始下一次听写。");
+                            }
                             continue;
                         }
                         if template && voice_settings.snippets.is_empty() {
@@ -1069,7 +1080,7 @@ pub(crate) mod app {
                             let microphone = capture.as_ref().expect("microphone just opened");
                             Ok::<_, String>((microphone.info(), microphone.arm()?))
                         })();
-                        let (format, packets) = match arm {
+                        let (format, (packets, pre_roll_frames)) = match arm {
                             Ok(armed) => armed,
                             Err(error) => {
                                 machine.handle(HotkeyEvent::Cancel);
@@ -1088,6 +1099,7 @@ pub(crate) mod app {
                                 context,
                                 process_name,
                                 template,
+                                pre_roll_frames,
                                 silence_ms: (!template
                                     && voice_settings.mode == DictationMode::Toggle
                                     && voice_settings.toggle_silence_auto_stop)
@@ -2172,6 +2184,7 @@ pub(crate) mod app {
                         process_name,
                         template,
                         silence_ms,
+                        pre_roll_frames,
                     }) => match MonoResampler::new(input_rate) {
                         Ok(resampler) if channels > 0 => {
                             if template {
@@ -2243,6 +2256,9 @@ pub(crate) mod app {
                                 pending: Vec::with_capacity(CHUNK_SAMPLES * 2),
                                 template,
                                 silence: silence_ms.map(SilenceAutoStop::new),
+                                silence_skip_samples: pre_roll_frames.saturating_mul(16_000)
+                                    / input_rate as usize,
+                                silent_auto_stop: false,
                                 finalizing: false,
                                 process_name,
                                 consumed: 0,
@@ -2566,16 +2582,18 @@ pub(crate) mod app {
                 active.capture = None;
             }
         }
-        if !active.finalizing
-            && active
-                .silence
-                .as_mut()
-                .is_some_and(|gate| gate.push(&resampled))
-        {
-            active.silence = None;
-            let _ = ui.send(UiEvent::Worker(WorkerEvent::SilenceReached {
-                session_id: active.session_id,
-            }));
+        if !active.finalizing {
+            if let Some(gate) = &mut active.silence {
+                let skip = active.silence_skip_samples.min(resampled.len());
+                active.silence_skip_samples -= skip;
+                if gate.push(&resampled[skip..]) {
+                    active.silent_auto_stop = !gate.speech_seen();
+                    active.silence = None;
+                    let _ = ui.send(UiEvent::Worker(WorkerEvent::SilenceReached {
+                        session_id: active.session_id,
+                    }));
+                }
+            }
         }
         active.pending.extend(resampled);
         while let Some(block) = take_full_chunk(&mut active.pending) {
@@ -2584,7 +2602,13 @@ pub(crate) mod app {
                 .feed(&block)
                 .map_err(|error| error.to_string())?
             {
-                if active.template {
+                if active.template
+                    || active.silent_auto_stop
+                    || active
+                        .silence
+                        .as_ref()
+                        .is_some_and(|gate| !gate.speech_seen())
+                {
                     continue;
                 }
                 let raw_text = update.text;
@@ -2614,6 +2638,9 @@ pub(crate) mod app {
         profile: &RuntimeProfile,
         rolling_context: &RollingContext,
     ) -> Result<(String, String), String> {
+        if active.silent_auto_stop {
+            return Ok((String::new(), String::new()));
+        }
         if !active.pending.is_empty() {
             let tail = take_tail(&mut active.pending);
             active
@@ -2884,6 +2911,7 @@ hotword_score = 2.25
                         process_name: process_name.clone(),
                         template: false,
                         silence_ms: None,
+                        pre_roll_frames: 0,
                     })
                     .map_err(|error| format!("cannot start test ASR session: {error}"))?;
                 for samples in wav.samples.chunks(733) {
@@ -3001,8 +3029,34 @@ hotword_score = 2.25
 
 #[cfg(windows)]
 fn main() {
+    let cli = std::env::args().skip(1).any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--help" | "-h" | "--smoke-audio" | "--open-settings"
+        ) || arg.starts_with("--test-")
+    });
+    if cli {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(process: u32) -> i32;
+        }
+        // Explicit CLI commands can use an existing terminal, without opening one.
+        unsafe { AttachConsole(u32::MAX) };
+    }
     if let Err(error) = app::main() {
-        eprintln!("ld-windows: {error}");
+        app::note_error(&error);
+        if !cli {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+            let message: Vec<u16> = error.encode_utf16().chain([0]).collect();
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    message.as_ptr(),
+                    windows_sys::w!("LocalDictation 启动失败"),
+                    MB_OK | MB_ICONERROR,
+                )
+            };
+        }
         std::process::exit(2);
     }
 }

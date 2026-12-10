@@ -31,6 +31,7 @@ fn settings_from(value: &Value) -> RuntimeSettings {
             .map(|v| v.as_str().unwrap().to_string())
             .collect(),
         join_spaced_uppercase: value["join_spaced_uppercase"].as_bool().unwrap(),
+        literal_replacements: Default::default(),
         number_style: value["number_style"].as_str().unwrap().to_string(),
         final_punctuation: value["final_punctuation"].as_bool().unwrap(),
         context_hotwords: value["context_hotwords"].as_bool().unwrap(),

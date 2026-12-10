@@ -116,6 +116,8 @@ pub fn read_runtime_settings(
     settings.context_terms = toml_string_list(&document, "context_terms", &[])?;
     settings.hotwords = old.hotwords;
     settings.letter_hotwords = toml_bool(&document, "letter_hotwords", settings.letter_hotwords)?;
+    settings.literal_replacements =
+        crate::literal_rules::read(settings_path).map_err(|error| error.to_string())?;
     settings.learning_enabled = toml_bool(&document, "learning_enabled", false)?;
     settings.hotword_score = toml_number(&document, "hotword_score", settings.hotword_score)?;
     Ok((settings, old.corrections))
