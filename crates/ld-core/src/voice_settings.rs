@@ -273,7 +273,7 @@ fn validate_opacity(opacity: f64) -> Result<(), StoreError> {
 }
 
 pub(crate) fn valid_template_body(body: &str) -> bool {
-    !body.trim().is_empty()
+    !body.is_empty()
         && body
             .chars()
             .all(|character| !character.is_control() || matches!(character, '\n' | '\t'))
@@ -290,7 +290,7 @@ fn validate_templates(templates: &BTreeMap<String, String>) -> Result<(), StoreE
         }
         if !valid_template_body(body) {
             return Err(StoreError(
-                "模板内容必须包含文字，仅允许普通字符、换行和制表符".into(),
+                "模板内容不能为空，仅允许普通字符、空格、换行和制表符".into(),
             ));
         }
     }
@@ -483,6 +483,25 @@ mod tests {
         assert!(raw.contains("[other]\nuntouched = true"));
         save_snippet_hotkey(&path, None).unwrap();
         assert!(read_voice_settings(&path).unwrap().snippet_hotkey.is_none());
+    }
+
+    #[test]
+    fn template_preserves_one_ascii_space_and_only_empty_body_deletes() {
+        let scratch = Scratch::new();
+        for extension in ["toml", "json"] {
+            let path = scratch.0.join(format!("settings.{extension}"));
+            save_voice_template(&path, None, "空格", " ").unwrap();
+            assert_eq!(
+                read_voice_settings(&path).unwrap().match_template("空格。"),
+                Some(" ")
+            );
+            assert!(crate::parse_old_config(&path).unwrap().is_some());
+            save_voice_template(&path, Some("空格"), "空格", "").unwrap();
+            assert_eq!(
+                read_voice_settings(&path).unwrap().match_template("空格"),
+                None
+            );
+        }
     }
 
     #[test]

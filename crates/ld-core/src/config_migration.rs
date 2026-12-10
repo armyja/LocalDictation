@@ -476,7 +476,10 @@ fn validate_mapping_toml(item: &Item, key: &str) -> Result<Vec<(String, String)>
                 )))
             }
         };
-        if k.is_empty() || k.trim().is_empty() || value_str.trim().is_empty() {
+        if k.trim().is_empty()
+            || value_str.is_empty()
+            || (key != "snippets" && value_str.trim().is_empty())
+        {
             return Err(store_error(&format!(
                 "'{key}' must map nonempty strings to nonempty strings"
             )));
@@ -670,7 +673,10 @@ fn validate_mapping_json(
                 "'{key}' must map nonempty strings to nonempty strings"
             )));
         };
-        if k.is_empty() || k.trim().is_empty() || value_str.trim().is_empty() {
+        if k.trim().is_empty()
+            || value_str.is_empty()
+            || (key != "snippets" && value_str.trim().is_empty())
+        {
             return Err(store_error(&format!(
                 "'{key}' must map nonempty strings to nonempty strings"
             )));

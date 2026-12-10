@@ -1952,6 +1952,12 @@ mod tests {
             "第一行\n第二行",
         )
         .unwrap();
+        ld_core::voice_settings::save_dictation_mode(
+            &settings_path,
+            ld_core::voice_settings::DictationMode::Toggle,
+        )
+        .unwrap();
+        ld_core::voice_settings::save_toggle_silence(&settings_path, true, 2500).unwrap();
         let mut app = SettingsApp::open_with_settings(dir.join("lexicon.sqlite3"), &settings_path);
         let mut screen = cpui::Offscreen::new(900.0, 960.0, 1.0).unwrap();
         let mut context = cpui::Context::new(cpui::Theme::light());
@@ -1993,6 +1999,14 @@ mod tests {
         click("听写键", &mut context, &mut screen, &mut app);
         assert_eq!(app.page, Page::DictationKeys);
         let keys_tree = context.accessibility();
+        let duration_field = keys_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.value() == Some("2.5"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("editable silence duration");
+        assert!(duration_field.x1 - duration_field.x0 >= 175.0);
+
         for label in [
             "按键识别",
             "保存听写键",

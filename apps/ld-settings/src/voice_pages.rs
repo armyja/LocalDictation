@@ -198,7 +198,7 @@ impl SettingsApp {
 
     pub(super) fn dictation_keys_page(&mut self, ui: &mut Ui<'_>) {
         ui.scroll().fill().children(|ui| {
-            ui.column().p(16).gap(12).children(|ui| {
+            ui.column().w_fill().p(16).gap(12).children(|ui| {
                 ui.heading("听写键");
                 ui.card().children(|ui| {
                     ui.column().gap(8).children(|ui| {
@@ -257,31 +257,38 @@ impl SettingsApp {
                                 .text_sm();
                         }
                         ui.text("静音时长（秒）");
-                        ui.row().gap(8).items_center().children(|ui| {
-                            ui.text_input(&mut self.voice.silence_seconds)
-                                .w_fill()
-                                .placeholder("0.8–10 秒，例如 3")
-                                .disabled(!toggle);
-                            if ui.button("保存时长").disabled(!toggle).clicked() {
-                                match silence_milliseconds(&self.voice.silence_seconds) {
-                                    Some(ms) => {
-                                        self.save_voice_option("静音设置已保存。", |path| {
-                                            save_toggle_silence(path, auto_stop, ms)
-                                        });
+                        ui.row()
+                            .w_fill()
+                            .flex_wrap()
+                            .gap(8)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text_input(&mut self.voice.silence_seconds)
+                                    .w(180)
+                                    .placeholder("0.8–10 秒，例如 3")
+                                    .disabled(!toggle);
+                                if ui.button("保存时长").disabled(!toggle).clicked() {
+                                    match silence_milliseconds(&self.voice.silence_seconds) {
+                                        Some(ms) => {
+                                            self.save_voice_option(
+                                                "静音设置已保存。",
+                                                |path| save_toggle_silence(path, auto_stop, ms),
+                                            );
+                                        }
+                                        None => {
+                                            self.voice.saved_until = None;
+                                            self.voice.status =
+                                                "请输入 0.8 到 10 秒之间的时长。".into();
+                                        }
                                     }
-                                    None => {
-                                        self.voice.saved_until = None;
-                                        self.voice.status =
-                                            "请输入 0.8 到 10 秒之间的时长。".into();
-                                    }
+                                } else if auto_stop != self.voice.settings.toggle_silence_auto_stop
+                                {
+                                    let ms = self.voice.settings.toggle_silence_ms;
+                                    self.save_voice_option("静音设置已保存。", |path| {
+                                        save_toggle_silence(path, auto_stop, ms)
+                                    });
                                 }
-                            } else if auto_stop != self.voice.settings.toggle_silence_auto_stop {
-                                let ms = self.voice.settings.toggle_silence_ms;
-                                self.save_voice_option("静音设置已保存。", |path| {
-                                    save_toggle_silence(path, auto_stop, ms)
-                                });
-                            }
-                        });
+                            });
                         if toggle {
                             ui.text("可直接输入秒数，例如 3 或 2.5，再点保存时长。")
                                 .text_sm();
@@ -419,10 +426,14 @@ impl SettingsApp {
                         ui.card().children(|ui| {
                             ui.column().gap(6).children(|ui| {
                                 ui.text(trigger);
-                                ui.text(body.lines().next().unwrap_or(body))
-                                    .w_fill()
-                                    .truncate()
-                                    .text_sm();
+                                if body.bytes().all(|byte| byte == b' ') {
+                                    ui.text(format_args!("{} 个半角空格", body.len())).text_sm();
+                                } else {
+                                    ui.text(body.lines().next().unwrap_or(body))
+                                        .w_fill()
+                                        .truncate()
+                                        .text_sm();
+                                }
                                 ui.row().flex_wrap().gap(8).children(|ui| {
                                     if ui.button("编辑").clicked() {
                                         edit = Some(TemplateDraft {
@@ -476,13 +487,17 @@ impl SettingsApp {
                         .w_fill()
                         .multiline(10)
                         .placeholder("可包含多行文字");
+                    if !draft.body.is_empty() && draft.body.bytes().all(|byte| byte == b' ') {
+                        ui.text(format_args!("{} 个半角空格", draft.body.len()))
+                            .text_sm();
+                    }
                     if !self.voice.status.is_empty() {
                         ui.text(&self.voice.status);
                     }
                 });
             });
             ui.row().flex_wrap().gap(8).children(|ui| {
-                let delete = draft.previous.is_some() && draft.body.trim().is_empty();
+                let delete = draft.previous.is_some() && draft.body.is_empty();
                 save = ui
                     .button(if delete {
                         "删除此模板"
@@ -490,20 +505,14 @@ impl SettingsApp {
                         "保存语音模板"
                     })
                     .primary()
-                    .disabled(
-                        draft.trigger.trim().is_empty() || !delete && draft.body.trim().is_empty(),
-                    )
+                    .disabled(draft.trigger.trim().is_empty() || !delete && draft.body.is_empty())
                     .clicked();
                 cancel = ui.button("取消").clicked();
             });
         });
         if save {
             let draft = self.voice.template.take().expect("template editor is open");
-            let body = if draft.body.trim().is_empty() {
-                ""
-            } else {
-                &draft.body
-            };
+            let body = draft.body.as_str();
             let message = if body.is_empty() {
                 "语音模板已删除。"
             } else {
