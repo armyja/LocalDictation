@@ -100,20 +100,28 @@ pub(crate) fn spoken_separators(text: &str) -> String {
         if let Some((replacement, after)) = separator {
             let left = out.trim_end_matches(' ');
             let right = after.trim_start_matches(' ');
-            let token = left
+            let left_token = left
                 .rsplit(|ch: char| !ch.is_ascii_alphanumeric())
                 .next()
                 .unwrap_or("");
-            if token.len() >= 2
-                && token.bytes().any(|byte| byte.is_ascii_uppercase())
-                && token
-                    .bytes()
-                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-                && right
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-            {
+            let right_token = right
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("");
+            let digits =
+                |token: &str| !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit());
+            let identifier = |token: &str| {
+                token.len() >= 2
+                    && token.bytes().any(|byte| byte.is_ascii_uppercase())
+                    && token
+                        .bytes()
+                        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            };
+            let identifier_parts = !left_token.is_empty()
+                && !right_token.is_empty()
+                && (identifier(left_token) || identifier(right_token));
+            let spoken_numeric_separator = ch != '-' && digits(left_token) && digits(right_token);
+            if identifier_parts || spoken_numeric_separator {
                 out.truncate(left.len());
                 out.push_str(replacement);
                 remaining = right;
@@ -160,6 +168,7 @@ mod tests {
         for (raw, expected) in [
             ("ABC 杠 DEF", "ABC-DEF"),
             ("ABC 杠 123", "ABC-123"),
+            ("567杠1234", "567-1234"),
             ("ABC 空格 123", "ABC 123"),
             ("ABC 请留空 123", "ABC 123"),
         ] {
@@ -175,6 +184,10 @@ mod tests {
             ("ABC杠123", "ABC-123"),
             ("ABC 空格 123", "ABC 123"),
             ("ABC - DEF", "ABC-DEF"),
+            ("567 杠 1234", "567-1234"),
+            ("567 空格 1234", "567 1234"),
+            ("567 - 1234", "567 - 1234"),
+            ("567 减 1234", "567 减 1234"),
             ("点击空格开始，ABC 空格键", "点击空格开始，ABC 空格键"),
         ] {
             assert_eq!(spoken_separators(raw), expected);

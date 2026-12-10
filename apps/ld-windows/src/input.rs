@@ -1613,6 +1613,16 @@ pub enum EditTarget {
     Keyboard(KeyboardTarget),
 }
 
+fn is_known_non_text_target(
+    native_edit: bool,
+    uia: Option<&ld_core::text_target::UiaObservation>,
+) -> bool {
+    !native_edit
+        && uia.is_some_and(|focused| {
+            !ld_core::text_target::is_text_control_type(focused.control_type)
+        })
+}
+
 impl EditTarget {
     pub fn open(session_id: u64) -> Result<Self, String> {
         let target = focused_target().ok_or_else(|| "先把光标放到标准输入框中".to_string())?;
@@ -1639,6 +1649,12 @@ impl EditTarget {
             own_pid: std::process::id(),
             uia: crate::uia_metadata::observe_focused(),
         };
+        if is_known_non_text_target(
+            ld_core::text_target::is_native_edit_class(&class),
+            observed.uia.as_ref(),
+        ) {
+            return Err("当前焦点不是文本输入控件".into());
+        }
         let tier = match ld_core::text_target::classify(&observed) {
             Ok(tier) => tier,
             Err(refusal) => {
@@ -1964,6 +1980,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn known_buttons_are_ineligible_without_rejecting_opaque_targets() {
+        let mut focused = ld_core::text_target::store_notepad_uia_observation();
+        focused.control_type = windows::Win32::UI::Accessibility::UIA_ButtonControlTypeId.0;
+        assert!(is_known_non_text_target(false, Some(&focused)));
+        assert!(!is_known_non_text_target(false, None));
+        assert!(!is_known_non_text_target(true, Some(&focused)));
+        focused.control_type = ld_core::text_target::CONTROL_TYPE_EDIT;
+        assert!(!is_known_non_text_target(false, Some(&focused)));
+    }
 
     #[test]
     fn password_style_rejects_before_calling_text_reader() {

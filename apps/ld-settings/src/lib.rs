@@ -31,6 +31,7 @@ use ld_core::{EditGroup, LexiconDb, RuntimeProfile, SaveOutcome, SaveRequest, St
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Lexicon,
+    LiteralRules,
     Transfer,
     General,
     DictationKeys,
@@ -648,6 +649,7 @@ impl App for SettingsApp {
             ui.column().w(180).h_fill().p(8).gap(2).children(|ui| {
                 ui.sidebar_label("LocalDictation");
                 ui.sidebar_item(&mut self.page, Page::Lexicon, "个人词库");
+                ui.sidebar_item(&mut self.page, Page::LiteralRules, "文本替换");
                 ui.sidebar_item(&mut self.page, Page::DictationKeys, "听写键");
                 ui.sidebar_item(&mut self.page, Page::VoiceTemplates, "语音模板");
                 ui.sidebar_item(&mut self.page, Page::Transfer, "导入/导出");
@@ -657,6 +659,7 @@ impl App for SettingsApp {
             self.poll_binding_detection(ui);
             match self.page {
                 Page::Lexicon => self.lexicon_page(ui),
+                Page::LiteralRules => self.literal_rules_page(ui),
                 Page::Transfer => self.transfer_page(ui),
                 Page::General => self.general_page(ui),
                 Page::DictationKeys => self.dictation_keys_page(ui),
@@ -723,13 +726,20 @@ impl SettingsApp {
         )
     }
 
-    fn lexicon_page(&mut self, ui: &mut Ui<'_>) {
-        if let (Some(editor), Some(path)) = (&mut self.literal_rules, &self.settings_path) {
-            if editor.show(ui, path) {
-                self.literal_rules = None;
-            }
+    fn literal_rules_page(&mut self, ui: &mut Ui<'_>) {
+        let Some(path) = self.settings_path.as_deref() else {
+            ui.text("没有设置文件路径，无法保存替换规则。");
             return;
+        };
+        let editor = self
+            .literal_rules
+            .get_or_insert_with(|| literal_rules_editor::LiteralRulesEditor::open(path));
+        if editor.show(ui, path) {
+            self.page = Page::Lexicon;
         }
+    }
+
+    fn lexicon_page(&mut self, ui: &mut Ui<'_>) {
         if self.lexicon.editing.is_some() {
             self.lexicon_editor(ui);
             return;
@@ -743,23 +753,8 @@ impl SettingsApp {
         let mut remove = None;
 
         ui.column().fill().p(16).gap(8).children(|ui| {
-            ui.row()
-                .w_fill()
-                .items_center()
-                .justify_between()
-                .children(|ui| {
-                    ui.heading("个人词库");
-                    if ui
-                        .button("文本替换")
-                        .disabled(self.settings_path.is_none())
-                        .clicked()
-                    {
-                        self.literal_rules = self
-                            .settings_path
-                            .as_deref()
-                            .map(literal_rules_editor::LiteralRulesEditor::open);
-                    }
-                });
+            ui.heading("个人词库");
+            ui.text("维护专有词、缩写和识别变体。").text_sm();
             ui.checkbox(&mut learning_enabled, "启用个人学习");
             if !self.lexicon.learning_status.is_empty() {
                 ui.text(&self.lexicon.learning_status).text_sm();

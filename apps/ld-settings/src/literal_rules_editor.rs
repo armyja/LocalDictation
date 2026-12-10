@@ -41,7 +41,7 @@ impl LiteralRulesEditor {
                     ui.heading("文本替换");
                     back = ui.button("返回个人词库").clicked();
                 });
-            ui.text("按原样匹配，保留首尾空格。列表用 ␣ 标出空格。")
+            ui.text("按原样替换识别文字，个人学习关闭时也生效。列表用 ␣ 标出空格。")
                 .text_sm();
             ui.scroll().fill().children(|ui| {
                 ui.column().w_fill().gap(8).children(|ui| {

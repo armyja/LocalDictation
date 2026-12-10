@@ -45,7 +45,6 @@ pub(crate) mod app {
     use crate::win32::{self, NativeWindow};
     use ld_core::voice_settings::{read_voice_settings, DictationMode, VoiceSettings};
     use ld_windows::mouse_hook::MouseHook;
-    use ld_windows::stop_notice::StopNoticeGate;
 
     const CHUNK_SAMPLES: usize = CHUNK_BYTES / 2;
     /// Idle worker tick used only for the post-voice-edit learning watch.
@@ -538,7 +537,6 @@ pub(crate) mod app {
         let mut capture: Option<Router> = None;
         let mut settings_launcher: Option<mpsc::SyncSender<()>> = None;
         let mut settings_launch_gate = SettingsLaunchGate::default();
-        let mut notice_gate = StopNoticeGate::default();
         let mut silence_finish = None;
         let mut quit = false;
         let mut loop_error = None;
@@ -560,7 +558,6 @@ pub(crate) mod app {
                     &mut capture,
                     &worker_sender,
                     Some(&mut window),
-                    &mut notice_gate,
                     &voice_settings,
                     &format!(
                         "{} 监听已停止；请重新启动应用",
@@ -613,7 +610,6 @@ pub(crate) mod app {
                                 &mut capture,
                                 &worker_sender,
                                 Some(&mut window),
-                                &mut notice_gate,
                                 &voice_settings,
                                 &message,
                             );
@@ -633,7 +629,6 @@ pub(crate) mod app {
                                     &mut capture,
                                     &worker_sender,
                                     Some(&mut window),
-                                    &mut notice_gate,
                                     &voice_settings,
                                     &error,
                                 );
@@ -646,7 +641,6 @@ pub(crate) mod app {
                         &mut capture,
                         &worker_sender,
                         Some(&mut window),
-                        &mut notice_gate,
                         &voice_settings,
                         "听写已取消；已输入的预览文字保留",
                     ),
@@ -657,7 +651,6 @@ pub(crate) mod app {
                             &mut capture,
                             &worker_sender,
                             Some(&mut window),
-                            &mut notice_gate,
                             &voice_settings,
                             "",
                         );
@@ -671,7 +664,6 @@ pub(crate) mod app {
                             &mut capture,
                             &worker_sender,
                             Some(&mut window),
-                            &mut notice_gate,
                             &voice_settings,
                             "",
                         );
@@ -757,7 +749,6 @@ pub(crate) mod app {
                                     &mut capture,
                                     &worker_sender,
                                     Some(&mut window),
-                                    &mut notice_gate,
                                     &voice_settings,
                                     &error,
                                 );
@@ -808,7 +799,6 @@ pub(crate) mod app {
                                         &mut capture,
                                         &worker_sender,
                                         Some(&mut window),
-                                        &mut notice_gate,
                                         &voice_settings,
                                         &error,
                                     );
@@ -908,7 +898,6 @@ pub(crate) mod app {
                                     &mut capture,
                                     &worker_sender,
                                     Some(&mut window),
-                                    &mut notice_gate,
                                     &voice_settings,
                                     &detailed,
                                 );
@@ -1021,29 +1010,30 @@ pub(crate) mod app {
                             false
                         });
                         note(&format!("diag live output: enabled={live_output}"));
+                        let target = match EditTarget::open(session_id) {
+                            Ok(target) => target,
+                            Err(error) => {
+                                machine.handle(HotkeyEvent::Cancel);
+                                note(&format!("diag start discarded: {error}"));
+                                window.set_status(&ready_status(&voice_settings), false);
+                                continue;
+                            }
+                        };
+                        let show_indicator = voice_settings.recording_indicator
+                            && target.tier()
+                                != ld_core::text_target::CapabilityTier::FocusedKeyboardOnly;
                         let early_indicator = crate::recording_indicator::RecordingIndicator::show(
-                            voice_settings.recording_indicator,
+                            show_indicator,
                             voice_settings.recording_indicator_opacity,
                         )
                         .unwrap_or_else(|error| {
                             note_error(&format!("录音提示打开失败：{error}"));
                             None
                         });
-                        let target = EditTarget::open(session_id);
                         note(&format!(
-                            "diag arm stage: indicator+target={}ms",
+                            "diag arm stage: target+indicator={}ms",
                             arm_started.elapsed().as_millis()
                         ));
-                        let target = match target {
-                            Ok(target) => target,
-                            Err(error) => {
-                                machine.handle(HotkeyEvent::Cancel);
-                                note_error(&format!("diag start target: {error}"));
-                                window.set_status(&format!("无法安全上屏 · {error}"), false);
-                                window.notify("无法安全上屏", &error);
-                                continue;
-                            }
-                        };
                         let context_started = Instant::now();
                         let mut target = target;
                         let context = match target.verified_nearby_context(session_id) {
@@ -1051,8 +1041,7 @@ pub(crate) mod app {
                             Err(error) => {
                                 machine.handle(HotkeyEvent::Cancel);
                                 note_error(&format!("diag start context: {error}"));
-                                window.set_status(&format!("无法安全读取上下文 · {error}"), false);
-                                window.notify("无法安全读取上下文", &error);
+                                window.set_status(&ready_status(&voice_settings), false);
                                 continue;
                             }
                         };
@@ -1114,7 +1103,6 @@ pub(crate) mod app {
                             window.notify("识别线程不可用", "请退出并重新启动 LocalDictation");
                             continue;
                         }
-                        notice_gate.session_started();
                         note(&format!("diag session start {session_id}"));
                         note(&format!(
                             "diag arm stage: armed total={}ms",
@@ -1152,7 +1140,6 @@ pub(crate) mod app {
                                     &mut capture,
                                     &worker_sender,
                                     Some(&mut window),
-                                    &mut notice_gate,
                                     &voice_settings,
                                     &message,
                                 );
@@ -1174,7 +1161,6 @@ pub(crate) mod app {
                                         &mut capture,
                                         &worker_sender,
                                         Some(&mut window),
-                                        &mut notice_gate,
                                         &voice_settings,
                                         &message,
                                     );
@@ -1193,7 +1179,6 @@ pub(crate) mod app {
                                 &mut capture,
                                 &worker_sender,
                                 Some(&mut window),
-                                &mut notice_gate,
                                 &voice_settings,
                                 "听写已取消；已输入的预览文字保留",
                             );
@@ -1211,7 +1196,6 @@ pub(crate) mod app {
             &mut capture,
             &worker_sender,
             None,
-            &mut notice_gate,
             &voice_settings,
             "",
         );
@@ -1347,15 +1331,9 @@ pub(crate) mod app {
         capture: &mut Option<Router>,
         worker: &mpsc::Sender<WorkerCommand>,
         mut window: Option<&mut NativeWindow>,
-        notice: &mut StopNoticeGate,
         settings: &VoiceSettings,
         message: &str,
     ) {
-        // The stop bubble must only pop for a stop that actually happened:
-        // `had_session` is true when a live session was torn down here. Idle
-        // cancels (every tray right-click posts UiEvent::Cancel), repeated
-        // tray clicks and post-stop ticks stay silent; real stops and faults
-        // keep their bubble (see ld_windows::stop_notice).
         let live_taken = session.take();
         let had_session = live_taken.is_some();
         let generation = CANCEL_GENERATION.with(|cell| {
@@ -1381,9 +1359,6 @@ pub(crate) mod app {
         }
         if let Some(window) = window.as_mut() {
             window.set_status(&ready_status(settings), false);
-            if notice.stop(had_session, message) {
-                window.notify("听写已停止", message);
-            }
         }
     }
 
