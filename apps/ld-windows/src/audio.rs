@@ -1,6 +1,12 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{
+    channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError,
+    TrySendError,
+};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, SampleRate, Stream, StreamConfig};
@@ -284,6 +290,220 @@ pub fn start() -> Result<Capture, String> {
 /// with a bubble — audio is never dropped silently.
 pub const AUDIO_QUEUE_CAPACITY: usize = 240;
 
+pub const PRE_ROLL_MS: usize = 400;
+
+pub struct CaptureInfo {
+    pub sample_rate: u32,
+    pub channels: usize,
+}
+
+enum RouterCommand {
+    Arm(SyncSender<CapturePacket>, Sender<()>),
+    Disarm(Sender<()>),
+    Shutdown,
+}
+
+/// Owns the WASAPI stream on its originating thread. The forwarder receives
+/// packets and commands, and keeps only the recent audio in memory while idle.
+pub struct Router {
+    capture: Capture,
+    commands: Sender<RouterCommand>,
+    forwarder: Option<JoinHandle<()>>,
+    overflowed: Arc<AtomicBool>,
+    consumer_gone: Arc<AtomicBool>,
+}
+
+impl Router {
+    pub fn start() -> Result<Self, String> {
+        let mut capture = start()?;
+        let packets = capture.take_packets();
+        let (commands, command_rx) = channel();
+        let overflowed = Arc::new(AtomicBool::new(false));
+        let consumer_gone = Arc::new(AtomicBool::new(false));
+        let router_overflowed = overflowed.clone();
+        let router_consumer_gone = consumer_gone.clone();
+        let pre_roll = PreRoll::new(capture.sample_rate, capture.channels);
+        let forwarder = thread::Builder::new()
+            .name("audio-router".into())
+            .spawn(move || {
+                route_packets(
+                    packets,
+                    command_rx,
+                    pre_roll,
+                    &router_overflowed,
+                    &router_consumer_gone,
+                )
+            })
+            .map_err(|error| format!("cannot start microphone packet router: {error}"))?;
+        Ok(Self {
+            capture,
+            commands,
+            forwarder: Some(forwarder),
+            overflowed,
+            consumer_gone,
+        })
+    }
+
+    pub fn info(&self) -> CaptureInfo {
+        CaptureInfo {
+            sample_rate: self.capture.sample_rate,
+            channels: self.capture.channels,
+        }
+    }
+
+    pub fn arm(&self) -> Result<Receiver<CapturePacket>, String> {
+        if let Some(error) = self.stream_fault() {
+            return Err(error);
+        }
+        let (sender, receiver) = sync_channel(AUDIO_QUEUE_CAPACITY);
+        let (reply, acknowledged) = channel();
+        self.commands
+            .send(RouterCommand::Arm(sender, reply))
+            .map_err(|_| "microphone packet router stopped".to_string())?;
+        acknowledged
+            .recv()
+            .map_err(|_| "microphone packet router stopped".to_string())?;
+        Ok(receiver)
+    }
+
+    pub fn disarm(&self) {
+        let (reply, acknowledged) = channel();
+        if self.commands.send(RouterCommand::Disarm(reply)).is_ok() {
+            let _ = acknowledged.recv();
+        }
+    }
+
+    pub fn stream_fault(&self) -> Option<String> {
+        let error = self
+            .capture
+            .error
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        fault_message(
+            self.capture.overflowed.load(Ordering::Acquire),
+            self.capture.consumer_gone.load(Ordering::Acquire),
+            error.as_deref(),
+        )
+    }
+
+    pub fn fault(&self) -> Option<String> {
+        self.stream_fault().or_else(|| {
+            fault_message(
+                self.overflowed.load(Ordering::Acquire),
+                self.consumer_gone.load(Ordering::Acquire),
+                None,
+            )
+        })
+    }
+}
+
+impl Drop for Router {
+    fn drop(&mut self) {
+        let _ = self.commands.send(RouterCommand::Shutdown);
+        if let Some(forwarder) = self.forwarder.take() {
+            let _ = forwarder.join();
+        }
+    }
+}
+
+struct PreRoll {
+    packets: VecDeque<CapturePacket>,
+    samples: usize,
+    limit: usize,
+}
+
+impl PreRoll {
+    fn new(sample_rate: u32, channels: usize) -> Self {
+        Self {
+            packets: VecDeque::new(),
+            samples: 0,
+            limit: (sample_rate as usize * PRE_ROLL_MS / 1000) * channels,
+        }
+    }
+
+    fn push(&mut self, packet: CapturePacket) {
+        if packet.0.is_empty() {
+            return;
+        }
+        self.samples += packet.0.len();
+        self.packets.push_back(packet);
+        while self.samples > self.limit {
+            let excess = self.samples - self.limit;
+            let oldest = self
+                .packets
+                .front_mut()
+                .expect("buffer contains excess samples");
+            if oldest.0.len() <= excess {
+                self.samples -= oldest.0.len();
+                self.packets.pop_front();
+            } else {
+                oldest.0.drain(..excess);
+                self.samples -= excess;
+            }
+        }
+    }
+
+    fn replay(&self) -> CapturePacket {
+        let mut samples = Vec::with_capacity(self.samples);
+        for packet in &self.packets {
+            samples.extend_from_slice(&packet.0);
+        }
+        CapturePacket(samples)
+    }
+}
+
+fn route_packets(
+    packets: Receiver<CapturePacket>,
+    commands: Receiver<RouterCommand>,
+    mut pre_roll: PreRoll,
+    overflowed: &AtomicBool,
+    consumer_gone: &AtomicBool,
+) {
+    let mut armed = None;
+    let forward = |packet: CapturePacket,
+                   armed: &Option<SyncSender<CapturePacket>>,
+                   pre_roll: &mut PreRoll| {
+        if let Some(sender) = armed {
+            enqueue_packet(
+                sender,
+                CapturePacket(packet.0.clone()),
+                overflowed,
+                consumer_gone,
+            );
+        }
+        pre_roll.push(packet);
+    };
+    loop {
+        match commands.try_recv() {
+            Ok(RouterCommand::Arm(sender, reply)) => {
+                overflowed.store(false, Ordering::Release);
+                consumer_gone.store(false, Ordering::Release);
+                let replay = pre_roll.replay();
+                if !replay.0.is_empty() {
+                    enqueue_packet(&sender, replay, overflowed, consumer_gone);
+                }
+                armed = Some(sender);
+                let _ = reply.send(());
+            }
+            Ok(RouterCommand::Disarm(reply)) => {
+                for packet in packets.try_iter().take(AUDIO_QUEUE_CAPACITY) {
+                    forward(packet, &armed, &mut pre_roll);
+                }
+                armed = None;
+                let _ = reply.send(());
+            }
+            Ok(RouterCommand::Shutdown) | Err(TryRecvError::Disconnected) => return,
+            Err(TryRecvError::Empty) => {}
+        }
+        match packets.recv_timeout(Duration::from_millis(5)) {
+            Ok(packet) => forward(packet, &armed, &mut pre_roll),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
 fn enqueue_packet(
     sender: &SyncSender<CapturePacket>,
     packet: CapturePacket,
@@ -437,6 +657,62 @@ pub fn fault_message(overflowed: bool, consumer_gone: bool, error: Option<&str>)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pre_roll_keeps_the_last_400_ms_of_complete_stereo_frames() {
+        let mut pre_roll = PreRoll::new(10, 2);
+        pre_roll.push(CapturePacket(vec![0.0, 1.0, 2.0, 3.0]));
+        pre_roll.push(CapturePacket(vec![4.0, 5.0, 6.0, 7.0, 8.0, 9.0]));
+
+        assert_eq!(
+            pre_roll.replay().0,
+            vec![2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+        );
+    }
+
+    #[test]
+    fn disarm_closes_only_the_current_session_and_idle_audio_replays_on_rearm() {
+        let (input, packets) = channel();
+        let (commands, command_rx) = channel();
+        let router = thread::spawn(move || {
+            route_packets(
+                packets,
+                command_rx,
+                PreRoll::new(10, 1),
+                &AtomicBool::new(false),
+                &AtomicBool::new(false),
+            );
+        });
+        let arm = || {
+            let (sender, receiver) = sync_channel(AUDIO_QUEUE_CAPACITY);
+            let (reply, acknowledged) = channel();
+            commands.send(RouterCommand::Arm(sender, reply)).unwrap();
+            acknowledged.recv_timeout(Duration::from_secs(1)).unwrap();
+            receiver
+        };
+        let disarm = || {
+            let (reply, acknowledged) = channel();
+            commands.send(RouterCommand::Disarm(reply)).unwrap();
+            acknowledged.recv_timeout(Duration::from_secs(1)).unwrap();
+        };
+
+        input.send(CapturePacket(vec![1.0, 2.0])).unwrap();
+        disarm(); // Flush any pending microphone packets into the idle buffer.
+        let first = arm();
+        assert_eq!(first.try_recv().unwrap().0, vec![1.0, 2.0]);
+        input.send(CapturePacket(vec![3.0, 4.0])).unwrap();
+        disarm();
+        assert_eq!(first.try_recv().unwrap().0, vec![3.0, 4.0]);
+        assert!(matches!(first.try_recv(), Err(TryRecvError::Disconnected)));
+
+        input.send(CapturePacket(vec![5.0, 6.0])).unwrap();
+        disarm();
+        let second = arm();
+        assert_eq!(second.try_recv().unwrap().0, vec![3.0, 4.0, 5.0, 6.0]);
+
+        commands.send(RouterCommand::Shutdown).unwrap();
+        router.join().unwrap();
+    }
+
     #[test]
     fn slow_consumer_overflows_loudly_and_fast_consumer_drops_nothing() {
         let (sender, receiver) = sync_channel(AUDIO_QUEUE_CAPACITY);

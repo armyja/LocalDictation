@@ -452,13 +452,8 @@ pub struct KeyboardTarget {
     /// at arm time, while the target still holds focus. Every later read,
     /// selection and write resolves through this identity.
     element_identity: Option<crate::uia_metadata::ElementIdentity>,
-    /// gate59: KeyboardTarget is final-only by deliberate decision - the
-    /// only production caller (`EditTarget::open`) arms it exclusively for
-    /// non-native tiers, while true native Edit keeps its previews in
-    /// `SafeEditTarget`. This stays false for the whole session: every
-    /// partial stays inside the product and the final writes once behind
-    /// the context gate.
     advance_replaceable: bool,
+    live_delta: bool,
     /// gate59: arm-time final-context proof, all from the one attributed
     /// observation sample: document text, the element's RuntimeId and the
     /// selection character offsets. The final re-samples through the same
@@ -518,18 +513,6 @@ impl KeyboardTarget {
             Ok((_, start, end)) => (true, Some(start.min(end.max(start)))),
             Err(_) => (false, None),
         };
-        // gate59: final-only, deliberately (see the field doc). The snapshot
-        // above is kept only as a diagnostic: on Chromium, WM_GETTEXT to the
-        // top-level window answers with the window title, so its `Ok` must
-        // neither promote external previews nor open the EditSpan /
-        // window-selection branch of the commit plan below.
-        let advance_replaceable = false;
-        crate::app::note(&format!(
-            "diag preview eligibility: tier={} route=keyboard-final-only snapshot_readable={} advance={}",
-            tier.as_str(),
-            document_readable,
-            advance_replaceable
-        ));
         // gate59: one attributed sample of the real focused element for the
         // initial context; the final gate re-reads through the same
         // single-sample path. No unattributed global focused-element
@@ -540,7 +523,8 @@ impl KeyboardTarget {
             .map(|observation| observation.document.clone());
         let initial_runtime_id = initial_observation
             .as_ref()
-            .and_then(|observation| observation.runtime_id.clone());
+            .and_then(|observation| observation.runtime_id.clone())
+            .or_else(|| crate::uia_metadata::focused_attributed_runtime_id(target.active));
         let initial_position = initial_observation
             .as_ref()
             .and_then(|observation| observation.selection_position);
@@ -550,6 +534,22 @@ impl KeyboardTarget {
         let text_pattern_selection = initial_observation
             .as_ref()
             .map_or(false, |observation| observation.text_pattern_selection);
+        // Only UIA selection support promotes the normal keyboard preview
+        // route. An opaque target can still stream through keyboard deltas.
+        let advance_replaceable = text_pattern_selection;
+        let live_delta = text_pattern_selection || initial_document.is_none();
+        let route = if live_delta {
+            "keyboard-live"
+        } else {
+            "keyboard-final-only"
+        };
+        crate::app::note(&format!(
+            "diag preview eligibility: tier={} route={} snapshot_readable={} advance={}",
+            tier.as_str(),
+            route,
+            document_readable,
+            advance_replaceable
+        ));
         crate::app::note(&format!(
             "diag final context arm: runtime={} position={} document={}",
             initial_runtime_id.is_some(),
@@ -622,6 +622,7 @@ impl KeyboardTarget {
             uia_selection,
             element_identity,
             advance_replaceable,
+            live_delta,
             initial_document,
             initial_runtime_id,
             initial_position,
@@ -727,80 +728,34 @@ impl KeyboardTarget {
             self.omnibox = Some(context);
             return result;
         }
-        // gate57: step decision over the actual write sequence. A visible
-        // preview may only be replaced through a same-element own-fragment
-        // original-position proof; without it the final is refused loudly -
-        // never appended (duplicate) and never deleted blindly.
+        self.check_guard(session_id)?;
+        let first_write = self.written.is_empty();
+        if self.live_delta && !first_write {
+            return self.type_delta(session_id, replacement, is_final);
+        }
+        if self.initial_document.is_none() && !is_final {
+            crate::app::note("diag final context: blind write (no readable UIA document at arm)");
+            return self.type_delta(session_id, replacement, false);
+        }
+
+        use ld_core::text_commit_plan::PreviewWriteAction;
         let step = ld_core::text_commit_plan::preview_write_step(
             self.advance_replaceable,
-            !self.written.is_empty(),
+            !first_write,
             is_final,
-            self.proof_own_span(),
+            first_write || self.proof_own_span(),
         );
         crate::app::note(&format!("diag preview step: {step:?}"));
         match step {
-            ld_core::text_commit_plan::PreviewWriteAction::Defer => {
-                crate::app::note("diag preview deferred: span unproven, waiting for final");
-                return Ok(());
-            }
-            ld_core::text_commit_plan::PreviewWriteAction::RefuseUnproven => {
+            PreviewWriteAction::Defer => return Ok(()),
+            PreviewWriteAction::RefuseUnproven => {
                 crate::app::note("diag final refused: preview written and span unproven");
                 return Err("已写入预览且替换证明丢失，final 未追加也未误删".to_string());
             }
-            ld_core::text_commit_plan::PreviewWriteAction::WriteFirst if is_final => {
-                // gate59: the final of the final-only route writes at the
-                // caret only when the same real element still shows the
-                // initial document at the initial selection position.
-                // Sibling fields, changed text and duplicate selected words
-                // never qualify (see `final_context_verdict`).
-                let Some(initial_document) = self.initial_document.as_deref() else {
-                    crate::app::note("diag final context: refuse (initial unreadable)");
-                    return Err(
-                        "定稿上下文不可核验（arm 时初始文档不可读），final 未写入".to_string()
-                    );
-                };
-                let observation =
-                    crate::uia_metadata::focused_document_observation(self.target.active);
-                let same_element = match (
-                    self.initial_runtime_id.as_ref(),
-                    observation.as_ref().and_then(|o| o.runtime_id.as_ref()),
-                ) {
-                    (Some(initial), Some(observed)) => initial == observed,
-                    _ => false,
-                };
-                let context = match observation.as_ref() {
-                    Some(observed) => ld_core::text_commit_plan::final_context_verdict(
-                        self.identity_stable(),
-                        same_element,
-                        initial_document,
-                        &observed.document,
-                        self.initial_position,
-                        observed.selection_position,
-                    ),
-                    None => ld_core::text_commit_plan::FinalContext::Refuse,
-                };
-                crate::app::note(&format!(
-                    "diag final context: {context:?} same_element={same_element}"
-                ));
-                if context != ld_core::text_commit_plan::FinalContext::Allow {
-                    return Err(
-                        "定稿上下文不可核验（目标/文档/选区变化），final 未写入".to_string()
-                    );
-                }
-            }
-            _ => {}
+            PreviewWriteAction::WriteFirst => self.check_first_write_context(session_id)?,
+            PreviewWriteAction::WriteReplace => {}
         }
-        // gate31: a dead captured HWND must not force window-message
-        // readback/selection; the keyboard contract (focus identity +
-        // foreground stability + SendInput) carries the commit instead.
-        let window_alive = win32::is_window(self.target.focus);
-        crate::app::note(&format!(
-            "diag window liveness: hwnd={} is_window={}",
-            self.target.focus, window_alive
-        ));
-        // Plan the commit mechanism from observed facts; a requested span
-        // replacement without any span mechanism is a loud refusal, never a
-        // silent downgrade to append or whole-value.
+
         let kind = if self.written.is_empty() {
             ld_core::text_commit_plan::ReplacementKind::FirstWrite
         } else {
@@ -812,92 +767,114 @@ impl KeyboardTarget {
                 format!("无法核对目标选区，已停止上屏（{}）", refusal.code())
             })?;
         crate::app::note(&format!("diag commit plan: {}", plan.as_str()));
-        let mut delete = false;
-        let mut backspaces = 0usize;
-        match plan {
+        let delete = match plan {
             ld_core::text_commit_plan::CommitPlan::WholeValue => {
-                return Err("整值替换语义不适用于聚焦键盘目标，已停止上屏".into())
+                return Err("整值替换语义不适用于聚焦键盘目标，已停止上屏".into());
             }
-            ld_core::text_commit_plan::CommitPlan::TextPatternSpan => {
-                let expected_span = String::from_utf16_lossy(&self.written);
-                let observed = crate::uia_metadata::observe_text_pattern();
-                let matches = observed.as_ref().map_or(false, |observation| {
-                    observation.supported_selection
-                        && observation.selection_text.as_deref() == Some(expected_span.as_str())
-                });
-                if !matches {
-                    return Err("无法核对目标选区，已停止替换".into());
-                }
-                if !crate::uia_metadata::select_first_range() {
-                    return Err("无法核对目标选区，已停止替换".into());
-                }
-                delete = true;
+            // The preview plan already selected and verified our written span.
+            // A first write uses the user's existing selection.
+            ld_core::text_commit_plan::CommitPlan::TextPatternSpan => !first_write,
+            _ => false,
+        };
+        self.write_with_delete(session_id, replacement, delete)
+    }
+
+    fn check_first_write_context(&self, session_id: u64) -> Result<(), String> {
+        self.check_guard(session_id)?;
+        let Some(initial_document) = self.initial_document.as_deref() else {
+            self.check_keyboard_focus()?;
+            crate::app::note("diag final context: blind write (no readable UIA document at arm)");
+            return Ok(());
+        };
+        let observed = crate::uia_metadata::focused_document_observation(self.target.active);
+        let observed_document = observed.as_ref().map(|value| value.document.as_str());
+        let observed_position = observed.as_ref().and_then(|value| value.selection_position);
+        let same_element = self.initial_runtime_id.as_ref().is_some_and(|initial| {
+            if let Some(actual) = observed
+                .as_ref()
+                .and_then(|value| value.runtime_id.as_ref())
+            {
+                return initial == actual;
             }
-            _ => {
-                // gate31: dead or non-message-answering window falls back to
-                // keyboard span deletion (backspaces) or caret insertion.
-                let strategy = ld_core::text_commit_plan::keyboard_span_strategy(
-                    window_alive && self.facts.edit_messages,
-                    !self.written.is_empty(),
-                    self.written.len(),
-                );
-                match strategy {
-                    ld_core::text_commit_plan::SpanStrategy::BackspaceSpan(count) => {
-                        backspaces = count;
-                    }
-                    ld_core::text_commit_plan::SpanStrategy::CaretInsert => {}
-                    ld_core::text_commit_plan::SpanStrategy::SelectSpan => {}
-                }
-                // Replace only this session's own written span when the target
-                // answers the selection messages and the span still matches.
-                // gate59: gated on the facts, never on the accidental snapshot
-                // answer - a Chromium top-level `Ok` (window title) must not
-                // open this window-selection/delete branch.
-                if backspaces == 0 && self.facts.edit_messages {
-                    if let Some(start) = self.written_start {
-                        let end = start + self.written.len();
-                        if win32::set_selection(self.target.focus, start, end).is_ok() {
-                            if let Ok((selected, os, oe)) = snapshot_bounded(self.target.focus) {
-                                if selected == self.written && os == start && oe == end {
-                                    delete = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                // gate56: web controls do not answer window selection
-                // messages; prove the own span through the UIA TextPattern
-                // selection before falling back to an append.
-                if !delete && !self.written.is_empty() {
-                    if let Some(start) = self.written_start {
-                        let end = start + self.written.len();
-                        let (selected, select_diag) = crate::uia_metadata::select_document_span(
-                            self.target.focus,
-                            start,
-                            end,
-                        );
-                        crate::app::note(&crate::uia_metadata::format_span_select_diag(
-                            start,
-                            end,
-                            &select_diag,
-                            selected.is_some(),
-                        ));
-                        if let Some(selected) = selected {
-                            if selected == String::from_utf16_lossy(&self.written) {
-                                delete = true;
-                            }
-                        }
-                    }
-                }
-            }
+            crate::uia_metadata::focused_attributed_runtime_id(self.target.active).as_ref()
+                == Some(initial)
+        });
+        let identity_stable = self.identity_stable();
+        let context = observed_document.map_or(
+            ld_core::text_commit_plan::FinalContext::Refuse,
+            |document| {
+                ld_core::text_commit_plan::final_context_verdict(
+                    identity_stable,
+                    same_element,
+                    initial_document,
+                    document,
+                    self.initial_position,
+                    observed_position,
+                )
+            },
+        );
+        crate::app::note(&format!(
+            "diag final context: {context:?} same_element={same_element} identity_stable={identity_stable} init_len={} obs_len={:?} equal={} init_pos={:?} obs_pos={observed_position:?}",
+            initial_document.chars().count(),
+            observed_document.map(|text| text.chars().count()),
+            observed_document == Some(initial_document),
+            self.initial_position,
+        ));
+        if context == ld_core::text_commit_plan::FinalContext::Allow {
+            return Ok(());
         }
-        self.write_with_delete(session_id, replacement, delete)?;
-        // gate58: the write above replaced a proven own span (or made the
-        // first write); record the demonstrated capability only for a proven
-        // replacement, never for a bare first write.
-        if !self.written.is_empty() && delete {
-            self.advance_replaceable = true;
+        if identity_stable && same_element {
+            crate::app::note("diag final context: blind write (identity stable, context unproven)");
+            return Ok(());
         }
+        Err("定稿目标身份无法核验，已停止上屏".into())
+    }
+
+    fn check_keyboard_focus(&self) -> Result<(), String> {
+        let matches = match self.initial_runtime_id.as_ref() {
+            Some(initial) => {
+                crate::uia_metadata::focused_attributed_runtime_id(self.target.active).as_ref()
+                    == Some(initial)
+            }
+            None => focused_target() == Some(self.target),
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err("输入焦点已变化，已停止上屏".into())
+        }
+    }
+
+    fn type_delta(
+        &mut self,
+        session_id: u64,
+        replacement: &str,
+        is_final: bool,
+    ) -> Result<(), String> {
+        let previous = String::from_utf16_lossy(&self.written);
+        let Ok((remove, inserted, normalized)) = ld_core::typing_delta(&previous, replacement)
+        else {
+            crate::app::note("diag live delta skipped: unsafe Unicode suffix revision");
+            return Ok(());
+        };
+        if remove == 0 && inserted.is_empty() {
+            return Ok(());
+        }
+        self.check_keyboard_focus()?;
+        self.check_guard(session_id)?;
+        let text = inserted.encode_utf16().collect::<Vec<_>>();
+        self.confirm_keyboard_write(win32::send_unicode_backspaces_then(remove, &text))?;
+        self.written = normalized.encode_utf16().collect();
+        #[cfg(debug_assertions)]
+        crate::app::note(&format!(
+            "diag live {}: remove={} insert={:?} total={:?}",
+            if is_final { "final" } else { "append" },
+            remove,
+            clip_for_log(&inserted),
+            clip_for_log(&normalized),
+        ));
+        #[cfg(not(debug_assertions))]
+        let _ = is_final;
         Ok(())
     }
 
@@ -986,57 +963,47 @@ impl KeyboardTarget {
         }
     }
 
-    /// gate57: start offset of this session's own written fragment: the
-    /// arm-time snapshot when available, otherwise a unique occurrence of the
-    /// fragment in the observed document (ambiguous occurrence = unproven).
-    fn own_span_start(&self) -> Option<usize> {
-        if let Some(start) = self.written_start {
-            return Some(start);
+    /// Use the same element's document before trying the arm-time offset.
+    /// Both the selection API and the stored fragment are in UTF-16 units.
+    fn own_span_start(
+        &self,
+        element: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    ) -> Option<usize> {
+        if let Some(document) = crate::uia_metadata::element_document_text(element) {
+            let fragment = String::from_utf16_lossy(&self.written);
+            if let Some(first) = document.find(fragment.as_str()) {
+                let after_first_character = first + fragment.chars().next()?.len_utf8();
+                if document[after_first_character..].contains(fragment.as_str()) {
+                    return None;
+                }
+                return Some(document[..first].encode_utf16().count());
+            }
         }
-        // gate58: the fragment is located in the pinned element's own
-        // document, never in a global or window-route read.
-        let document = crate::uia_metadata::focused_element_pinned_pub(self.target.focus)
-            .and_then(|element| crate::uia_metadata::element_document_text(&element))?;
-        let fragment = String::from_utf16_lossy(&self.written);
-        let first = document.find(fragment.as_str())?;
-        if document[first + fragment.len()..].contains(fragment.as_str()) {
-            return None;
-        }
-        Some(first)
+        self.written_start
     }
 
-    /// gate57: same-element own-fragment original-position proof used by the
-    /// preview write step. UIA TextPattern selection first, window selection
-    /// messages second; anything unproven is false.
     fn proof_own_span(&self) -> bool {
-        if self.written.is_empty() {
-            return true;
-        }
-        let Some(start) = self.own_span_start() else {
+        use crate::uia_metadata::{focused_element_matching_runtime_id, select_span_on_element};
+
+        let Some(element) = self
+            .initial_runtime_id
+            .as_ref()
+            .and_then(|id| focused_element_matching_runtime_id(self.target.active, id))
+        else {
+            return false;
+        };
+        let Some(start) = self.own_span_start(&element) else {
             return false;
         };
         let end = start + self.written.len();
-        let (selected, select_diag) =
-            crate::uia_metadata::select_document_span(self.target.focus, start, end);
+        let (selected, select_diag) = select_span_on_element(&element, start, end);
         crate::app::note(&crate::uia_metadata::format_span_select_diag(
             start,
             end,
             &select_diag,
             selected.is_some(),
         ));
-        if let Some(selected) = selected {
-            if selected == String::from_utf16_lossy(&self.written) {
-                return true;
-            }
-        }
-        if self.facts.edit_messages {
-            if let Ok((selected, os, oe)) = snapshot_bounded(self.target.focus) {
-                if selected == self.written && os == start && oe == end {
-                    return true;
-                }
-            }
-        }
-        false
+        selected.is_some_and(|value| value.encode_utf16().eq(self.written.iter().copied()))
     }
 
     /// gate56: shared injection tail (guard, SendInput, watchdog, confirm).
@@ -1046,14 +1013,14 @@ impl KeyboardTarget {
         replacement: &str,
         delete: bool,
     ) -> Result<(), String> {
-        let backspaces = 0usize;
         self.check_guard(session_id)?;
         let next: Vec<u16> = replacement.encode_utf16().collect();
-        let injected = if backspaces > 0 {
-            win32::send_unicode_backspaces_then(backspaces, &next)
-        } else {
-            win32::send_unicode_replacement(delete, &next)
-        };
+        self.confirm_keyboard_write(win32::send_unicode_replacement(delete, &next))?;
+        self.written = next;
+        Ok(())
+    }
+
+    fn confirm_keyboard_write(&mut self, injected: Result<(), String>) -> Result<(), String> {
         injected.map_err(|error| {
             if error == win32::INPUT_REJECTED {
                 "Windows 未接受输入。SendInput 不会绕过 UIPI；如果目标程序以管理员权限运行，请从托盘选择“以管理员身份重新启动”后再试。".to_string()
@@ -1069,7 +1036,6 @@ impl KeyboardTarget {
         self.guard
             .confirm_own_write(0, 0)
             .map_err(|reason| denial_message(reason).to_string())?;
-        self.written = next;
         Ok(())
     }
 
@@ -1095,6 +1061,11 @@ impl KeyboardTarget {
     pub fn matches(&mut self, _session_id: u64) -> Result<bool, String> {
         Ok(self.identity_stable() && win32::foreground_window() == self.target.active)
     }
+}
+
+#[cfg(debug_assertions)]
+fn clip_for_log(text: &str) -> String {
+    text.chars().take(48).collect()
 }
 
 /// gate61/gate63: injection channel back into one correction-bar session

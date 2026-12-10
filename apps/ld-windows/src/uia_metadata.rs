@@ -999,6 +999,18 @@ fn focused_element_attributed(window: isize) -> Option<IUIAutomationElement> {
     Some(focused)
 }
 
+pub fn focused_attributed_runtime_id(window: isize) -> Option<Vec<i32>> {
+    runtime_id_of(&focused_element_attributed(window)?)
+}
+
+pub fn focused_element_matching_runtime_id(
+    window: isize,
+    expected: &[i32],
+) -> Option<IUIAutomationElement> {
+    let element = focused_element_attributed(window)?;
+    (runtime_id_of(&element).as_deref() == Some(expected)).then_some(element)
+}
+
 pub fn focused_document_observation(window: isize) -> Option<FocusedDocumentObservation> {
     document_observation(&focused_element_attributed(window)?)
 }

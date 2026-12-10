@@ -27,13 +27,13 @@ pub(crate) mod app {
 
     use ld_asr_sherpa::{EngineConfig, XasrEngine, XasrSession};
     use ld_core::hotkey::{HoldHotkeyMachine, HotkeyAction, HotkeyEvent};
+    use ld_core::read_runtime_settings;
     use ld_core::{
         finalize_text, scene_hint_for, Dictation, LexiconDb, RollingContext, RuntimeProfile,
-        RuntimeSettings, StablePreview, CHUNK_BYTES, DEFAULT_HOTWORD_SCORE, DEFAULT_THREADS,
+        StablePreview, CHUNK_BYTES, DEFAULT_HOTWORD_SCORE, DEFAULT_THREADS,
     };
-    use toml_edit::DocumentMut;
 
-    use crate::audio::{self, Capture, CapturePacket, MonoResampler};
+    use crate::audio::{self, CapturePacket, MonoResampler, Router};
     use crate::input::EditTarget;
     #[cfg(windows)]
     use crate::uia_metadata;
@@ -518,7 +518,7 @@ pub(crate) mod app {
         // fixture session ids restarted at 1 every round.
         let mut corr_session_counter: u64 = 0;
         let mut pending_fixture_apply = crate::input::CorrFixtureApplyState::new();
-        let mut capture: Option<Capture> = None;
+        let mut capture: Option<Router> = None;
         let mut settings_launcher: Option<mpsc::SyncSender<()>> = None;
         let mut settings_launch_gate = SettingsLaunchGate::default();
         let mut notice_gate = StopNoticeGate::default();
@@ -577,7 +577,11 @@ pub(crate) mod app {
                                 &mut window,
                             );
                         }
-                        let fault = capture.as_ref().and_then(capture_fault);
+                        let fault = if session.as_ref().is_some_and(|live| !live.finalizing) {
+                            capture.as_ref().and_then(Router::fault)
+                        } else {
+                            None
+                        };
                         if let Some(message) = fault {
                             cancel_session(
                                 &mut machine,
@@ -850,7 +854,7 @@ pub(crate) mod app {
                             } else {
                                 let detailed = capture
                                     .as_ref()
-                                    .and_then(capture_fault)
+                                    .and_then(Router::fault)
                                     .unwrap_or_else(|| message.clone());
                                 note_error(&format!(
                                     "diag session failed: {message} (detail: {detailed})"
@@ -943,6 +947,7 @@ pub(crate) mod app {
                             window.notify("暂时无法听写", "模型仍在加载或上一会话尚未结束");
                             continue;
                         }
+                        let arm_started = Instant::now();
                         let live_output = ld_core::settings_write::read_boolean_setting(
                             &settings_path,
                             "live_output",
@@ -953,7 +958,18 @@ pub(crate) mod app {
                             false
                         });
                         note(&format!("diag live output: enabled={live_output}"));
-                        let target = match EditTarget::open(session_id) {
+                        let early_indicator =
+                            crate::recording_indicator::RecordingIndicator::show(&settings_path)
+                                .unwrap_or_else(|error| {
+                                    note_error(&format!("录音提示打开失败：{error}"));
+                                    None
+                                });
+                        let target = EditTarget::open(session_id);
+                        note(&format!(
+                            "diag arm stage: indicator+target={}ms",
+                            arm_started.elapsed().as_millis()
+                        ));
+                        let target = match target {
                             Ok(target) => target,
                             Err(error) => {
                                 machine.handle(HotkeyEvent::Cancel);
@@ -963,6 +979,7 @@ pub(crate) mod app {
                                 continue;
                             }
                         };
+                        let context_started = Instant::now();
                         let mut target = target;
                         let context = match target.verified_nearby_context(session_id) {
                             Ok(context) => context,
@@ -984,49 +1001,59 @@ pub(crate) mod app {
                                     String::new()
                                 }
                             };
-                        let mut new_capture = match audio::start() {
-                            Ok(capture) => capture,
+                        note(&format!(
+                            "diag arm stage: context+process={}ms",
+                            context_started.elapsed().as_millis()
+                        ));
+                        if capture.as_ref().and_then(Router::stream_fault).is_some() {
+                            capture = None;
+                        }
+                        let arm = (|| {
+                            if capture.is_none() {
+                                capture = Some(Router::start()?);
+                            }
+                            let microphone = capture.as_ref().expect("microphone just opened");
+                            Ok::<_, String>((microphone.info(), microphone.arm()?))
+                        })();
+                        let (format, packets) = match arm {
+                            Ok(armed) => armed,
                             Err(error) => {
                                 machine.handle(HotkeyEvent::Cancel);
                                 note_error(&format!("diag start audio: {error}"));
                                 window.set_status(&format!("麦克风不可用 · {error}"), false);
                                 window.notify("麦克风不可用", &error);
-                                eprintln!("ld-windows: {error}");
                                 continue;
                             }
                         };
-                        let input_rate = new_capture.sample_rate;
-                        let channels = new_capture.channels;
-                        let packets = new_capture.take_packets();
                         if worker_sender
                             .send(WorkerCommand::Start {
                                 session_id,
                                 audio: packets,
-                                input_rate,
-                                channels,
+                                input_rate: format.sample_rate,
+                                channels: format.channels,
                                 context,
                                 process_name,
                             })
                             .is_err()
                         {
-                            new_capture.stop();
+                            if let Some(microphone) = capture.as_ref() {
+                                microphone.disarm();
+                            }
                             machine.handle(HotkeyEvent::Cancel);
                             window.notify("识别线程不可用", "请退出并重新启动 LocalDictation");
                             continue;
                         }
                         notice_gate.session_started();
                         note(&format!("diag session start {session_id}"));
-                        capture = Some(new_capture);
+                        note(&format!(
+                            "diag arm stage: armed total={}ms",
+                            arm_started.elapsed().as_millis()
+                        ));
                         session = Some(LiveSession {
                             session_id,
                             target,
                             live_output,
-                            recording_indicator:
-                                crate::recording_indicator::RecordingIndicator::show(&settings_path)
-                                    .unwrap_or_else(|error| {
-                                        note_error(&format!("录音提示打开失败：{error}"));
-                                        None
-                                    }),
+                            recording_indicator: early_indicator,
                             finalizing: false,
                             preview: StablePreview::new(),
                             started_at: Instant::now(),
@@ -1041,8 +1068,21 @@ pub(crate) mod app {
                             .as_ref()
                             .is_some_and(|live| live.session_id == session_id && !live.finalizing);
                         if should_finish {
-                            if let Some(current_capture) = capture.take() {
-                                current_capture.stop();
+                            if let Some(microphone) = capture.as_ref() {
+                                microphone.disarm();
+                            }
+                            if let Some(message) = capture.as_ref().and_then(Router::fault) {
+                                cancel_session(
+                                    &mut machine,
+                                    &mut session,
+                                    &mut capture,
+                                    &worker_sender,
+                                    Some(&mut window),
+                                    &mut notice_gate,
+                                    current_binding,
+                                    &message,
+                                );
+                                continue;
                             }
                             match request_finish(&mut machine, &worker_sender, session_id) {
                                 Ok(()) => {
@@ -1101,6 +1141,7 @@ pub(crate) mod app {
             current_binding,
             "",
         );
+        drop(capture);
         let _ = worker_sender.send(WorkerCommand::Shutdown);
         drop(window);
         worker_thread
@@ -1150,15 +1191,6 @@ pub(crate) mod app {
         Ok(())
     }
 
-    fn capture_fault(capture: &Capture) -> Option<String> {
-        let error = capture.error.lock().ok().and_then(|guard| guard.clone());
-        super::audio::fault_message(
-            capture.overflowed.load(Ordering::Acquire),
-            capture.consumer_gone.load(Ordering::Acquire),
-            error.as_deref(),
-        )
-    }
-
     struct FinishSendFailure {
         cancelled_session_id: Option<u64>,
     }
@@ -1195,107 +1227,6 @@ pub(crate) mod app {
     /// default_settings_path`) so both processes watch the same file.
     fn runtime_settings_path() -> PathBuf {
         ld_core::settings_read::default_settings_path()
-    }
-
-    fn toml_value<'a>(document: &'a DocumentMut, key: &str) -> Option<&'a toml_edit::Value> {
-        document.get(key).and_then(|item| item.as_value())
-    }
-
-    fn toml_bool(document: &DocumentMut, key: &str, default: bool) -> Result<bool, String> {
-        toml_value(document, key)
-            .map(|value| {
-                value
-                    .as_bool()
-                    .ok_or_else(|| format!("settings.toml: '{key}' 必须是布尔值"))
-            })
-            .unwrap_or(Ok(default))
-    }
-
-    fn toml_string(document: &DocumentMut, key: &str, default: &str) -> Result<String, String> {
-        toml_value(document, key)
-            .map(|value| {
-                value
-                    .as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| format!("settings.toml: '{key}' 必须是字符串"))
-            })
-            .unwrap_or_else(|| Ok(default.to_string()))
-    }
-
-    fn toml_string_list(
-        document: &DocumentMut,
-        key: &str,
-        default: &[String],
-    ) -> Result<Vec<String>, String> {
-        let Some(value) = toml_value(document, key) else {
-            return Ok(default.to_vec());
-        };
-        let Some(array) = value.as_array() else {
-            return Err(format!("settings.toml: '{key}' 必须是字符串列表"));
-        };
-        let mut seen = std::collections::HashSet::new();
-        let mut result = Vec::new();
-        for entry in array.iter() {
-            let term = entry
-                .as_str()
-                .ok_or_else(|| format!("settings.toml: '{key}' 必须是字符串列表"))?
-                .trim()
-                .to_string();
-            if seen.insert(term.clone()) {
-                result.push(term);
-            }
-        }
-        Ok(result)
-    }
-
-    fn toml_number(document: &DocumentMut, key: &str, default: f64) -> Result<f64, String> {
-        toml_value(document, key)
-            .map(|value| {
-                value
-                    .as_float()
-                    .or_else(|| value.as_integer().map(|integer| integer as f64))
-                    .ok_or_else(|| format!("settings.toml: '{key}' 必须是数字"))
-            })
-            .unwrap_or(Ok(default))
-    }
-
-    fn read_runtime_settings(
-        settings_path: &Path,
-    ) -> Result<(RuntimeSettings, Vec<(String, String)>), String> {
-        let Some(old) =
-            ld_core::parse_old_config(settings_path).map_err(|error| error.to_string())?
-        else {
-            return Ok((RuntimeSettings::default(), Vec::new()));
-        };
-        let contents = std::fs::read_to_string(settings_path)
-            .map_err(|error| format!("无法读取设置文件 {}：{error}", settings_path.display()))?;
-        let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
-        let document: DocumentMut = contents
-            .parse()
-            .map_err(|error| format!("设置文件解析失败 {}：{error}", settings_path.display()))?;
-
-        let mut settings = RuntimeSettings::default();
-        settings.join_letters =
-            RuntimeSettings::parse_join_letters(&toml_string(&document, "join_letters", "known")?)
-                .map_err(|error| error.to_string())?;
-        settings.letter_words = toml_string_list(&document, "letter_words", &[])?;
-        settings.join_spaced_uppercase = toml_bool(
-            &document,
-            "join_spaced_uppercase",
-            settings.join_spaced_uppercase,
-        )?;
-        settings.number_style = toml_string(&document, "number_style", &settings.number_style)?;
-        settings.final_punctuation =
-            toml_bool(&document, "final_punctuation", settings.final_punctuation)?;
-        settings.context_hotwords =
-            toml_bool(&document, "context_hotwords", settings.context_hotwords)?;
-        settings.context_terms = toml_string_list(&document, "context_terms", &[])?;
-        settings.hotwords = old.hotwords;
-        settings.letter_hotwords =
-            toml_bool(&document, "letter_hotwords", settings.letter_hotwords)?;
-        settings.learning_enabled = old.learning_enabled;
-        settings.hotword_score = toml_number(&document, "hotword_score", settings.hotword_score)?;
-        Ok((settings, old.corrections))
     }
 
     fn load_runtime_profile(settings_path: &Path) -> Result<RuntimeProfile, String> {
@@ -1339,7 +1270,7 @@ pub(crate) mod app {
     fn cancel_session(
         machine: &mut HoldHotkeyMachine,
         session: &mut Option<LiveSession>,
-        capture: &mut Option<Capture>,
+        capture: &mut Option<Router>,
         worker: &mpsc::Sender<WorkerCommand>,
         mut window: Option<&mut NativeWindow>,
         notice: &mut StopNoticeGate,
@@ -1370,8 +1301,8 @@ pub(crate) mod app {
             let _ = worker.send(WorkerCommand::Cancel {
                 session_id: live.session_id,
             });
-            if let Some(capture) = capture.take() {
-                capture.stop();
+            if let Some(microphone) = capture.as_ref() {
+                microphone.disarm();
             }
         }
         if let Some(window) = window.as_mut() {
@@ -2061,8 +1992,10 @@ pub(crate) mod app {
         next: &str,
         is_final: bool,
     ) -> Result<(), String> {
-        ld_core::typing_delta(previous, next)
-            .map_err(|error| format!("{error}；已停止修改输入框"))?;
+        if matches!(&live.target, EditTarget::Native(_)) {
+            ld_core::typing_delta(previous, next)
+                .map_err(|error| format!("{error}；已停止修改输入框"))?;
+        }
         live.target
             .replace_own_text(live.session_id, next, is_final)
     }
@@ -2768,7 +2701,7 @@ hotword_score = 2.25
             assert_eq!(settings.join_letters, ld_core::LetterMode::Known);
             assert_eq!(settings.number_style, "math");
             assert!(settings.final_punctuation);
-            assert!(settings.learning_enabled);
+            assert!(!settings.learning_enabled);
             assert!(settings.hotwords.is_empty());
             assert!(corrections.is_empty());
             assert!(!settings_path.exists());

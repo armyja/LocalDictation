@@ -50,7 +50,7 @@ pub struct LexiconState {
     pub status: String,
     /// Abbreviation mode of the open edit (Python `request.abbreviation`).
     pub edit_abbreviation: bool,
-    /// `learning_enabled` from the legacy settings file (Python default true).
+    /// Persisted personal-learning choice, which defaults to off.
     pub learning_enabled: bool,
     pub learning_status: String,
     /// First page index of the windowed lexicon list (large-lexicon node).
@@ -1271,6 +1271,7 @@ mod tests {
     #[test]
     fn add_list_filter_remove_roundtrip() {
         let (mut app, path) = temp_app("crud");
+        app.lexicon.learning_enabled = true;
         app.add_term("心底").unwrap();
         app.add_term("地底").unwrap();
         app.refresh();
@@ -1318,6 +1319,7 @@ mod tests {
     #[test]
     fn edit_conflict_surfaces_status() {
         let (mut app, path) = temp_app("conflict");
+        app.lexicon.learning_enabled = true;
         app.add_term("甲").unwrap();
         app.begin_edit("甲").unwrap();
         app.lexicon.edit_automatic = "变体甲".to_string();
@@ -1626,12 +1628,12 @@ mod tests {
     }
 
     #[test]
-    fn learning_enabled_defaults_to_true_without_settings() {
+    fn learning_enabled_defaults_to_false_without_settings() {
         let dir = temp_mig_dir("learning-default");
         let settings = dir.join("settings.toml");
         let db_path = ld_core::lexicon_path(&settings);
         let app = SettingsApp::open_with_settings(&db_path, &settings);
-        assert!(app.lexicon.learning_enabled);
+        assert!(!app.lexicon.learning_enabled);
         std::fs::remove_dir_all(&dir).ok();
     }
 

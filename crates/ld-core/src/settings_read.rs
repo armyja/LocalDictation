@@ -1,20 +1,8 @@
 //! Shared runtime-settings reader (`settings.toml` → [`RuntimeSettings`]).
 //!
-//! This is the Mac-side reusable configuration interface: both the settings
-//! window (试句预览) and the Windows binary need the *same* view of the real
-//! `settings.toml`, so the preview never fakes runtime behaviour with
-//! defaults. The semantics — including every error message — mirror the
-//! `read_runtime_settings`/`load_runtime_profile` helpers that
-//! `apps/ld-windows/src/main.rs` used before this module existed, so a
-//! profile built here behaves identically to the live dictation profile.
-//!
-//! Resolution contract (Python `settings.py` compatible):
-//! * a missing settings file yields [`RuntimeSettings::default`] and no
-//!   manual corrections (the runtime default, not a fabrication);
-//! * an existing file is fully validated by [`parse_old_config`] first, then
-//!   the runtime keys are read with per-key defaults;
-//! * `hotwords` and `learning_enabled` come from the validated legacy config;
-//!   `[corrections]` becomes the manual-correction map.
+//! The Rust settings preview and Windows dictation share these defaults.
+//! The legacy parser validates the file and supplies hotwords and manual
+//! corrections. Personal learning is opt-in when its key is absent.
 //!
 //! Reading is side-effect free; [`load_runtime_profile`] only opens the
 //! sibling lexicon database (`lexicon_store::lexicon_path`).
@@ -90,13 +78,18 @@ fn toml_number(document: &DocumentMut, key: &str, default: f64) -> Result<f64, S
 }
 
 /// Read the runtime settings and manual corrections from `settings_path`.
-/// Mirrors the Windows binary's loader key-for-key (same defaults, same
-/// error messages); `apps/ld-windows` should adopt this shared function.
+/// Used by the Windows listener and the settings preview.
 pub fn read_runtime_settings(
     settings_path: &Path,
 ) -> Result<(RuntimeSettings, Vec<(String, String)>), String> {
     let Some(old) = parse_old_config(settings_path).map_err(|error| error.to_string())? else {
-        return Ok((RuntimeSettings::default(), Vec::new()));
+        return Ok((
+            RuntimeSettings {
+                learning_enabled: false,
+                ..RuntimeSettings::default()
+            },
+            Vec::new(),
+        ));
     };
     let contents = std::fs::read_to_string(settings_path)
         .map_err(|error| format!("无法读取设置文件 {}：{error}", settings_path.display()))?;
@@ -123,7 +116,7 @@ pub fn read_runtime_settings(
     settings.context_terms = toml_string_list(&document, "context_terms", &[])?;
     settings.hotwords = old.hotwords;
     settings.letter_hotwords = toml_bool(&document, "letter_hotwords", settings.letter_hotwords)?;
-    settings.learning_enabled = old.learning_enabled;
+    settings.learning_enabled = toml_bool(&document, "learning_enabled", false)?;
     settings.hotword_score = toml_number(&document, "hotword_score", settings.hotword_score)?;
     Ok((settings, old.corrections))
 }
@@ -280,8 +273,13 @@ mod tests {
         let scratch = Scratch::new("missing");
         let path = scratch.0.join("settings.toml");
         let (settings, corrections) = read_runtime_settings(&path).expect("missing ok");
-        // A missing file is the runtime's own default, not a fabrication.
-        assert_eq!(settings, RuntimeSettings::default());
+        assert_eq!(
+            settings,
+            RuntimeSettings {
+                learning_enabled: false,
+                ..RuntimeSettings::default()
+            }
+        );
         assert!(corrections.is_empty());
     }
 
@@ -344,7 +342,7 @@ hotword_score = 0.25
         assert!(!settings.context_hotwords);
         assert!(settings.context_terms.is_empty());
         assert!(settings.letter_hotwords);
-        assert!(settings.learning_enabled);
+        assert!(!settings.learning_enabled);
         assert_eq!(settings.hotword_score, 1.5);
         assert!(corrections.is_empty());
         assert_eq!(settings.hotwords, vec!["云梯".to_string()]);

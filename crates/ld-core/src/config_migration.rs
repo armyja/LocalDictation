@@ -67,7 +67,7 @@ snippet_hotkey = ""
 # true：使用原生输入框的附近文字挑选本场热词；false：关闭上下文加权。
 context_hotwords = false
 # true：保存主动确认的纠错并应用个人词库；false：暂停读写个人词库。
-learning_enabled = true
+learning_enabled = false
 # 仅在前文出现时加权的候选。示例：["马龙", "Local Dictation"]。
 context_terms = []
 # 每次都尝试加权的词。示例：["马龙"]。生僻字若不在词表中，请设置纠错。

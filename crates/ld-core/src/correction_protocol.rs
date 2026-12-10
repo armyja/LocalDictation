@@ -472,9 +472,8 @@ mod tests {
 
     #[test]
     fn corr_fixture_satisfies_unique_tail_and_candidate_recall() {
-        // Scratch settings dir with no settings.toml: default runtime
-        // settings (learning on) plus a seeded lexicon entry whose automatic
-        // variant is the fixture's wrong span.
+        // Opt in to learning so the seeded automatic variant is available
+        // to the correction fixture.
         let id = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "ld-corr-fixture-{}-{}",
@@ -484,6 +483,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch root");
         let settings_path = dir.join("settings.toml");
+        std::fs::write(&settings_path, "learning_enabled = true\n")
+            .expect("enable fixture learning");
         let db = crate::lexicon_store::LexiconDb::new(crate::lexicon_store::lexicon_path(
             &settings_path,
         ));

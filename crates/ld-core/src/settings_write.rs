@@ -118,10 +118,9 @@ pub fn save_hotkey_setting(path: &Path, key: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Read `learning_enabled` with Python semantics: absent means true; a
-/// non-boolean value is an error (Python's group bool check rejects it).
+/// Personal learning is opt-in when the setting is absent.
 pub fn read_learning_enabled(path: &Path) -> Result<bool, StoreError> {
-    read_boolean_setting(path, "learning_enabled", true)
+    read_boolean_setting(path, "learning_enabled", false)
 }
 
 /// Read a settings switch, using its default when the file or key is missing.
@@ -236,10 +235,10 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_reads_default_true() {
+    fn missing_file_reads_default_false() {
         let dir = temp_dir("missing");
         let path = dir.join("settings.toml");
-        assert!(read_learning_enabled(&path).unwrap());
+        assert!(!read_learning_enabled(&path).unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
 
