@@ -11,7 +11,8 @@ chrono = "0.4.45"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-toml_edit = "0.25.21"
+toml_edit = { version = "0.25.21", features = ["serde"] }
+icu_casemap = "2.4.0"
 unicode-general-category = "1.1.0"
 unicode-normalization = "0.1.26"
 uuid = { version = "1.29.3", features = ["v4"] }

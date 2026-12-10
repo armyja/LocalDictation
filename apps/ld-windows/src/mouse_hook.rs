@@ -1,11 +1,6 @@
-//! Low-level mouse hook (WH_MOUSE_LL) for the P2 push-to-talk client.
+//! Low-level Windows hooks for the dictation and voice-template bindings.
 //!
-//! Recognises XBUTTON2 (the OS mapping of MOUSE5 — see `win32.py::on_mouse`,
-//! which reads the button index from `mouseData >> 16` and maps
-//! `MOUSE{button + 3}`) down/up events and intercepts only those two
-//! messages, so the browser back gesture never fires while the button stays
-//! available to other applications. Every other mouse message is forwarded
-//! with `CallNextHookEx`.
+//! Only the configured keys and XBUTTONs are intercepted.
 //!
 //! The hook lives on a dedicated thread that also runs the message pump the
 //! low-level hook needs. Registration failure is returned explicitly; stop
@@ -33,18 +28,18 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, SetEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW,
-    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT,
-    MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetPropW, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// `WM_XBUTTONDOWN` / `WM_XBUTTONUP` (kept local so classification is pure
 /// logic that tests can exercise without any Win32 call).
 const WM_XBUTTONDOWN: u32 = 0x020B;
 const WM_XBUTTONUP: u32 = 0x020C;
-/// XBUTTON index of MOUSE5, matching `win32.py`: `mouseData >> 16` with
-/// `MOUSE{button + 3}` => button 2 is MOUSE5, button 1 is MOUSE4.
+/// XBUTTON index of MOUSE5 for the classification tests.
+#[cfg(test)]
 const XBUTTON_MOUSE5: u32 = 2;
 /// Bounded event queue. Key events arrive at human speed; capacity only
 /// matters when the consumer stalls, and a stall must surface, not buffer.
@@ -104,164 +99,138 @@ fn classify_key(message: u32, vk_code: u32, expected: u32, held: &mut bool) -> O
 /// ever runs on the thread that installed the hook, so thread-local storage
 /// is safe and supports several independent hooks.
 struct HookState {
-    tx: Option<SyncSender<HotkeyEvent>>,
+    tx: SyncSender<HotkeyEvent>,
     thread_id: u32,
-    /// Explicit cancel signal shared with the owning [`MouseHook`].
     failure: Arc<Mutex<Option<String>>>,
-    /// XBUTTON index this hook intercepts (mouse bindings only).
-    xbutton: u32,
-    /// Virtual-key code this hook intercepts (keyboard bindings only; 0 for
-    /// mouse bindings, which install [`WH_MOUSE_LL`] instead).
-    expected_vk: u32,
-    /// Auto-repeat suppression state for the keyboard binding.
-    key_held: bool,
-    /// Shared debug-only file logger (no-op in release builds).
+    bindings: [Option<HookBinding>; 2],
     log: ld_core::debug_log::DebugLog,
+}
+
+struct HookBinding {
+    binding: DictationBinding,
+    held: bool,
 }
 
 thread_local! {
     static HOOK_STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
 }
 
-/// Record a delivery failure and ask the hook thread to stop pumping. The
-/// failing event is not retried; the caller learns about it through
-/// [`MouseHook::take_failure`] instead of a silent drop.
-unsafe fn report_delivery_failure(state: &HookState, error: String) {
-    *state.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-    if state.thread_id != 0 {
-        PostThreadMessageW(state.thread_id, WM_QUIT, 0, 0);
+impl HookState {
+    fn route(&mut self, mouse: bool, message: u32, code: u32) -> Option<Option<HotkeyEvent>> {
+        let (index, slot) = self
+            .bindings
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, slot)| Some((index, slot.as_mut()?)))
+            .find(|(_, slot)| {
+                if mouse {
+                    slot.binding.xbutton_code() == Some(code >> 16)
+                } else {
+                    slot.binding.vk_code() == Some(code)
+                }
+            })?;
+        let is_transition = if mouse {
+            matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP)
+        } else {
+            matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
+        };
+        if !is_transition {
+            return None;
+        }
+        // The settings window owns key capture while it has focus. Forward
+        // these events so Windows updates the asynchronous key state.
+        if unsafe {
+            !GetPropW(
+                GetForegroundWindow(),
+                windows_sys::w!("LocalDictation.HotkeyDetection"),
+            )
+            .is_null()
+        } {
+            slot.held = false;
+            return None;
+        }
+        let event = if mouse {
+            classify_mouse(message, code, code >> 16).filter(|event| {
+                let pressed = *event == HotkeyEvent::TriggerDown;
+                std::mem::replace(&mut slot.held, pressed) != pressed
+            })
+        } else {
+            classify_key(message, code, code, &mut slot.held)
+        };
+        Some(event.map(|event| match (index, event) {
+            (1, HotkeyEvent::TriggerDown) => HotkeyEvent::TemplateDown,
+            (1, HotkeyEvent::TriggerUp) => HotkeyEvent::TemplateUp,
+            (_, event) => event,
+        }))
+    }
+
+    fn dispatch(&mut self, mouse: bool, message: u32, code: u32) -> bool {
+        let Some(event) = self.route(mouse, message, code) else {
+            return false;
+        };
+        let Some(event) = event else {
+            return true;
+        };
+        let down = matches!(event, HotkeyEvent::TriggerDown | HotkeyEvent::TemplateDown);
+        let matched = if mouse {
+            crate::diag::mouse_match_line(down, code)
+        } else {
+            crate::diag::key_match_line(down, code)
+        };
+        eprintln!("{matched}");
+        self.log.log("INFO", &matched);
+        let source = if mouse { "mouse" } else { "keyboard" };
+        let error = match self.tx.try_send(event) {
+            Ok(()) => {
+                self.log.log("INFO", "diag hook send ok");
+                return true;
+            }
+            Err(TrySendError::Full(_)) => {
+                format!("{source} hook event queue full; consumer stalled")
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                format!("{source} hook receiver dropped; hook stopped itself")
+            }
+        };
+        self.log.log("ERROR", &error);
+        *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+        unsafe {
+            PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+        }
+        true
     }
 }
 
-/// The WH_MOUSE_LL callback. `code < 0` and null payloads are forwarded
-/// untouched, mirroring `win32.py::on_mouse`.
 unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
         let info = &*(lparam as *const MSLLHOOKSTRUCT);
-        let xbutton = HOOK_STATE.with(|state| {
+        let handled = HOOK_STATE.with(|state| {
             state
-                .borrow()
-                .as_ref()
-                .map(|state| state.xbutton)
-                .unwrap_or(XBUTTON_MOUSE5)
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|state| state.dispatch(true, wparam as u32, info.mouseData))
         });
-        if let Some(event) = classify_mouse(wparam as u32, info.mouseData, xbutton) {
-            let matched = crate::diag::mouse_match_line(
-                matches!(event, HotkeyEvent::TriggerDown),
-                info.mouseData,
-            );
-            eprintln!("{matched}");
-            HOOK_STATE
-                .with(|state| state.borrow().as_ref().map(|state| state.log.clone()))
-                .map(|log| log.log("INFO", &matched));
-            let handled = HOOK_STATE.with(|state| {
-                state.borrow().as_ref().and_then(|state| match state.tx {
-                    Some(ref tx) => Some(match tx.try_send(event) {
-                        // Intercepted: blocks browser back / OS defaults.
-                        Ok(()) => 1,
-                        Err(TrySendError::Full(_)) => {
-                            report_delivery_failure(
-                                state,
-                                "mouse hook event queue full; consumer stalled".to_string(),
-                            );
-                            1
-                        }
-                        Err(TrySendError::Disconnected(_)) => {
-                            report_delivery_failure(
-                                state,
-                                "mouse hook receiver dropped; hook stopped itself".to_string(),
-                            );
-                            1
-                        }
-                    }),
-                    // Not initialised yet: fall through to forwarding.
-                    None => None,
-                })
-            });
-            if let Some(result) = handled {
-                return result;
-            }
+        if handled {
+            return 1;
         }
     }
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
-/// The WH_KEYBOARD_LL callback for keyboard bindings (F1–F12, right Ctrl).
-/// Mirrors `mouse_ll_proc`: forwarded messages pass through with
-/// `CallNextHookEx`, and delivery problems surface via [`report_delivery_failure`].
 unsafe extern "system" fn key_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
         let info = &*(lparam as *const KBDLLHOOKSTRUCT);
         let handled = HOOK_STATE.with(|state| {
-            let mut borrowed = state.borrow_mut();
-            let state = borrowed.as_mut()?;
-            let event = classify_key(
-                wparam as u32,
-                info.vkCode,
-                state.expected_vk,
-                &mut state.key_held,
-            )?;
-            let matched =
-                crate::diag::key_match_line(matches!(event, HotkeyEvent::TriggerDown), info.vkCode);
-            eprintln!("{matched}");
-            state.log.log("INFO", &matched);
-            match state.tx {
-                Some(ref tx) => Some(match tx.try_send(event) {
-                    // Intercepted: blocks the system default for the key.
-                    Ok(()) => {
-                        state.log.log("INFO", "diag hook send ok");
-                        1
-                    }
-                    Err(TrySendError::Full(_)) => {
-                        state
-                            .log
-                            .log("ERROR", "diag hook send full; consumer stalled");
-                        report_delivery_failure(
-                            state,
-                            "keyboard hook event queue full; consumer stalled".to_string(),
-                        );
-                        1
-                    }
-                    Err(TrySendError::Disconnected(_)) => {
-                        state
-                            .log
-                            .log("ERROR", "diag hook send disconnected; receiver dropped");
-                        report_delivery_failure(
-                            state,
-                            "keyboard hook receiver dropped; hook stopped itself".to_string(),
-                        );
-                        1
-                    }
-                }),
-                // Not initialised yet: fall through to forwarding.
-                None => None,
-            }
+            state
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|state| state.dispatch(false, wparam as u32, info.vkCode))
         });
-        if let Some(result) = handled {
-            return result;
+        if handled {
+            return 1;
         }
     }
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
-}
-
-/// Hook thread: install on this thread, create the message queue, report the
-/// registration result and thread id, then pump messages until the shutdown
-/// event is signalled or a `WM_QUIT` arrives (or a pump error occurs) and
-/// unhook before exit.
-fn binding_name(xbutton: u32, expected_vk: u32) -> String {
-    if expected_vk != 0 {
-        if expected_vk == 0xA3 {
-            "right ctrl".to_string()
-        } else if (0x70..=0x7B).contains(&expected_vk) {
-            format!("F{}", expected_vk - 0x6F)
-        } else {
-            format!("vk={expected_vk:#x}")
-        }
-    } else if xbutton == 1 {
-        "MOUSE4".to_string()
-    } else {
-        "MOUSE5".to_string()
-    }
 }
 
 fn hook_thread(
@@ -269,63 +238,74 @@ fn hook_thread(
     result: mpsc::Sender<Result<u32, String>>,
     failure: Arc<Mutex<Option<String>>>,
     shutdown: SendHandle,
-    xbutton: u32,
-    expected_vk: u32,
+    bindings: [Option<DictationBinding>; 2],
     log: ld_core::debug_log::DebugLog,
 ) {
     let shutdown = shutdown.0;
     let thread_id = unsafe { GetCurrentThreadId() };
     HOOK_STATE.with(|state| {
         *state.borrow_mut() = Some(HookState {
-            tx: Some(tx),
+            tx,
             thread_id,
             failure: Arc::clone(&failure),
-            xbutton,
-            expected_vk,
-            key_held: false,
+            bindings: bindings.map(|binding| {
+                binding.map(|binding| HookBinding {
+                    binding,
+                    held: false,
+                })
+            }),
             log: log.clone(),
         })
     });
 
-    // Mouse bindings install WH_MOUSE_LL (XBUTTON interception); keyboard
-    // bindings install WH_KEYBOARD_LL. Both are global low-level hooks on
-    // this thread's pump, mirroring `win32.py::_install_hook` (dwThreadId 0,
-    // hMod = main module); the callback still executes on this hook thread,
-    // which is why the pump below is mandatory.
+    // Register only the device types used by the bindings. Both callbacks
+    // run on this thread and share its event channel and shutdown handshake.
     type HookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
-    let (hook_id, hook_proc, hook_name): (i32, HookProc, &str) = if expected_vk == 0 {
-        (WH_MOUSE_LL, mouse_ll_proc, "WH_MOUSE_LL")
-    } else {
-        (WH_KEYBOARD_LL, key_ll_proc, "WH_KEYBOARD_LL")
-    };
-    let hook = unsafe {
-        SetWindowsHookExW(
-            hook_id,
-            Some(hook_proc),
-            GetModuleHandleW(std::ptr::null()),
-            0,
-        )
-    };
-    if hook.is_null() {
-        let error = unsafe { GetLastError() };
-        eprintln!(
-            "{}",
-            crate::diag::hook_failed_line(hook_name, &format!("SetWindowsHookExW error {error}"))
-        );
-        log.log(
-            "ERROR",
-            &crate::diag::hook_failed_line(hook_name, &format!("SetWindowsHookExW error {error}")),
-        );
-        HOOK_STATE.with(|state| *state.borrow_mut() = None);
-        let _ = result.send(Err(format!(
-            "SetWindowsHookExW({hook_name}) failed on thread {thread_id} (error {error})"
-        )));
-        return;
+    let devices: [(i32, HookProc, &str, bool); 2] = [
+        (WH_MOUSE_LL, mouse_ll_proc, "WH_MOUSE_LL", true),
+        (WH_KEYBOARD_LL, key_ll_proc, "WH_KEYBOARD_LL", false),
+    ];
+    let mut hooks = Vec::with_capacity(devices.len());
+    for (hook_id, hook_proc, hook_name, mouse) in devices {
+        if !bindings
+            .iter()
+            .flatten()
+            .any(|binding| binding.is_mouse() == mouse)
+        {
+            continue;
+        }
+        let hook = unsafe {
+            SetWindowsHookExW(
+                hook_id,
+                Some(hook_proc),
+                GetModuleHandleW(std::ptr::null()),
+                0,
+            )
+        };
+        if hook.is_null() {
+            let error = unsafe { GetLastError() };
+            for registered in hooks {
+                unsafe { UnhookWindowsHookEx(registered) };
+            }
+            let message = crate::diag::hook_failed_line(
+                hook_name,
+                &format!("SetWindowsHookExW error {error}"),
+            );
+            eprintln!("{message}");
+            log.log("ERROR", &message);
+            HOOK_STATE.with(|state| *state.borrow_mut() = None);
+            let _ = result.send(Err(format!(
+                "SetWindowsHookExW({hook_name}) failed on thread {thread_id} (error {error})"
+            )));
+            return;
+        }
+        hooks.push(hook);
     }
-    let installed =
-        crate::diag::hook_installed_line(&binding_name(xbutton, expected_vk), thread_id);
-    eprintln!("{installed}");
-    log.log("INFO", &installed);
+    for binding in bindings.iter().flatten() {
+        let installed = crate::diag::hook_installed_line(&binding.canonical(), thread_id);
+        eprintln!("{installed}");
+        log.log("INFO", &installed);
+    }
 
     // Create this thread's message queue *before* announcing readiness: a
     // `PostThreadMessageW` from `stop()` must not be able to race the first
@@ -334,7 +314,9 @@ fn hook_thread(
     let probe_result = unsafe { PeekMessageW(&mut probe, HWND::default(), 0, 0, PM_NOREMOVE) };
     if probe_result == -1 {
         let error = unsafe { GetLastError() };
-        unsafe { UnhookWindowsHookEx(hook) };
+        for hook in hooks {
+            unsafe { UnhookWindowsHookEx(hook) };
+        }
         HOOK_STATE.with(|state| *state.borrow_mut() = None);
         let _ = result.send(Err(format!(
             "PeekMessageW(PM_NOREMOVE) failed creating the hook queue on thread {thread_id} (error {error})"
@@ -385,7 +367,9 @@ fn hook_thread(
         }
     }
 
-    unsafe { UnhookWindowsHookEx(hook) };
+    for hook in hooks {
+        unsafe { UnhookWindowsHookEx(hook) };
+    }
     HOOK_STATE.with(|state| *state.borrow_mut() = None);
 }
 
@@ -420,8 +404,21 @@ impl MouseHook {
         binding: &DictationBinding,
         log: &ld_core::debug_log::DebugLog,
     ) -> Result<(Self, Receiver<HotkeyEvent>, SyncSender<HotkeyEvent>), String> {
-        let xbutton = binding.xbutton_code().unwrap_or(0);
-        let expected_vk = binding.vk_code().unwrap_or(0);
+        Self::start_bindings(binding, None, log)
+    }
+
+    /// Listen for dictation and the optional hold-to-talk template key on
+    /// the same hook thread. The returned sender remains available to debug
+    /// controls for the lifetime of this registration.
+    pub fn start_bindings(
+        dictation: &DictationBinding,
+        template: Option<&DictationBinding>,
+        log: &ld_core::debug_log::DebugLog,
+    ) -> Result<(Self, Receiver<HotkeyEvent>, SyncSender<HotkeyEvent>), String> {
+        if template == Some(dictation) {
+            return Err("模板快捷键不能与听写键相同。".into());
+        }
+        let bindings = [Some(*dictation), template.copied()];
         let (tx, rx) = mpsc::sync_channel::<HotkeyEvent>(QUEUE_CAPACITY);
         // Extra handle for the Debug control pipe so CLI triggers ride the
         // same event channel as the physical hook.
@@ -448,9 +445,8 @@ impl MouseHook {
                     result_tx,
                     thread_failure,
                     shutdown_for_thread,
-                    xbutton,
-                    expected_vk,
-                    log.clone(),
+                    bindings,
+                    log,
                 )
             })
             .map_err(|error| {

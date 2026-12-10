@@ -36,7 +36,6 @@ use std::path::Path;
 use serde_json::Value as JsonValue;
 use toml_edit::{DocumentMut, Item, Value as TomlValue};
 use unicode_general_category::{get_general_category, GeneralCategory};
-use unicode_normalization::UnicodeNormalization;
 
 use crate::lexicon_store::{LexiconDb, StoreError};
 
@@ -402,21 +401,10 @@ where
         let pairs = validate_mapping_toml(item, "snippets")?;
         let mut seen: HashSet<String> = HashSet::new();
         for (key, text) in pairs {
-            let trigger: String = key
-                .nfkc()
-                .collect::<String>()
-                .to_lowercase()
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .collect();
+            let trigger = crate::voice_settings::normalize_trigger(&key);
             if trigger.is_empty()
                 || !seen.insert(trigger.clone())
-                || text.chars().any(|c| {
-                    matches!(
-                        get_general_category(c),
-                        GeneralCategory::Control | GeneralCategory::Surrogate
-                    ) && c != '\n'
-                })
+                || !crate::voice_settings::valid_template_body(&text)
             {
                 return Err(store_error(
                     "Snippet triggers must be unique and contents may contain only text and line breaks",
@@ -473,7 +461,7 @@ fn validate_terms_toml(item: &Item, key: &str) -> Result<Vec<String>, StoreError
 }
 
 fn validate_mapping_toml(item: &Item, key: &str) -> Result<Vec<(String, String)>, StoreError> {
-    let Item::Table(table) = item else {
+    let Some(table) = item.as_table_like() else {
         return Err(store_error(&format!(
             "'{key}' must map nonempty strings to nonempty strings"
         )));
@@ -617,21 +605,10 @@ where
         let pairs = validate_mapping_json(v, "snippets")?;
         let mut seen: HashSet<String> = HashSet::new();
         for (key, text) in pairs {
-            let trigger: String = key
-                .nfkc()
-                .collect::<String>()
-                .to_lowercase()
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .collect();
+            let trigger = crate::voice_settings::normalize_trigger(&key);
             if trigger.is_empty()
                 || !seen.insert(trigger)
-                || text.chars().any(|c| {
-                    matches!(
-                        get_general_category(c),
-                        GeneralCategory::Control | GeneralCategory::Surrogate
-                    ) && c != '\n'
-                })
+                || !crate::voice_settings::valid_template_body(&text)
             {
                 return Err(store_error(
                     "Snippet triggers must be unique and contents may contain only text and line breaks",
@@ -719,7 +696,7 @@ pub(crate) fn replace_settings(path: &Path, text: &str) -> Result<(), StoreError
     Ok(())
 }
 
-fn json_to_toml_item(value: &JsonValue) -> Result<Item, StoreError> {
+pub(crate) fn json_to_toml_item(value: &JsonValue) -> Result<Item, StoreError> {
     match value {
         JsonValue::String(s) => Ok(Item::Value(TomlValue::from(s.as_str()))),
         JsonValue::Bool(b) => Ok(Item::Value(TomlValue::from(*b))),

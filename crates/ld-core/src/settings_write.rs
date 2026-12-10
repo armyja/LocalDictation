@@ -84,38 +84,8 @@ pub fn save_boolean_setting(path: &Path, key: &str, value: bool) -> Result<(), S
 /// atomic replace as [`save_boolean_setting`] so comments and other keys
 /// survive.
 pub fn save_hotkey_setting(path: &Path, key: &str) -> Result<(), StoreError> {
-    let canonical = DictationBinding::parse(key)
-        .map_err(|error| store_error(&error))?
-        .canonical();
-    initialize_settings(path)?;
-    if uses_json(path) {
-        let text = crate::config_migration::read_text_utf8_sig(path)?;
-        let mut document: JsonValue = serde_json::from_str(&text)
-            .map_err(|e| store_error(&format!("配置文件解析失败：{e}")))?;
-        let obj = document
-            .as_object_mut()
-            .ok_or_else(|| store_error("配置文件必须包含键值设置"))?;
-        obj.insert("hotkey".to_string(), JsonValue::String(canonical));
-        let mut text = serde_json::to_string_pretty(&document)
-            .map_err(|e| store_error(&format!("配置序列化失败：{e}")))?;
-        text.push('\n');
-        replace_settings(path, &text)?;
-        return Ok(());
-    }
-    let text = crate::config_migration::read_text_utf8_sig(path)?;
-    let mut document: DocumentMut = text
-        .parse()
-        .map_err(|e| store_error(&format!("配置文件解析失败：{e}")))?;
-    match document.get_mut("hotkey") {
-        Some(item) => {
-            *item = Item::Value(TomlValue::from(canonical));
-        }
-        None => {
-            document.insert("hotkey", Item::Value(TomlValue::from(canonical)));
-        }
-    }
-    replace_settings(path, &document.to_string())?;
-    Ok(())
+    let binding = DictationBinding::parse(key).map_err(|error| store_error(&error))?;
+    crate::voice_settings::save_dictation_hotkey(path, binding)
 }
 
 /// Personal learning is opt-in when the setting is absent.

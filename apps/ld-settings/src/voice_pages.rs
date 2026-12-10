@@ -1,0 +1,582 @@
+use std::path::Path;
+use std::time::Duration;
+
+use cpui::Ui;
+use ld_core::hotkey_binding::DictationBinding;
+use ld_core::voice_settings::{
+    read_voice_settings, save_dictation_mode, save_indicator_opacity, save_snippet_hotkey,
+    save_toggle_silence, save_voice_template, DictationMode, VoiceSettings,
+};
+use ld_core::{save_boolean_setting, StoreError};
+
+use crate::{Page, SettingsApp};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindingTarget {
+    Dictation,
+    Template,
+}
+
+impl BindingTarget {
+    fn page(self) -> Page {
+        match self {
+            Self::Dictation => Page::DictationKeys,
+            Self::Template => Page::VoiceTemplates,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TemplateDraft {
+    previous: Option<String>,
+    trigger: String,
+    body: String,
+}
+
+pub(super) struct VoicePages {
+    settings: VoiceSettings,
+    status: String,
+    snippet_binding_input: String,
+    silence_ms: u32,
+    opacity_percent: u32,
+    template: Option<TemplateDraft>,
+    detection: Option<(BindingTarget, detect::Capture)>,
+}
+
+impl VoicePages {
+    pub(super) fn load(path: &Path) -> Self {
+        let (settings, status) = match read_voice_settings(path) {
+            Ok(settings) => (settings, String::new()),
+            Err(error) => (VoiceSettings::default(), format!("读取设置失败：{error}")),
+        };
+        Self {
+            snippet_binding_input: settings
+                .snippet_hotkey
+                .map(|binding| binding.canonical())
+                .unwrap_or_default(),
+            silence_ms: settings.toggle_silence_ms,
+            opacity_percent: (settings.recording_indicator_opacity * 100.0).round() as u32,
+            settings,
+            status,
+            template: None,
+            detection: None,
+        }
+    }
+}
+
+impl SettingsApp {
+    pub(super) fn reload_voice(&mut self) {
+        if let Some(path) = self.settings_path.as_deref() {
+            match read_voice_settings(path) {
+                Ok(settings) => self.voice.settings = settings,
+                Err(error) => self.voice.status = format!("读取设置失败：{error}"),
+            }
+        }
+    }
+
+    fn save_voice_option(
+        &mut self,
+        success: &str,
+        save: impl FnOnce(&Path) -> Result<(), StoreError>,
+    ) -> bool {
+        let result = match self.settings_path.as_deref() {
+            Some(path) => save(path),
+            None => {
+                self.voice.status = "没有设置文件路径。".into();
+                return false;
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.voice.status = success.into();
+                self.reload_voice();
+                true
+            }
+            Err(error) => {
+                self.voice.status = format!("保存失败：{error}");
+                false
+            }
+        }
+    }
+
+    pub(super) fn poll_binding_detection(&mut self, ui: &mut Ui<'_>) {
+        let Some((target, capture)) = self.voice.detection.as_mut() else {
+            return;
+        };
+        if self.page != target.page() || ui.key_pressed(cpui::Key::Escape) {
+            self.voice.detection = None;
+            self.voice.status.clear();
+            return;
+        }
+        match capture.poll() {
+            Ok(Some(binding)) => {
+                let field = match target {
+                    BindingTarget::Dictation => &mut self.general.binding_input,
+                    BindingTarget::Template => &mut self.voice.snippet_binding_input,
+                };
+                *field = binding.canonical();
+                self.voice.detection = None;
+                self.voice.status = "已识别按键，可以保存。".into();
+            }
+            Ok(None) => ui.request_repaint_after(Duration::from_millis(10)),
+            Err(error) => {
+                self.voice.detection = None;
+                self.voice.status = error.into();
+            }
+        }
+    }
+
+    fn binding_detect_button(&mut self, ui: &mut Ui<'_>, target: BindingTarget) {
+        if self.voice.detection.is_some() {
+            if ui.button("取消按键识别").clicked() {
+                self.voice.detection = None;
+                self.voice.status.clear();
+            }
+        } else if ui.button("按键识别").clicked() {
+            match detect::Capture::start() {
+                Ok(capture) => {
+                    self.voice.detection = Some((target, capture));
+                    self.voice.status = "请按下并松开鼠标侧键、F1–F12 或右 Ctrl。".into();
+                    ui.request_repaint();
+                }
+                Err(error) => self.voice.status = error.into(),
+            }
+        }
+    }
+
+    pub(super) fn dictation_keys_page(&mut self, ui: &mut Ui<'_>) {
+        ui.scroll().fill().children(|ui| {
+            ui.column().p(16).gap(12).children(|ui| {
+                ui.heading("听写键");
+                ui.card().children(|ui| {
+                    ui.column().gap(8).children(|ui| {
+                        ui.heading("快捷键").text_size(17);
+                        ui.text(format_args!("当前按键 · {}", self.general.current));
+                        ui.text_input(&mut self.general.binding_input)
+                            .w_fill()
+                            .placeholder("例如 MOUSE5、F9 或 right ctrl");
+                        ui.row().flex_wrap().gap(8).children(|ui| {
+                            self.binding_detect_button(ui, BindingTarget::Dictation);
+                            if ui
+                                .button("保存听写键")
+                                .primary()
+                                .disabled(self.voice.detection.is_some())
+                                .clicked()
+                            {
+                                self.save_hotkey();
+                                self.voice.status = self.general.status.clone();
+                            }
+                        });
+                        ui.text("支持鼠标侧键、F1–F12 和右 Ctrl。").text_sm();
+                        if self.voice.detection.is_some() {
+                            ui.text("请按下并松开要绑定的按键。").text_sm();
+                        }
+                        if !self.general.status.is_empty() && self.voice.status.is_empty() {
+                            ui.text(&self.general.status).text_sm();
+                        }
+                    });
+                });
+
+                ui.card().children(|ui| {
+                    ui.column().gap(8).children(|ui| {
+                        ui.heading("录音方式").text_size(17);
+                        let mut mode = self.voice.settings.mode;
+                        ui.radio(&mut mode, DictationMode::Hold, "按住说话，松开定稿");
+                        ui.radio(&mut mode, DictationMode::Toggle, "按一次开始，再按一次定稿");
+                        if mode != self.voice.settings.mode {
+                            self.save_voice_option("录音方式已保存。", |path| {
+                                save_dictation_mode(path, mode)
+                            });
+                        }
+                        let toggle = self.voice.settings.mode == DictationMode::Toggle;
+                        let mut auto_stop = self.voice.settings.toggle_silence_auto_stop;
+                        ui.checkbox(&mut auto_stop, "静音后自动结束")
+                            .disabled(!toggle);
+                        ui.text("开关模式下，检测到说话后开始计算连续静音。")
+                            .text_sm();
+                        ui.text("静音时长（毫秒）");
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.number_input(&mut self.voice.silence_ms, 800..=10_000)
+                                .step(100)
+                                .disabled(!toggle);
+                            let save = ui.button("保存时长").disabled(!toggle).clicked();
+                            if save || auto_stop != self.voice.settings.toggle_silence_auto_stop {
+                                let ms = self.voice.silence_ms;
+                                self.save_voice_option("静音设置已保存。", |path| {
+                                    save_toggle_silence(path, auto_stop, ms)
+                                });
+                            }
+                        });
+                    });
+                });
+
+                ui.card().children(|ui| {
+                    ui.column().gap(8).children(|ui| {
+                        ui.heading("录音提示").text_size(17);
+                        let mut enabled = self.voice.settings.recording_indicator;
+                        ui.checkbox(&mut enabled, "录音时在鼠标旁显示动态图标");
+                        if enabled != self.voice.settings.recording_indicator {
+                            self.save_voice_option("录音图标设置已保存。", |path| {
+                                save_boolean_setting(path, "recording_indicator", enabled)
+                            });
+                        }
+                        ui.text(format_args!(
+                            "图标不透明度 · {}%",
+                            self.voice.opacity_percent
+                        ));
+                        ui.slider(&mut self.voice.opacity_percent, 30..=100).step(5);
+                        if ui.button("保存不透明度").clicked() {
+                            let opacity = f64::from(self.voice.opacity_percent) / 100.0;
+                            self.save_voice_option("图标不透明度已保存。", |path| {
+                                save_indicator_opacity(path, opacity)
+                            });
+                        }
+                    });
+                });
+
+                ui.card().children(|ui| {
+                    ui.column().gap(8).children(|ui| {
+                        ui.heading("文字格式").text_size(17);
+                        let mut join = self.voice.settings.join_spaced_uppercase;
+                        ui.checkbox(&mut join, "合并分隔的大写字母（X Y Z → XYZ）");
+                        if join != self.voice.settings.join_spaced_uppercase {
+                            self.save_voice_option("文字格式已保存。", |path| {
+                                save_boolean_setting(path, "join_spaced_uppercase", join)
+                            });
+                        }
+                    });
+                });
+                if !self.voice.status.is_empty() {
+                    ui.text(&self.voice.status);
+                }
+            });
+        });
+    }
+
+    fn save_template_binding(&mut self, clear: bool) {
+        let binding = if clear {
+            None
+        } else {
+            match DictationBinding::parse(&self.voice.snippet_binding_input) {
+                Ok(binding) => Some(binding),
+                Err(error) => {
+                    self.voice.status = error;
+                    return;
+                }
+            }
+        };
+        let message = if clear {
+            "模板快捷键已关闭。"
+        } else {
+            "模板快捷键已保存。"
+        };
+        if self.save_voice_option(message, |path| save_snippet_hotkey(path, binding)) {
+            self.voice.snippet_binding_input =
+                binding.map(|key| key.canonical()).unwrap_or_default();
+        }
+    }
+
+    pub(super) fn voice_templates_page(&mut self, ui: &mut Ui<'_>) {
+        if self.voice.template.is_some() {
+            self.template_editor(ui);
+            return;
+        }
+
+        ui.scroll().fill().children(|ui| {
+            ui.column().p(16).gap(12).children(|ui| {
+                ui.heading("语音模板");
+                ui.text("按住模板快捷键说出口令，松开后插入对应文本。");
+                ui.card().children(|ui| {
+                    ui.column().gap(8).children(|ui| {
+                        ui.heading("模板快捷键").text_size(17);
+                        let binding = self
+                            .voice
+                            .settings
+                            .snippet_hotkey
+                            .map(|key| key.canonical());
+                        ui.text(format_args!(
+                            "当前按键 · {}",
+                            binding.as_deref().unwrap_or("未设置")
+                        ));
+                        ui.text_input(&mut self.voice.snippet_binding_input)
+                            .w_fill()
+                            .placeholder("例如 MOUSE4、F10 或 right ctrl");
+                        ui.row().flex_wrap().gap(8).children(|ui| {
+                            self.binding_detect_button(ui, BindingTarget::Template);
+                            let detecting = self.voice.detection.is_some();
+                            if ui
+                                .button("保存")
+                                .disabled(
+                                    detecting || self.voice.snippet_binding_input.trim().is_empty(),
+                                )
+                                .clicked()
+                            {
+                                self.save_template_binding(false);
+                            }
+                            if ui
+                                .button("关闭快捷键")
+                                .disabled(detecting || binding.is_none())
+                                .clicked()
+                            {
+                                self.save_template_binding(true);
+                            }
+                        });
+                    });
+                });
+                if !self.voice.status.is_empty() {
+                    ui.text(&self.voice.status);
+                }
+                ui.row()
+                    .w_fill()
+                    .gap(8)
+                    .items_center()
+                    .justify_between()
+                    .children(|ui| {
+                        ui.heading("模板列表").text_size(17);
+                        if ui.button("新建模板").primary().clicked() {
+                            self.voice.template = Some(TemplateDraft::default());
+                            self.voice.status.clear();
+                        }
+                    });
+                if self.voice.settings.snippets.is_empty() {
+                    ui.text("还没有模板。");
+                }
+                let mut edit = None;
+                let mut remove = None;
+                for (trigger, body) in &self.voice.settings.snippets {
+                    ui.key(trigger, |ui| {
+                        ui.card().children(|ui| {
+                            ui.column().gap(6).children(|ui| {
+                                ui.text(trigger);
+                                ui.text(body.lines().next().unwrap_or(body))
+                                    .w_fill()
+                                    .truncate()
+                                    .text_sm();
+                                ui.row().flex_wrap().gap(8).children(|ui| {
+                                    if ui.button("编辑").clicked() {
+                                        edit = Some(TemplateDraft {
+                                            previous: Some(trigger.clone()),
+                                            trigger: trigger.clone(),
+                                            body: body.clone(),
+                                        });
+                                    }
+                                    if ui.button("删除").clicked() {
+                                        remove = Some(trigger.clone());
+                                    }
+                                });
+                            });
+                        });
+                    });
+                }
+                if let Some(draft) = edit {
+                    self.voice.detection = None;
+                    self.voice.template = Some(draft);
+                    self.voice.status.clear();
+                }
+                if let Some(trigger) = remove {
+                    self.save_voice_option("模板已删除。", |path| {
+                        save_voice_template(path, None, &trigger, "")
+                    });
+                }
+            });
+        });
+    }
+
+    fn template_editor(&mut self, ui: &mut Ui<'_>) {
+        let mut save = false;
+        let mut cancel = false;
+        let Some(draft) = self.voice.template.as_mut() else {
+            return;
+        };
+        ui.column().fill().p(16).gap(10).children(|ui| {
+            ui.heading(if draft.previous.is_some() {
+                "编辑语音模板"
+            } else {
+                "新建语音模板"
+            });
+            ui.scroll().fill().children(|ui| {
+                ui.column().gap(8).children(|ui| {
+                    ui.text("口令");
+                    ui.text_input(&mut draft.trigger)
+                        .w_fill()
+                        .placeholder("例如：插入日报模板");
+                    ui.text("展开内容");
+                    ui.textarea(&mut draft.body)
+                        .w_fill()
+                        .multiline(7)
+                        .placeholder("可包含多行文字");
+                    if !self.voice.status.is_empty() {
+                        ui.text(&self.voice.status);
+                    }
+                });
+            });
+            ui.row().flex_wrap().gap(8).children(|ui| {
+                let delete = draft.previous.is_some() && draft.body.trim().is_empty();
+                save = ui
+                    .button(if delete {
+                        "删除此模板"
+                    } else {
+                        "保存语音模板"
+                    })
+                    .primary()
+                    .disabled(
+                        draft.trigger.trim().is_empty() || !delete && draft.body.trim().is_empty(),
+                    )
+                    .clicked();
+                cancel = ui.button("取消").clicked();
+            });
+        });
+        if save {
+            let draft = self.voice.template.take().expect("template editor is open");
+            let body = if draft.body.trim().is_empty() {
+                ""
+            } else {
+                &draft.body
+            };
+            let message = if body.is_empty() {
+                "语音模板已删除。"
+            } else {
+                "语音模板已保存。"
+            };
+            if !self.save_voice_option(message, |path| {
+                save_voice_template(path, draft.previous.as_deref(), &draft.trigger, body)
+            }) {
+                self.voice.template = Some(draft);
+            }
+        } else if cancel {
+            self.voice.template = None;
+            self.voice.status.clear();
+        }
+    }
+}
+
+#[cfg(windows)]
+mod detect {
+    use std::ffi::c_void;
+    use std::iter::once;
+
+    use super::DictationBinding;
+
+    type Hwnd = isize;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> Hwnd;
+        fn GetWindowThreadProcessId(window: Hwnd, process: *mut u32) -> u32;
+        fn GetAsyncKeyState(key: i32) -> i16;
+        fn SetPropW(window: Hwnd, property: *const u16, data: *mut c_void) -> i32;
+        fn RemovePropW(window: Hwnd, property: *const u16) -> *mut c_void;
+    }
+
+    const KEYS: [DictationBinding; 15] = [
+        DictationBinding::Mouse4,
+        DictationBinding::Mouse5,
+        DictationBinding::RightCtrl,
+        DictationBinding::FunctionKey(1),
+        DictationBinding::FunctionKey(2),
+        DictationBinding::FunctionKey(3),
+        DictationBinding::FunctionKey(4),
+        DictationBinding::FunctionKey(5),
+        DictationBinding::FunctionKey(6),
+        DictationBinding::FunctionKey(7),
+        DictationBinding::FunctionKey(8),
+        DictationBinding::FunctionKey(9),
+        DictationBinding::FunctionKey(10),
+        DictationBinding::FunctionKey(11),
+        DictationBinding::FunctionKey(12),
+    ];
+
+    fn key_mask() -> u16 {
+        KEYS.iter().enumerate().fold(0, |mask, (index, binding)| {
+            let vk = match binding {
+                DictationBinding::Mouse4 => 0x05,
+                DictationBinding::Mouse5 => 0x06,
+                binding => binding.vk_code().expect("keyboard binding") as i32,
+            };
+            mask | (u16::from(unsafe { GetAsyncKeyState(vk) } < 0) << index)
+        })
+    }
+
+    pub(super) struct Capture {
+        window: Hwnd,
+        property: Vec<u16>,
+        previous_mask: u16,
+        selected: Option<usize>,
+    }
+
+    impl Capture {
+        pub(super) fn start() -> Result<Self, &'static str> {
+            let window = unsafe { GetForegroundWindow() };
+            let mut process = 0;
+            if window == 0
+                || unsafe { GetWindowThreadProcessId(window, &mut process) } == 0
+                || process != std::process::id()
+            {
+                return Err("请先切回设置窗口，再识别按键。");
+            }
+            let property: Vec<u16> = "LocalDictation.HotkeyDetection"
+                .encode_utf16()
+                .chain(once(0))
+                .collect();
+            // Keep the runtime hook from consuming supported input during capture.
+            let marked = unsafe {
+                SetPropW(
+                    window,
+                    property.as_ptr(),
+                    std::ptr::dangling_mut::<c_void>(),
+                )
+            };
+            if marked == 0 {
+                return Err("无法启动按键识别。");
+            }
+            Ok(Self {
+                window,
+                property,
+                previous_mask: key_mask(),
+                selected: None,
+            })
+        }
+
+        pub(super) fn poll(&mut self) -> Result<Option<DictationBinding>, &'static str> {
+            if unsafe { GetForegroundWindow() } != self.window {
+                return Err("设置窗口已失去焦点，按键识别已取消。");
+            }
+            let mask = key_mask();
+            if let Some(index) = self.selected {
+                if mask & (1 << index) == 0 {
+                    return Ok(Some(KEYS[index]));
+                }
+            } else {
+                let pressed = mask & !self.previous_mask;
+                if pressed != 0 {
+                    self.selected = Some(pressed.trailing_zeros() as usize);
+                }
+            }
+            self.previous_mask = mask;
+            Ok(None)
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            unsafe { RemovePropW(self.window, self.property.as_ptr()) };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod detect {
+    use super::DictationBinding;
+
+    pub(super) struct Capture;
+
+    impl Capture {
+        pub(super) fn start() -> Result<Self, &'static str> {
+            Err("当前平台请直接输入快捷键。")
+        }
+
+        pub(super) fn poll(&mut self) -> Result<Option<DictationBinding>, &'static str> {
+            Ok(None)
+        }
+    }
+}

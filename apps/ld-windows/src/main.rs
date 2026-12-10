@@ -6,6 +6,8 @@ mod input;
 #[cfg(windows)]
 mod recording_indicator;
 #[cfg(windows)]
+mod silence_stop;
+#[cfg(windows)]
 mod uia_metadata;
 #[cfg(windows)]
 mod win32;
@@ -35,11 +37,11 @@ pub(crate) mod app {
 
     use crate::audio::{self, CapturePacket, MonoResampler, Router};
     use crate::input::EditTarget;
+    use crate::silence_stop::SilenceAutoStop;
     #[cfg(windows)]
     use crate::uia_metadata;
     use crate::win32::{self, NativeWindow};
-    use ld_core::hotkey_binding::DictationBinding;
-    use ld_core::read_hotkey_binding;
+    use ld_core::voice_settings::{read_voice_settings, DictationMode, VoiceSettings};
     use ld_windows::mouse_hook::MouseHook;
     use ld_windows::stop_notice::StopNoticeGate;
 
@@ -70,8 +72,10 @@ pub(crate) mod app {
         Finalized {
             session_id: u64,
             text: String,
-            #[cfg(test)]
             raw_text: String,
+        },
+        SilenceReached {
+            session_id: u64,
         },
         #[cfg(test)]
         OpenedSession {
@@ -92,6 +96,8 @@ pub(crate) mod app {
             channels: usize,
             context: String,
             process_name: String,
+            template: bool,
+            silence_ms: Option<u32>,
         },
         FinalAccepted {
             session_id: u64,
@@ -117,6 +123,7 @@ pub(crate) mod app {
         session_id: u64,
         target: EditTarget,
         live_output: bool,
+        template: bool,
         recording_indicator: Option<crate::recording_indicator::RecordingIndicator>,
         finalizing: bool,
         preview: StablePreview,
@@ -252,6 +259,8 @@ pub(crate) mod app {
         resampler: MonoResampler,
         channels: usize,
         pending: Vec<i16>,
+        template: bool,
+        silence: Option<SilenceAutoStop>,
         finalizing: bool,
         process_name: String,
         /// Packets consumed by the decoder, for bounded progress logging.
@@ -462,18 +471,20 @@ pub(crate) mod app {
         // unreadable or invalid `hotkey` value surfaces as a bubble and falls
         // back to the MOUSE5 default rather than blocking startup.
         let settings_path = runtime_settings_path();
-        let mut current_binding = match read_hotkey_binding(&settings_path) {
-            Ok(binding) => binding,
-            Err(error) => {
-                window.notify("听写键配置错误", &error);
-                DictationBinding::default()
-            }
-        };
+        let mut voice_settings = read_voice_settings(&settings_path).unwrap_or_else(|error| {
+            window.notify("听写键配置错误", &error.to_string());
+            VoiceSettings::default()
+        });
         let mut settings_mtime = std::fs::metadata(&settings_path)
             .ok()
             .and_then(|meta| meta.modified().ok());
-        let (mut mouse_hook, mut hotkey_events, control_tx) =
-            DEBUG_LOG.with(|log| MouseHook::start_with(&current_binding, log))?;
+        let (mut mouse_hook, mut hotkey_events, control_tx) = DEBUG_LOG.with(|log| {
+            MouseHook::start_bindings(
+                &voice_settings.hotkey,
+                voice_settings.snippet_hotkey.as_ref(),
+                log,
+            )
+        })?;
         // Debug-only control pipe: the resident instance owns the named pipe
         // and a pid lock file so one-shot CLI clients can find exactly one
         // instance. Release builds keep the sender unused.
@@ -497,8 +508,8 @@ pub(crate) mod app {
         let _control_tx = control_tx;
         note(&ld_windows::diag::startup_line(
             &settings_path.to_string_lossy(),
-            &current_binding.canonical(),
-            if current_binding.is_mouse() {
+            &voice_settings.hotkey.canonical(),
+            if voice_settings.hotkey.is_mouse() {
                 "WH_MOUSE_LL"
             } else {
                 "WH_KEYBOARD_LL"
@@ -522,6 +533,7 @@ pub(crate) mod app {
         let mut settings_launcher: Option<mpsc::SyncSender<()>> = None;
         let mut settings_launch_gate = SettingsLaunchGate::default();
         let mut notice_gate = StopNoticeGate::default();
+        let mut silence_finish = None;
         let mut quit = false;
         let mut loop_error = None;
 
@@ -543,14 +555,20 @@ pub(crate) mod app {
                     &worker_sender,
                     Some(&mut window),
                     &mut notice_gate,
-                    current_binding,
-                    &format!("{} 监听已停止；请重新启动应用", current_binding.canonical()),
+                    &voice_settings,
+                    &format!(
+                        "{} 监听已停止；请重新启动应用",
+                        voice_settings.hotkey.canonical()
+                    ),
                 );
                 window.set_status(
-                    &format!("{} 监听已停止", current_binding.canonical()),
+                    &format!("{} 监听已停止", voice_settings.hotkey.canonical()),
                     false,
                 );
-                window.notify(&format!("{} 监听错误", current_binding.canonical()), &error);
+                window.notify(
+                    &format!("{} 监听错误", voice_settings.hotkey.canonical()),
+                    &error,
+                );
                 ready = false;
             }
             while let Ok(event) = ui_receiver.try_recv() {
@@ -567,10 +585,10 @@ pub(crate) mod app {
                         // Idle-only settings reload: never interrupt a live
                         // session with a hook restart.
                         if session.is_none() {
-                            reload_hotkey_binding_if_changed(
+                            reload_voice_settings_if_changed(
                                 &settings_path,
                                 &mut settings_mtime,
-                                &mut current_binding,
+                                &mut voice_settings,
                                 &mut mouse_hook,
                                 &mut hotkey_events,
                                 &control_senders,
@@ -590,7 +608,7 @@ pub(crate) mod app {
                                 &worker_sender,
                                 Some(&mut window),
                                 &mut notice_gate,
-                                current_binding,
+                                &voice_settings,
                                 &message,
                             );
                         } else if let Some(result) = session.as_mut().map(|live| {
@@ -610,7 +628,7 @@ pub(crate) mod app {
                                     &worker_sender,
                                     Some(&mut window),
                                     &mut notice_gate,
-                                    current_binding,
+                                    &voice_settings,
                                     &error,
                                 );
                             }
@@ -623,7 +641,7 @@ pub(crate) mod app {
                         &worker_sender,
                         Some(&mut window),
                         &mut notice_gate,
-                        current_binding,
+                        &voice_settings,
                         "听写已取消；已输入的预览文字保留",
                     ),
                     UiEvent::Exit => {
@@ -634,7 +652,7 @@ pub(crate) mod app {
                             &worker_sender,
                             Some(&mut window),
                             &mut notice_gate,
-                            current_binding,
+                            &voice_settings,
                             "",
                         );
                         quit = true;
@@ -648,7 +666,7 @@ pub(crate) mod app {
                             &worker_sender,
                             Some(&mut window),
                             &mut notice_gate,
-                            current_binding,
+                            &voice_settings,
                             "",
                         );
                         match win32::run_as_administrator() {
@@ -703,10 +721,7 @@ pub(crate) mod app {
                         WorkerEvent::Ready => {
                             ready = true;
                             note("diag ready true");
-                            window.set_status(
-                                &format!("待命 · 按住 {} 说话", current_binding.canonical()),
-                                false,
-                            );
+                            window.set_status(&ready_status(&voice_settings), false);
                         }
                         WorkerEvent::StartupFailed(error) => {
                             ready = false;
@@ -735,18 +750,44 @@ pub(crate) mod app {
                                     &worker_sender,
                                     Some(&mut window),
                                     &mut notice_gate,
-                                    current_binding,
+                                    &voice_settings,
                                     &error,
                                 );
                             }
                         }
+                        WorkerEvent::SilenceReached { session_id } => {
+                            silence_finish = Some(HotkeyEvent::FinishRecording { session_id });
+                        }
                         WorkerEvent::Finalized {
-                            session_id, text, ..
+                            session_id,
+                            text,
+                            raw_text,
                         } => {
                             let matches_current = session.as_ref().is_some_and(|live| {
                                 live.session_id == session_id && live.finalizing
                             });
                             if matches_current {
+                                if session.as_ref().is_some_and(|live| live.template) {
+                                    let result =
+                                        voice_settings.match_template(&raw_text).map(|body| {
+                                            session
+                                                .as_mut()
+                                                .expect("session checked above")
+                                                .target
+                                                .insert_template(session_id, body)
+                                        });
+                                    machine.handle(HotkeyEvent::Finalized { session_id });
+                                    session = None;
+                                    match result {
+                                        Some(Ok(())) => window.set_status("已插入模板", false),
+                                        None => window.set_status("没匹配到模板口令", false),
+                                        Some(Err(error)) => {
+                                            window.set_status("未能插入语音模板", false);
+                                            window.notify("未能插入语音模板", &error);
+                                        }
+                                    }
+                                    continue;
+                                }
                                 let result = offer_preview(
                                     session.as_mut().expect("session checked above"),
                                     &text,
@@ -760,7 +801,7 @@ pub(crate) mod app {
                                         &worker_sender,
                                         Some(&mut window),
                                         &mut notice_gate,
-                                        current_binding,
+                                        &voice_settings,
                                         &error,
                                     );
                                 } else {
@@ -820,13 +861,7 @@ pub(crate) mod app {
                                     machine.handle(HotkeyEvent::Finalized { session_id });
                                     note(&format!("diag session end {session_id}"));
                                     session = None;
-                                    window.set_status(
-                                        &format!(
-                                            "待命 · 按住 {} 说话",
-                                            current_binding.canonical()
-                                        ),
-                                        false,
-                                    );
+                                    window.set_status(&ready_status(&voice_settings), false);
                                 }
                             }
                         }
@@ -866,7 +901,7 @@ pub(crate) mod app {
                                     &worker_sender,
                                     Some(&mut window),
                                     &mut notice_gate,
-                                    current_binding,
+                                    &voice_settings,
                                     &detailed,
                                 );
                             }
@@ -879,7 +914,10 @@ pub(crate) mod app {
             // owned outside this per-round iteration (see declaration by
             // `session` above) so fixture registrations survive across
             // pump batches.
-            while let Ok(event) = hotkey_events.try_recv() {
+            while let Some(event) = silence_finish
+                .take()
+                .or_else(|| hotkey_events.try_recv().ok())
+            {
                 note(&format!("diag loop recv {event:?}"));
                 if let HotkeyEvent::CorrFixture(expected_pid, expected_class, expected_focus_id) =
                     &event
@@ -933,7 +971,16 @@ pub(crate) mod app {
                     run_corr_apply_fixture(&mut pending_fixture_apply, &mut window);
                     continue;
                 }
-                let action = machine.handle(event);
+                let template = matches!(&event, HotkeyEvent::TemplateDown);
+                if matches!(&event, HotkeyEvent::TriggerDown | HotkeyEvent::TemplateDown)
+                    && session.is_none()
+                    && win32::foreground_process_name(win32::foreground_window())
+                        .is_ok_and(|name| name.eq_ignore_ascii_case("ld-settings.exe"))
+                {
+                    continue;
+                }
+                let action =
+                    machine.handle_with_mode(event, voice_settings.mode == DictationMode::Toggle);
                 note(&format!("diag machine action {}", action_name(action)));
                 match action {
                     Some(HotkeyAction::Start { session_id }) => {
@@ -947,6 +994,11 @@ pub(crate) mod app {
                             window.notify("暂时无法听写", "模型仍在加载或上一会话尚未结束");
                             continue;
                         }
+                        if template && voice_settings.snippets.is_empty() {
+                            machine.handle(HotkeyEvent::Cancel);
+                            window.set_status("请先在设置中添加语音模板", false);
+                            continue;
+                        }
                         let arm_started = Instant::now();
                         let live_output = ld_core::settings_write::read_boolean_setting(
                             &settings_path,
@@ -958,12 +1010,14 @@ pub(crate) mod app {
                             false
                         });
                         note(&format!("diag live output: enabled={live_output}"));
-                        let early_indicator =
-                            crate::recording_indicator::RecordingIndicator::show(&settings_path)
-                                .unwrap_or_else(|error| {
-                                    note_error(&format!("录音提示打开失败：{error}"));
-                                    None
-                                });
+                        let early_indicator = crate::recording_indicator::RecordingIndicator::show(
+                            voice_settings.recording_indicator,
+                            voice_settings.recording_indicator_opacity,
+                        )
+                        .unwrap_or_else(|error| {
+                            note_error(&format!("录音提示打开失败：{error}"));
+                            None
+                        });
                         let target = EditTarget::open(session_id);
                         note(&format!(
                             "diag arm stage: indicator+target={}ms",
@@ -1033,6 +1087,11 @@ pub(crate) mod app {
                                 channels: format.channels,
                                 context,
                                 process_name,
+                                template,
+                                silence_ms: (!template
+                                    && voice_settings.mode == DictationMode::Toggle
+                                    && voice_settings.toggle_silence_auto_stop)
+                                    .then_some(voice_settings.toggle_silence_ms),
                             })
                             .is_err()
                         {
@@ -1052,16 +1111,19 @@ pub(crate) mod app {
                         session = Some(LiveSession {
                             session_id,
                             target,
-                            live_output,
+                            live_output: live_output && !template,
+                            template,
                             recording_indicator: early_indicator,
                             finalizing: false,
                             preview: StablePreview::new(),
                             started_at: Instant::now(),
                         });
-                        window.set_status(
-                            &format!("正在收听 · {}", current_binding.canonical()),
-                            true,
-                        );
+                        let status = if template {
+                            "正在听取模板口令".to_string()
+                        } else {
+                            format!("正在收听 · {}", voice_settings.hotkey.canonical())
+                        };
+                        window.set_status(&status, true);
                     }
                     Some(HotkeyAction::Finish { session_id }) => {
                         let should_finish = session
@@ -1079,7 +1141,7 @@ pub(crate) mod app {
                                     &worker_sender,
                                     Some(&mut window),
                                     &mut notice_gate,
-                                    current_binding,
+                                    &voice_settings,
                                     &message,
                                 );
                                 continue;
@@ -1101,7 +1163,7 @@ pub(crate) mod app {
                                         &worker_sender,
                                         Some(&mut window),
                                         &mut notice_gate,
-                                        current_binding,
+                                        &voice_settings,
                                         &message,
                                     );
                                 }
@@ -1120,7 +1182,7 @@ pub(crate) mod app {
                                 &worker_sender,
                                 Some(&mut window),
                                 &mut notice_gate,
-                                current_binding,
+                                &voice_settings,
                                 "听写已取消；已输入的预览文字保留",
                             );
                         }
@@ -1138,7 +1200,7 @@ pub(crate) mod app {
             &worker_sender,
             None,
             &mut notice_gate,
-            current_binding,
+            &voice_settings,
             "",
         );
         drop(capture);
@@ -1274,7 +1336,7 @@ pub(crate) mod app {
         worker: &mpsc::Sender<WorkerCommand>,
         mut window: Option<&mut NativeWindow>,
         notice: &mut StopNoticeGate,
-        binding: DictationBinding,
+        settings: &VoiceSettings,
         message: &str,
     ) {
         // The stop bubble must only pop for a stop that actually happened:
@@ -1306,22 +1368,26 @@ pub(crate) mod app {
             }
         }
         if let Some(window) = window.as_mut() {
-            window.set_status(&format!("待命 · 按住 {} 说话", binding.canonical()), false);
+            window.set_status(&ready_status(settings), false);
             if notice.stop(had_session, message) {
                 window.notify("听写已停止", message);
             }
         }
     }
 
-    /// Idle settings reload for the dictation key (Python contract: 「修改在
-    /// 空闲时自动加载」). When `settings.toml` changed since the last check
-    /// and no session is live, re-read the binding and, if it differs from
-    /// the live one, restart the OS hook with it. Read/parse errors surface
-    /// as a bubble; the previous binding stays live either way.
-    fn reload_hotkey_binding_if_changed(
+    fn ready_status(settings: &VoiceSettings) -> String {
+        let key = settings.hotkey.canonical();
+        match settings.mode {
+            DictationMode::Hold => format!("待命 · 按住 {key} 说话"),
+            DictationMode::Toggle => format!("待命 · 按 {key} 开始或停止"),
+        }
+    }
+
+    /// Apply settings between sessions. Hook changes follow the same idle boundary.
+    fn reload_voice_settings_if_changed(
         settings_path: &Path,
         settings_mtime: &mut Option<SystemTime>,
-        current: &mut DictationBinding,
+        current: &mut VoiceSettings,
         hook: &mut MouseHook,
         events: &mut Receiver<HotkeyEvent>,
         control_senders: &Arc<Mutex<Option<SyncSender<HotkeyEvent>>>>,
@@ -1330,34 +1396,53 @@ pub(crate) mod app {
         let mtime = std::fs::metadata(settings_path)
             .ok()
             .and_then(|meta| meta.modified().ok());
-        if mtime.is_none() || mtime == *settings_mtime {
+        if mtime == *settings_mtime {
             return;
         }
         *settings_mtime = mtime;
-        match read_hotkey_binding(settings_path) {
-            Ok(next) if next != *current => {
-                note(&ld_windows::diag::reload_line(
-                    &current.canonical(),
-                    &next.canonical(),
-                ));
-                *current = next;
-                hook.stop();
-                match DEBUG_LOG.with(|log| MouseHook::start_with(&next, log)) {
-                    Ok((restarted, receiver, control)) => {
-                        *hook = restarted;
-                        *events = receiver;
-                        // The control pipe must follow the restarted hook so
-                        // CLI triggers keep riding the live event channel.
-                        if let Ok(mut guard) = control_senders.lock() {
-                            *guard = Some(control);
+        let next = match read_voice_settings(settings_path) {
+            Ok(next) => next,
+            Err(error) => {
+                window.notify("听写键配置错误", &error.to_string());
+                return;
+            }
+        };
+        if next.hotkey != current.hotkey || next.snippet_hotkey != current.snippet_hotkey {
+            hook.stop();
+            let install = |settings: &VoiceSettings| {
+                DEBUG_LOG.with(|log| {
+                    MouseHook::start_bindings(
+                        &settings.hotkey,
+                        settings.snippet_hotkey.as_ref(),
+                        log,
+                    )
+                })
+            };
+            let result = match install(&next) {
+                Ok(result) => (result, true),
+                Err(error) => {
+                    window.notify("听写键切换失败", &error);
+                    match install(current) {
+                        Ok(result) => (result, false),
+                        Err(error) => {
+                            window.notify("无法恢复听写键", &error);
+                            return;
                         }
                     }
-                    Err(error) => window.notify("听写键切换失败", &error),
                 }
+            };
+            let ((new_hook, receiver, control), changed) = result;
+            *hook = new_hook;
+            *events = receiver;
+            if let Ok(mut guard) = control_senders.lock() {
+                *guard = Some(control);
             }
-            Err(error) => window.notify("听写键配置错误", &error),
-            Ok(_) => {}
+            if !changed {
+                return;
+            }
         }
+        *current = next;
+        window.set_status(&ready_status(current), false);
     }
 
     fn offer_preview(
@@ -1690,6 +1775,7 @@ pub(crate) mod app {
         };
         let mut live = LiveSession {
             live_output: false,
+            template: false,
             recording_indicator: None,
             session_id: *corr_counter,
             target,
@@ -2037,17 +2123,25 @@ pub(crate) mod app {
                 }
             };
             let _ = ui.send(UiEvent::Worker(WorkerEvent::Ready));
-            recognizer_loop(engine, profile, command_rx, ui, model_dir_name);
+            recognizer_loop(
+                engine,
+                profile,
+                command_rx,
+                ui,
+                model_dir_name,
+                &settings_path,
+            );
         });
         (commands, thread)
     }
 
     fn recognizer_loop(
         engine: XasrEngine,
-        profile: RuntimeProfile,
+        mut profile: RuntimeProfile,
         commands: Receiver<WorkerCommand>,
         ui: mpsc::Sender<UiEvent>,
         model_dir_name: String,
+        settings_path: &Path,
     ) {
         let mut active: Option<ActiveDecode<'_>> = None;
         let mut deferred_command: Option<WorkerCommand> = None;
@@ -2076,9 +2170,29 @@ pub(crate) mod app {
                         channels,
                         context,
                         process_name,
+                        template,
+                        silence_ms,
                     }) => match MonoResampler::new(input_rate) {
                         Ok(resampler) if channels > 0 => {
-                            let hotwords = profile.session_terms_for_app(&context, &process_name);
+                            if template {
+                                edit_watch = None;
+                            } else {
+                                match load_runtime_profile(settings_path) {
+                                    Ok(next) => profile = next,
+                                    Err(error) => {
+                                        let _ = ui.send(UiEvent::Worker(WorkerEvent::Failed {
+                                            session_id,
+                                            message: error,
+                                        }));
+                                        continue;
+                                    }
+                                }
+                            }
+                            let hotwords = if template {
+                                Vec::new()
+                            } else {
+                                profile.session_terms_for_app(&context, &process_name)
+                            };
                             let dictation = Dictation::new(engine.open(&hotwords));
                             #[cfg(test)]
                             let _ = ui.send(UiEvent::Worker(WorkerEvent::OpenedSession {
@@ -2127,6 +2241,8 @@ pub(crate) mod app {
                                 resampler,
                                 channels,
                                 pending: Vec::with_capacity(CHUNK_SAMPLES * 2),
+                                template,
+                                silence: silence_ms.map(SilenceAutoStop::new),
                                 finalizing: false,
                                 process_name,
                                 consumed: 0,
@@ -2314,16 +2430,14 @@ pub(crate) mod app {
                 let outcome = finish_decode(item, &profile, &rolling_context);
                 match outcome {
                     Ok((raw_text, text)) => {
-                        #[cfg(not(test))]
-                        let _ = &raw_text;
                         if ui
                             .send(UiEvent::Worker(WorkerEvent::Finalized {
                                 session_id,
                                 text,
-                                #[cfg(test)]
                                 raw_text,
                             }))
                             .is_ok()
+                            && !item.template
                         {
                             pending_final_acceptance = Some(session_id);
                         }
@@ -2392,15 +2506,16 @@ pub(crate) mod app {
                     ));
                     match finish_decode(item, profile, rolling_context) {
                         Ok((raw_text, text)) => {
-                            #[cfg(not(test))]
-                            let _ = &raw_text;
                             let _ = ui.send(UiEvent::Worker(WorkerEvent::Finalized {
                                 session_id,
                                 text,
-                                #[cfg(test)]
                                 raw_text,
                             }));
-                            return DisconnectOutcome::Accepted(session_id);
+                            return if item.template {
+                                DisconnectOutcome::Closed
+                            } else {
+                                DisconnectOutcome::Accepted(session_id)
+                            };
                         }
                         Err(message) => {
                             let _ = ui.send(UiEvent::Worker(WorkerEvent::Failed {
@@ -2451,6 +2566,17 @@ pub(crate) mod app {
                 active.capture = None;
             }
         }
+        if !active.finalizing
+            && active
+                .silence
+                .as_mut()
+                .is_some_and(|gate| gate.push(&resampled))
+        {
+            active.silence = None;
+            let _ = ui.send(UiEvent::Worker(WorkerEvent::SilenceReached {
+                session_id: active.session_id,
+            }));
+        }
         active.pending.extend(resampled);
         while let Some(block) = take_full_chunk(&mut active.pending) {
             if let Some(update) = active
@@ -2458,6 +2584,9 @@ pub(crate) mod app {
                 .feed(&block)
                 .map_err(|error| error.to_string())?
             {
+                if active.template {
+                    continue;
+                }
                 let raw_text = update.text;
                 let scene_hint = scene_hint_for(false, Some(&active.process_name));
                 let (text, _) = finalize_text(
@@ -2497,6 +2626,9 @@ pub(crate) mod app {
             .finish()
             .map(|transcript| transcript.text)
             .map_err(|error| error.to_string())?;
+        if active.template {
+            return Ok((raw_text, String::new()));
+        }
         let scene_hint = scene_hint_for(true, Some(&active.process_name));
         let (formatted, _) = finalize_text(
             profile,
@@ -2750,6 +2882,8 @@ hotword_score = 2.25
                         channels: 1,
                         context: context.clone(),
                         process_name: process_name.clone(),
+                        template: false,
+                        silence_ms: None,
                     })
                     .map_err(|error| format!("cannot start test ASR session: {error}"))?;
                 for samples in wav.samples.chunks(733) {

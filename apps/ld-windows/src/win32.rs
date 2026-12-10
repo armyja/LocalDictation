@@ -898,18 +898,14 @@ pub fn top_level_root(hwnd: Hwnd) -> Hwnd {
 pub fn replace_selection_em_replace(hwnd: Hwnd, text: &[u16]) -> Result<(), String> {
     let mut units: Vec<u16> = text.to_vec();
     units.push(0);
-    let replaced = send_message(
+    // EM_REPLACESEL has no result value. The caller verifies the edited
+    // document; SendMessageTimeoutW separately reports delivery failure.
+    send_message(
         hwnd,
-        // gate39: 0x00B4 was EM_SETRECTNP (no text change); EM_REPLACESEL is
-        // 0x00C2. The wrong constant left the document untouched and failed
-        // the post-replacement read-back closed (gate38 W3 round).
         ld_core::win32_ops::EM_REPLACESEL,
         1,
         units.as_ptr() as isize,
     )?;
-    if replaced == 0 && !text.is_empty() {
-        return Err("EM_REPLACESEL 未替换任何字符".into());
-    }
     Ok(())
 }
 

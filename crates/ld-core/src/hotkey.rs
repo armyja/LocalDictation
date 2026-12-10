@@ -22,6 +22,12 @@ pub enum HotkeyEvent {
     TriggerDown,
     /// The dictation key was released.
     TriggerUp,
+    /// The template key was pressed.
+    TemplateDown,
+    /// The template key was released.
+    TemplateUp,
+    /// Finalize this session without waiting for another physical key event.
+    FinishRecording { session_id: u64 },
     /// Abort the current session (user cancel, error path, or app shutdown).
     Cancel,
     /// The recognizer finished finalizing the session with this id.
@@ -75,6 +81,9 @@ pub struct HoldHotkeyMachine {
     state: HotkeyState,
     /// Session id currently in flight (recording or finalizing); unused in idle.
     pending: u64,
+    template: bool,
+    toggle: bool,
+    dictation_key_held: bool,
     /// Monotonic source of session ids, or `None` once `u64::MAX` has been
     /// handed out. Exhaustion is sticky: no id is ever reused or wrapped to 0.
     next_session_id: Option<u64>,
@@ -85,6 +94,9 @@ impl Default for HoldHotkeyMachine {
         Self {
             state: HotkeyState::Idle,
             pending: 0,
+            template: false,
+            toggle: false,
+            dictation_key_held: false,
             next_session_id: Some(1),
         }
     }
@@ -98,34 +110,57 @@ impl HoldHotkeyMachine {
 
     /// Feed one event; returns the action to perform, if any.
     pub fn handle(&mut self, event: HotkeyEvent) -> Option<HotkeyAction> {
+        self.handle_with_mode(event, false)
+    }
+
+    /// Select the dictation mode on start. The current session keeps its
+    /// original mode when settings change; templates always use hold-to-talk.
+    pub fn handle_with_mode(&mut self, event: HotkeyEvent, toggle: bool) -> Option<HotkeyAction> {
         match event {
-            HotkeyEvent::TriggerDown => match self.state {
-                HotkeyState::Idle => {
-                    let Some(session_id) = self.next_session_id else {
-                        // Every u64 session id has been handed out; stay idle
-                        // instead of wrapping to 0 or reusing an id.
-                        return None;
-                    };
-                    self.next_session_id = session_id.checked_add(1);
-                    self.pending = session_id;
-                    self.state = HotkeyState::Recording;
-                    Some(HotkeyAction::Start { session_id })
+            HotkeyEvent::TriggerDown | HotkeyEvent::TemplateDown => {
+                let template = event == HotkeyEvent::TemplateDown;
+                if !template
+                    && std::mem::replace(&mut self.dictation_key_held, true)
+                    && (self.toggle || (self.state == HotkeyState::Idle && toggle))
+                {
+                    return None;
                 }
-                // Repeated down while recording, or a down while the previous
-                // session is still finalizing: ignored on purpose.
-                HotkeyState::Recording | HotkeyState::Finalizing => None,
-            },
-            HotkeyEvent::TriggerUp => match self.state {
-                HotkeyState::Recording => {
-                    self.state = HotkeyState::Finalizing;
-                    Some(HotkeyAction::Finish {
-                        session_id: self.pending,
-                    })
+                match self.state {
+                    HotkeyState::Idle => {
+                        let session_id = self.next_session_id?;
+                        self.next_session_id = session_id.checked_add(1);
+                        self.pending = session_id;
+                        self.template = template;
+                        self.toggle = !template && toggle;
+                        self.state = HotkeyState::Recording;
+                        Some(HotkeyAction::Start { session_id })
+                    }
+                    HotkeyState::Recording if self.toggle && !template => self.finish(),
+                    HotkeyState::Recording | HotkeyState::Finalizing => None,
                 }
-                // Release before any press, or a second release while the
-                // first one is still finalizing: nothing to do.
-                HotkeyState::Idle | HotkeyState::Finalizing => None,
-            },
+            }
+            HotkeyEvent::TriggerUp => {
+                self.dictation_key_held = false;
+                if self.state == HotkeyState::Recording && !self.template && !self.toggle {
+                    self.finish()
+                } else {
+                    None
+                }
+            }
+            HotkeyEvent::TemplateUp => {
+                if self.state == HotkeyState::Recording && self.template {
+                    self.finish()
+                } else {
+                    None
+                }
+            }
+            HotkeyEvent::FinishRecording { session_id } => {
+                if self.state == HotkeyState::Recording && self.pending == session_id {
+                    self.finish()
+                } else {
+                    None
+                }
+            }
             HotkeyEvent::Cancel => match self.state {
                 HotkeyState::Recording | HotkeyState::Finalizing => {
                     let session_id = self.pending;
@@ -153,6 +188,13 @@ impl HoldHotkeyMachine {
             | HotkeyEvent::CorrApplyFixture => None,
         }
     }
+
+    fn finish(&mut self) -> Option<HotkeyAction> {
+        self.state = HotkeyState::Finalizing;
+        Some(HotkeyAction::Finish {
+            session_id: self.pending,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -165,6 +207,63 @@ mod tests {
 
     fn up(machine: &mut HoldHotkeyMachine) -> Option<HotkeyAction> {
         machine.handle(HotkeyEvent::TriggerUp)
+    }
+
+    #[test]
+    fn toggle_finishes_on_next_distinct_press() {
+        let mut machine = HoldHotkeyMachine::new();
+        assert_eq!(
+            machine.handle_with_mode(HotkeyEvent::TriggerDown, true),
+            Some(HotkeyAction::Start { session_id: 1 })
+        );
+        assert_eq!(
+            machine.handle_with_mode(HotkeyEvent::TriggerDown, true),
+            None
+        );
+        assert_eq!(
+            machine.handle_with_mode(HotkeyEvent::TriggerUp, false),
+            None
+        );
+        assert_eq!(
+            machine.handle_with_mode(HotkeyEvent::TriggerDown, false),
+            Some(HotkeyAction::Finish { session_id: 1 })
+        );
+    }
+
+    #[test]
+    fn template_stays_hold_to_talk_and_only_its_key_can_finish_it() {
+        let mut machine = HoldHotkeyMachine::new();
+        assert_eq!(
+            machine.handle_with_mode(HotkeyEvent::TemplateDown, true),
+            Some(HotkeyAction::Start { session_id: 1 })
+        );
+        assert_eq!(
+            machine.handle_with_mode(HotkeyEvent::TriggerDown, true),
+            None
+        );
+        assert_eq!(machine.handle_with_mode(HotkeyEvent::TriggerUp, true), None);
+        assert_eq!(
+            machine.handle_with_mode(HotkeyEvent::TemplateUp, true),
+            Some(HotkeyAction::Finish { session_id: 1 })
+        );
+    }
+
+    #[test]
+    fn automatic_stop_checks_the_session_id() {
+        let mut machine = HoldHotkeyMachine::new();
+        machine.handle_with_mode(HotkeyEvent::TriggerDown, true);
+        assert_eq!(
+            machine.handle(HotkeyEvent::FinishRecording { session_id: 2 }),
+            None
+        );
+        assert_eq!(
+            machine.handle(HotkeyEvent::FinishRecording { session_id: 1 }),
+            Some(HotkeyAction::Finish { session_id: 1 })
+        );
+        assert_eq!(
+            machine.handle(HotkeyEvent::FinishRecording { session_id: 1 }),
+            None
+        );
     }
 
     #[test]

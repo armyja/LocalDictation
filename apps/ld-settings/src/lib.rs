@@ -19,6 +19,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod correction;
+mod voice_pages;
 
 use cpui::{App, FileDialog, Ui};
 use ld_core::lexicon_store::EntryRow;
@@ -31,6 +32,8 @@ pub enum Page {
     Lexicon,
     Transfer,
     General,
+    DictationKeys,
+    VoiceTemplates,
     About,
 }
 
@@ -90,6 +93,7 @@ pub struct SettingsApp {
     pub preview: PreviewState,
     pub transfer: TransferState,
     pub general: GeneralState,
+    voice: voice_pages::VoicePages,
     /// Legacy settings file (`settings.toml`/`settings.json`) the migration
     /// reads from; derived from the lexicon location when not given.
     pub settings_path: Option<PathBuf>,
@@ -127,12 +131,13 @@ impl SettingsApp {
                 live_output: true,
                 ..GeneralState::default()
             },
+            voice: voice_pages::VoicePages::load(&settings_path),
             settings_path: Some(settings_path.clone()),
             debug_log: ld_core::debug_log::DebugLog::open("ld-settings-debug.log"),
         };
         app.refresh();
         app.refresh_general();
-        // Load the learning switch (Python: absent means enabled).
+        // Load the saved learning choice.
         match ld_core::read_learning_enabled(&settings_path) {
             Ok(value) => app.lexicon.learning_enabled = value,
             Err(error) => {
@@ -210,6 +215,7 @@ impl SettingsApp {
                     Err(error) => format!("保存后读取失败：{error}"),
                 };
                 self.refresh_general();
+                self.reload_voice();
             }
             Err(error) => {
                 self.debug_log
@@ -621,14 +627,19 @@ impl App for SettingsApp {
             ui.column().w(180).h_fill().p(8).gap(2).children(|ui| {
                 ui.sidebar_label("LocalDictation");
                 ui.sidebar_item(&mut self.page, Page::Lexicon, "个人词库");
+                ui.sidebar_item(&mut self.page, Page::DictationKeys, "听写键");
+                ui.sidebar_item(&mut self.page, Page::VoiceTemplates, "语音模板");
                 ui.sidebar_item(&mut self.page, Page::Transfer, "导入/导出");
                 ui.sidebar_item(&mut self.page, Page::General, "通用");
                 ui.sidebar_item(&mut self.page, Page::About, "关于");
             });
+            self.poll_binding_detection(ui);
             match self.page {
                 Page::Lexicon => self.lexicon_page(ui),
                 Page::Transfer => self.transfer_page(ui),
                 Page::General => self.general_page(ui),
+                Page::DictationKeys => self.dictation_keys_page(ui),
+                Page::VoiceTemplates => self.voice_templates_page(ui),
                 Page::About => self.about_page(ui),
             };
         });
@@ -1034,40 +1045,19 @@ impl SettingsApp {
     }
 
     fn general_page(&mut self, ui: &mut Ui<'_>) {
-        let mut binding_input = self.general.binding_input.clone();
         let mut live_output = self.general.live_output;
-        let mut save_clicked = false;
         ui.column().p(16).gap(10).children(|ui| {
             ui.heading("通用");
             ui.card().children(|ui| {
                 ui.column().gap(6).children(|ui| {
                     ui.checkbox(&mut live_output, "实时上屏");
-                    ui.text("开启后，支持的输入框会在录音时显示识别文字。关闭后，松开听写键再写入定稿。设置从下一次听写生效。");
+                    ui.text("开启后，支持的输入框会在录音时显示识别文字。设置从下一次听写生效。");
                     if !self.general.live_output_status.is_empty() {
-                        ui.text(format_args!("{}", self.general.live_output_status));
-                    }
-                });
-            });
-            ui.card().children(|ui| {
-                ui.column().gap(6).children(|ui| {
-                    ui.text("听写键");
-                    ui.text(format_args!(
-                        "当前听写键：{}。支持 MOUSE4、MOUSE5、F1–F12 和 right ctrl；保存后听写主程序在空闲时自动加载新绑定。",
-                        self.general.current
-                    ));
-                    ui.text_input(&mut binding_input)
-                        .placeholder("例如：MOUSE5、F9 或 right ctrl");
-                    if ui.button("保存听写键").clicked() {
-                        save_clicked = true;
-                    }
-                    let status = self.general.status.clone();
-                    if !status.is_empty() {
-                        ui.text(format_args!("{}", status));
+                        ui.text(&self.general.live_output_status);
                     }
                 });
             });
         });
-        self.general.binding_input = binding_input;
         if live_output != self.general.live_output {
             match self.settings_path.as_deref() {
                 Some(path) => match ld_core::save_boolean_setting(path, "live_output", live_output)
@@ -1080,9 +1070,6 @@ impl SettingsApp {
                 },
                 None => self.general.live_output_status = "没有设置文件路径，未保存。".to_string(),
             }
-        }
-        if save_clicked {
-            self.save_hotkey();
         }
     }
 
@@ -1866,6 +1853,93 @@ mod tests {
             .unwrap()
             .contains(&("M A".into(), "MA".into())));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn voice_pages_expose_controls_and_open_the_saved_template_editor() {
+        let dir = temp_mig_dir("voice-pages");
+        let settings_path = dir.join("settings.toml");
+        ld_core::voice_settings::save_voice_template(
+            &settings_path,
+            None,
+            "今日计划",
+            "第一行\n第二行",
+        )
+        .unwrap();
+        let mut app = SettingsApp::open_with_settings(dir.join("lexicon.sqlite3"), &settings_path);
+        let mut screen = cpui::Offscreen::new(900.0, 960.0, 1.0).unwrap();
+        let mut context = cpui::Context::new(cpui::Theme::light());
+        let click = |label: &str,
+                     context: &mut cpui::Context,
+                     screen: &mut cpui::Offscreen,
+                     app: &mut SettingsApp| {
+            let bounds = context
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("missing control {label}"));
+            context.input.pointer = Some((
+                ((bounds.x0 + bounds.x1) * 0.5) as f32,
+                ((bounds.y0 + bounds.y1) * 0.5) as f32,
+            ));
+            context.input.pressed = true;
+            context.input.down = true;
+            context.frame(screen, app);
+            context.input.down = false;
+            context.input.released = true;
+            context.frame(screen, app);
+            context.frame(screen, app);
+        };
+
+        context.frame(&mut screen, &mut app);
+        context.frame(&mut screen, &mut app);
+        click("听写键", &mut context, &mut screen, &mut app);
+        assert_eq!(app.page, Page::DictationKeys);
+        let keys_tree = context.accessibility();
+        for label in [
+            "按键识别",
+            "保存听写键",
+            "按住说话，松开定稿",
+            "按一次开始，再按一次定稿",
+            "静音后自动结束",
+            "保存时长",
+            "录音时在鼠标旁显示动态图标",
+            "保存不透明度",
+            "合并分隔的大写字母（X Y Z → XYZ）",
+        ] {
+            assert!(
+                keys_tree
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(label)),
+                "missing {label}"
+            );
+        }
+        click("语音模板", &mut context, &mut screen, &mut app);
+        assert_eq!(app.page, Page::VoiceTemplates);
+        let template_tree = context.accessibility();
+        for label in ["按键识别", "关闭快捷键", "新建模板", "编辑", "删除"] {
+            assert!(
+                template_tree
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(label)),
+                "missing {label}"
+            );
+        }
+        click("编辑", &mut context, &mut screen, &mut app);
+        let editor_tree = context.accessibility();
+        assert!(editor_tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("保存语音模板")));
+        assert!(editor_tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some("第一行\n第二行")));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

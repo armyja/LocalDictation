@@ -1,6 +1,5 @@
 //! The recording animation shared with the Python client.
 
-use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::time::Instant;
 
@@ -41,31 +40,10 @@ pub(crate) struct RecordingIndicator {
 }
 
 impl RecordingIndicator {
-    pub(crate) fn show(settings_path: &Path) -> Result<Option<Self>, String> {
-        let settings = match std::fs::read_to_string(settings_path) {
-            Ok(contents) => contents
-                .trim_start_matches('\u{feff}')
-                .parse::<toml_edit::DocumentMut>()
-                .map_err(|error| error.to_string())?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                toml_edit::DocumentMut::new()
-            }
-            Err(error) => return Err(error.to_string()),
-        };
-        if settings
-            .get("recording_indicator")
-            .and_then(toml_edit::Item::as_bool)
-            == Some(false)
-        {
+    pub(crate) fn show(enabled: bool, opacity: f64) -> Result<Option<Self>, String> {
+        if !enabled {
             return Ok(None);
         }
-        let opacity = settings
-            .get("recording_indicator_opacity")
-            .and_then(toml_edit::Item::as_float)
-            .filter(|value| value.is_finite())
-            .unwrap_or(0.70)
-            .clamp(0.30, 1.0);
-
         let mut indicator = Self::create((opacity * 255.0).round() as u8)?;
         indicator.update()?;
         Ok(Some(indicator))

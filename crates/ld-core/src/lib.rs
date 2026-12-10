@@ -40,6 +40,7 @@ pub mod text_commit_plan;
 pub mod text_target;
 pub mod typing_delta;
 pub mod utterance_store;
+pub mod voice_settings;
 pub mod wav_capture;
 pub mod win32_ops;
 

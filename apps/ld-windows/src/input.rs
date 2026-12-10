@@ -5,6 +5,7 @@ use ld_core::{CommitDecision, CommitDenial, CommitGuard, FocusState, TargetSnaps
 
 use crate::win32;
 
+const ES_MULTILINE: u32 = 0x0004;
 const MAX_SAFE_EDIT_UNITS: usize = u16::MAX as usize - 1;
 const ES_PASSWORD: u32 = 0x20;
 const ES_READONLY: u32 = 0x800;
@@ -231,6 +232,15 @@ impl SafeEditTarget {
     /// focus, document and caret checks. An initial selection is replaced on
     /// the first write; later writes replace only this session's preview.
     pub fn replace_own_text(&mut self, session_id: u64, replacement: &str) -> Result<(), String> {
+        self.replace_text(session_id, replacement, false)
+    }
+
+    fn replace_text(
+        &mut self,
+        session_id: u64,
+        replacement: &str,
+        template: bool,
+    ) -> Result<(), String> {
         if !self.matches(session_id)? {
             return Err("输入焦点、文字或光标已变化，已停止上屏".into());
         }
@@ -243,7 +253,13 @@ impl SafeEditTarget {
         {
             return Err("识别文本包含当前输入切片不安全的控制字符".into());
         }
-        if replacement.encode_utf16().count() > 4096 {
+        if template
+            && replacement.contains('\n')
+            && win32::window_style(self.target.focus) & ES_MULTILINE == 0
+        {
+            return Err("当前输入框只接受单行文字".into());
+        }
+        if !template && replacement.encode_utf16().count() > 4096 {
             return Err("本次识别文本过长，已停止上屏".into());
         }
         if replacement.is_empty() && !self.has_written {
@@ -290,11 +306,22 @@ impl SafeEditTarget {
             return Err("输入法正处于组合或候选状态；已停止上屏".into());
         }
 
+        let windows_newlines;
+        let replacement = if template {
+            windows_newlines = replacement.replace('\n', "\r\n");
+            windows_newlines.as_str()
+        } else {
+            replacement
+        };
         let next: Vec<u16> = replacement.encode_utf16().collect();
         let expected_after = self.expected_document(&next);
         let expected_caret = self.prefix_len + next.len();
-        win32::send_unicode_replacement(selection_start != selection_end, &next)
-            .map_err(|error| {
+        let write = if template {
+            win32::replace_selection_em_replace(self.target.focus, &next)
+        } else {
+            win32::send_unicode_replacement(selection_start != selection_end, &next)
+        };
+        write.map_err(|error| {
                 if error == win32::INPUT_REJECTED {
                     "Windows 未接受输入。SendInput 不会绕过 UIPI；如果目标程序以管理员权限运行，请从托盘选择“以管理员身份重新启动”后再试。".to_string()
                 } else {
@@ -1700,6 +1727,31 @@ impl EditTarget {
         }
     }
 
+    /// A template inserts its body once, preserving newlines and bypassing
+    /// transcript formatting and live-preview revision.
+    pub fn insert_template(&mut self, session_id: u64, body: &str) -> Result<(), String> {
+        let body = body.replace("\r\n", "\n").replace('\r', "\n");
+        if body
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+        {
+            return Err("模板包含无法插入的控制字符".into());
+        }
+        if win32::modifier_key_down() {
+            return Err("检测到组合键，已停止插入模板".into());
+        }
+        match self {
+            Self::Native(target) => target.replace_text(session_id, &body, true),
+            Self::Keyboard(target) => {
+                if let Some(mut context) = target.omnibox.take() {
+                    return target.replace_omnibox(session_id, &mut context, &body);
+                }
+                target.check_first_write_context(session_id)?;
+                target.write_with_delete(session_id, &body, false)
+            }
+        }
+    }
+
     /// gate38: map the suggestion's relative wrong span onto document
     /// coordinates using the target's own write offset. `None` when the
     /// target recorded no write offset (unreadable keyboard document).
@@ -1996,6 +2048,20 @@ mod tests {
             assert_eq!(String::from_utf16_lossy(&final_text), "🙂前缀最终后缀🚀");
             assert_eq!((final_start, final_end), (6, 6));
             assert!(target.snapshot_matches_current(&final_text, final_start, final_end));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn native_edit_accepts_multiline_template_text_as_one_replacement() {
+        win32::with_test_edit_control("头选区尾", |hwnd| {
+            win32::set_selection(hwnd, 1, 3)?;
+            let body: Vec<u16> = "第一行\r\n第二行".encode_utf16().collect();
+            win32::replace_selection_em_replace(hwnd, &body)?;
+            let (text, start, end) = snapshot(hwnd)?;
+            assert_eq!(String::from_utf16_lossy(&text), "头第一行\r\n第二行尾");
+            assert_eq!((start, end), (1 + body.len(), 1 + body.len()));
             Ok(())
         })
         .unwrap();

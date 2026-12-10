@@ -1,0 +1,510 @@
+//! Shared settings and template matching for the Windows listener and editor.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+
+use icu_casemap::CaseMapper;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use toml_edit::{DocumentMut, Item, Table};
+use unicode_general_category::{get_general_category, GeneralCategory};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::config_migration::{
+    initialize_settings, json_to_toml_item, read_text_utf8_sig, replace_settings, uses_json,
+};
+use crate::hotkey_binding::{DictationBinding, DEFAULT_HOTKEY};
+use crate::lexicon_store::StoreError;
+
+const MIN_SILENCE_MS: u32 = 800;
+const MAX_SILENCE_MS: u32 = 10_000;
+const MIN_OPACITY: f64 = 0.30;
+const MAX_OPACITY: f64 = 1.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DictationMode {
+    #[default]
+    Hold,
+    Toggle,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceSettings {
+    pub hotkey: DictationBinding,
+    pub snippet_hotkey: Option<DictationBinding>,
+    pub mode: DictationMode,
+    pub toggle_silence_auto_stop: bool,
+    pub toggle_silence_ms: u32,
+    pub recording_indicator: bool,
+    pub recording_indicator_opacity: f64,
+    pub join_spaced_uppercase: bool,
+    pub snippets: BTreeMap<String, String>,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            hotkey: DictationBinding::default(),
+            snippet_hotkey: None,
+            mode: DictationMode::Hold,
+            toggle_silence_auto_stop: false,
+            toggle_silence_ms: 1200,
+            recording_indicator: true,
+            recording_indicator_opacity: 0.70,
+            join_spaced_uppercase: false,
+            snippets: BTreeMap::new(),
+        }
+    }
+}
+
+impl VoiceSettings {
+    /// Match a whole utterance after normalization, allowing punctuation,
+    /// spacing, and case differences from the spoken trigger.
+    pub fn match_template(&self, transcript: &str) -> Option<&str> {
+        let normalized = normalize_trigger(transcript);
+        self.snippets
+            .iter()
+            .find(|(trigger, _)| normalize_trigger(trigger) == normalized)
+            .map(|(_, body)| body.as_str())
+    }
+}
+
+/// Python normalizes with NFKC, Unicode default case folding, and isalnum.
+/// Python's alphanumeric predicate selects letter and number categories.
+pub fn normalize_trigger(text: &str) -> String {
+    let compatible: String = text.nfkc().collect();
+    CaseMapper::new()
+        .fold_string(&compatible)
+        .chars()
+        .filter(|&character| {
+            matches!(
+                get_general_category(character),
+                GeneralCategory::UppercaseLetter
+                    | GeneralCategory::LowercaseLetter
+                    | GeneralCategory::TitlecaseLetter
+                    | GeneralCategory::ModifierLetter
+                    | GeneralCategory::OtherLetter
+                    | GeneralCategory::DecimalNumber
+                    | GeneralCategory::LetterNumber
+                    | GeneralCategory::OtherNumber
+            )
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct StoredVoiceSettings {
+    hotkey: String,
+    correct_hotkey: String,
+    snippet_hotkey: String,
+    dictation_mode: DictationMode,
+    toggle_silence_auto_stop: bool,
+    toggle_silence_ms: u32,
+    recording_indicator: bool,
+    recording_indicator_opacity: f64,
+    join_spaced_uppercase: bool,
+    snippets: BTreeMap<String, String>,
+}
+
+impl Default for StoredVoiceSettings {
+    fn default() -> Self {
+        let defaults = VoiceSettings::default();
+        Self {
+            hotkey: DEFAULT_HOTKEY.to_string(),
+            correct_hotkey: String::new(),
+            snippet_hotkey: String::new(),
+            dictation_mode: defaults.mode,
+            toggle_silence_auto_stop: defaults.toggle_silence_auto_stop,
+            toggle_silence_ms: defaults.toggle_silence_ms,
+            recording_indicator: defaults.recording_indicator,
+            recording_indicator_opacity: defaults.recording_indicator_opacity,
+            join_spaced_uppercase: defaults.join_spaced_uppercase,
+            snippets: BTreeMap::new(),
+        }
+    }
+}
+
+enum SettingsDocument {
+    Toml(DocumentMut),
+    Json(Value),
+}
+
+impl SettingsDocument {
+    fn load(path: &Path) -> Result<Self, StoreError> {
+        let text = read_text_utf8_sig(path)?;
+        if uses_json(path) {
+            let json: Value = serde_json::from_str(&text).map_err(parse_error)?;
+            if !json.is_object() {
+                return Err(StoreError("配置文件必须包含键值设置".into()));
+            }
+            Ok(Self::Json(json))
+        } else {
+            text.parse().map(Self::Toml).map_err(parse_error)
+        }
+    }
+
+    fn settings(&self) -> Result<StoredVoiceSettings, StoreError> {
+        match self {
+            Self::Toml(document) => {
+                toml_edit::de::from_document(document.clone()).map_err(parse_error)
+            }
+            Self::Json(document) => serde_json::from_value(document.clone()).map_err(parse_error),
+        }
+    }
+
+    fn set(&mut self, key: &str, value: Value) -> Result<(), StoreError> {
+        match self {
+            Self::Toml(document) => {
+                let mut item = json_to_toml_item(&value)?;
+                if let Some(existing) = document.get_mut(key) {
+                    if let (Some(new), Some(old)) = (item.as_value_mut(), existing.as_value()) {
+                        *new.decor_mut() = old.decor().clone();
+                    }
+                    *existing = item;
+                } else {
+                    document.insert(key, item);
+                }
+            }
+            Self::Json(document) => {
+                document[key] = value;
+            }
+        }
+        Ok(())
+    }
+
+    fn update_template(
+        &mut self,
+        previous: Option<&str>,
+        trigger: &str,
+        body: &str,
+    ) -> Result<(), StoreError> {
+        match self {
+            Self::Toml(document) => {
+                if !document.contains_key("snippets") {
+                    document.insert("snippets", Item::Table(Table::new()));
+                }
+                let table = document["snippets"]
+                    .as_table_like_mut()
+                    .ok_or_else(|| StoreError("语音模板必须是口令到文本的映射".into()))?;
+                if let Some(previous) = previous.filter(|previous| *previous != trigger) {
+                    table.remove(previous);
+                }
+                if body.is_empty() {
+                    table.remove(trigger);
+                } else if let Some(item) = table.get_mut(trigger) {
+                    let mut value = toml_edit::Value::from(body);
+                    if let Some(existing) = item.as_value() {
+                        *value.decor_mut() = existing.decor().clone();
+                    }
+                    *item = Item::Value(value);
+                } else {
+                    table.insert(trigger, toml_edit::value(body));
+                }
+            }
+            Self::Json(document) => {
+                if document.get("snippets").is_none() {
+                    document["snippets"] = json!({});
+                }
+                let table = document["snippets"]
+                    .as_object_mut()
+                    .ok_or_else(|| StoreError("语音模板必须是口令到文本的映射".into()))?;
+                if let Some(previous) = previous.filter(|previous| *previous != trigger) {
+                    table.remove(previous);
+                }
+                if body.is_empty() {
+                    table.remove(trigger);
+                } else {
+                    table.insert(trigger.to_string(), json!(body));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&self, path: &Path) -> Result<(), StoreError> {
+        let text = match self {
+            Self::Toml(document) => document.to_string(),
+            Self::Json(document) => {
+                let mut text = serde_json::to_string_pretty(document).map_err(parse_error)?;
+                text.push('\n');
+                text
+            }
+        };
+        replace_settings(path, &text)
+    }
+}
+
+fn parse_error(error: impl std::fmt::Display) -> StoreError {
+    StoreError(format!("配置文件解析失败：{error}"))
+}
+
+fn parse_binding(value: &str) -> Result<DictationBinding, StoreError> {
+    DictationBinding::parse(value).map_err(StoreError)
+}
+
+fn optional_binding(value: &str) -> Result<Option<DictationBinding>, StoreError> {
+    if value.trim().is_empty() {
+        Ok(None)
+    } else {
+        parse_binding(value).map(Some)
+    }
+}
+
+fn validate_silence_ms(milliseconds: u32) -> Result<(), StoreError> {
+    if (MIN_SILENCE_MS..=MAX_SILENCE_MS).contains(&milliseconds) {
+        Ok(())
+    } else {
+        Err(StoreError(
+            "静音时长必须是 800 到 10000 毫秒之间的整数".into(),
+        ))
+    }
+}
+
+fn validate_opacity(opacity: f64) -> Result<(), StoreError> {
+    if (MIN_OPACITY..=MAX_OPACITY).contains(&opacity) {
+        Ok(())
+    } else {
+        Err(StoreError(
+            "录音提示图标不透明度必须在 30% 到 100% 之间".into(),
+        ))
+    }
+}
+
+pub(crate) fn valid_template_body(body: &str) -> bool {
+    !body.trim().is_empty()
+        && body
+            .chars()
+            .all(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+}
+
+fn validate_templates(templates: &BTreeMap<String, String>) -> Result<(), StoreError> {
+    let mut seen = HashSet::new();
+    for (trigger, body) in templates {
+        let trigger = normalize_trigger(trigger);
+        if trigger.is_empty() || !seen.insert(trigger) {
+            return Err(StoreError(
+                "语音模板口令必须包含文字或数字，且不能重复".into(),
+            ));
+        }
+        if !valid_template_body(body) {
+            return Err(StoreError(
+                "模板内容必须包含文字，仅允许普通字符、换行和制表符".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn read_voice_settings(path: &Path) -> Result<VoiceSettings, StoreError> {
+    if !path.exists() {
+        return Ok(VoiceSettings::default());
+    }
+    let stored = SettingsDocument::load(path)?.settings()?;
+    let hotkey = parse_binding(&stored.hotkey)?;
+    let snippet_hotkey = optional_binding(&stored.snippet_hotkey)?;
+    validate_silence_ms(stored.toggle_silence_ms)?;
+    validate_opacity(stored.recording_indicator_opacity)?;
+    validate_templates(&stored.snippets)?;
+    Ok(VoiceSettings {
+        hotkey,
+        snippet_hotkey,
+        mode: stored.dictation_mode,
+        toggle_silence_auto_stop: stored.toggle_silence_auto_stop,
+        toggle_silence_ms: stored.toggle_silence_ms,
+        recording_indicator: stored.recording_indicator,
+        recording_indicator_opacity: stored.recording_indicator_opacity,
+        join_spaced_uppercase: stored.join_spaced_uppercase,
+        snippets: stored.snippets,
+    })
+}
+
+fn update(
+    path: &Path,
+    modify: impl FnOnce(&mut SettingsDocument) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    initialize_settings(path)?;
+    let mut document = SettingsDocument::load(path)?;
+    modify(&mut document)?;
+    document.write(path)
+}
+
+pub(crate) fn save_dictation_hotkey(
+    path: &Path,
+    binding: DictationBinding,
+) -> Result<(), StoreError> {
+    update(path, |document| {
+        let stored = document.settings()?;
+        if [stored.snippet_hotkey, stored.correct_hotkey]
+            .iter()
+            .any(|key| DictationBinding::parse(key) == Ok(binding))
+        {
+            return Err(StoreError("听写键不能与模板快捷键或纠错键相同".into()));
+        }
+        document.set("hotkey", json!(binding.canonical()))
+    })
+}
+
+pub fn save_snippet_hotkey(
+    path: &Path,
+    binding: Option<DictationBinding>,
+) -> Result<(), StoreError> {
+    update(path, |document| {
+        if let Some(binding) = binding {
+            let stored = document.settings()?;
+            if [stored.hotkey, stored.correct_hotkey]
+                .iter()
+                .any(|key| DictationBinding::parse(key) == Ok(binding))
+            {
+                return Err(StoreError("模板快捷键不能与听写键或纠错键相同".into()));
+            }
+        }
+        document.set(
+            "snippet_hotkey",
+            json!(binding.map(|key| key.canonical()).unwrap_or_default()),
+        )
+    })
+}
+
+pub fn save_dictation_mode(path: &Path, mode: DictationMode) -> Result<(), StoreError> {
+    let value = match mode {
+        DictationMode::Hold => "hold",
+        DictationMode::Toggle => "toggle",
+    };
+    update(path, |document| {
+        document.set("dictation_mode", json!(value))
+    })
+}
+
+pub fn save_toggle_silence(
+    path: &Path,
+    enabled: bool,
+    milliseconds: u32,
+) -> Result<(), StoreError> {
+    validate_silence_ms(milliseconds)?;
+    update(path, |document| {
+        document.set("toggle_silence_auto_stop", json!(enabled))?;
+        document.set("toggle_silence_ms", json!(milliseconds))
+    })
+}
+
+pub fn save_indicator_opacity(path: &Path, opacity: f64) -> Result<(), StoreError> {
+    validate_opacity(opacity)?;
+    let rounded = (opacity * 100.0).round() / 100.0;
+    update(path, |document| {
+        document.set("recording_indicator_opacity", json!(rounded))
+    })
+}
+
+/// Create or edit a voice template. An empty body deletes the template.
+pub fn save_voice_template(
+    path: &Path,
+    previous: Option<&str>,
+    trigger: &str,
+    body: &str,
+) -> Result<(), StoreError> {
+    let trigger = trigger.trim();
+    if trigger.is_empty() {
+        return Err(StoreError("请填写语音模板口令".into()));
+    }
+    let body = body.replace("\r\n", "\n");
+    update(path, |document| {
+        let mut templates = document.settings()?.snippets;
+        let previous = previous.unwrap_or(trigger);
+        if body.is_empty() {
+            templates.remove(previous);
+            validate_templates(&templates)?;
+            return document.update_template(None, previous, "");
+        }
+        if previous != trigger && templates.contains_key(trigger) {
+            return Err(StoreError("已有模板使用这个口令".into()));
+        }
+        templates.remove(previous);
+        templates.insert(trigger.to_string(), body.clone());
+        validate_templates(&templates)?;
+        document.update_template(Some(previous), trigger, &body)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("ld-voice-settings-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn hotkeys_modes_and_indicator_round_trip_without_removing_unknown_settings() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("settings.toml");
+        assert_eq!(
+            read_voice_settings(&path).unwrap(),
+            VoiceSettings::default()
+        );
+        std::fs::write(
+            &path,
+            "# headline\nhotkey = \"MOUSE5\"\nrecording_indicator_opacity = 1 # keep me\ncorrect_hotkey = \"F8\"\n\n[other]\nuntouched = true\n",
+        )
+        .unwrap();
+        let settings = read_voice_settings(&path).unwrap();
+        assert_eq!(settings.recording_indicator_opacity, 1.0);
+        save_dictation_mode(&path, DictationMode::Toggle).unwrap();
+        save_toggle_silence(&path, true, 10_000).unwrap();
+        save_indicator_opacity(&path, 0.45).unwrap();
+        save_snippet_hotkey(&path, Some(DictationBinding::Mouse4)).unwrap();
+        assert!(save_snippet_hotkey(&path, Some(DictationBinding::Mouse5)).is_err());
+        assert!(save_snippet_hotkey(&path, Some(DictationBinding::FunctionKey(8))).is_err());
+        assert!(crate::save_hotkey_setting(&path, "xbutton1").is_err());
+        assert!(save_toggle_silence(&path, false, 799).is_err());
+        let settings = read_voice_settings(&path).unwrap();
+        assert_eq!(settings.mode, DictationMode::Toggle);
+        assert_eq!(settings.snippet_hotkey, Some(DictationBinding::Mouse4));
+        assert!(settings.toggle_silence_auto_stop);
+        assert_eq!(settings.toggle_silence_ms, 10_000);
+        assert_eq!(settings.recording_indicator_opacity, 0.45);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# headline"));
+        assert!(raw.contains("0.45 # keep me"));
+        assert!(raw.contains("[other]\nuntouched = true"));
+        save_snippet_hotkey(&path, None).unwrap();
+        assert!(read_voice_settings(&path).unwrap().snippet_hotkey.is_none());
+    }
+
+    #[test]
+    fn templates_round_trip_match_and_modify_without_losing_existing_entries() {
+        let scratch = Scratch::new();
+        for extension in ["toml", "json"] {
+            let path = scratch.0.join(format!("settings.{extension}"));
+            save_voice_template(&path, None, "日报 Ａ", "一\r\n\t二").unwrap();
+            save_voice_template(&path, None, "Straße", "德语").unwrap();
+            assert!(save_voice_template(&path, None, "日报、a", "重复").is_err());
+            assert!(save_voice_template(&path, None, "无效", "不能\x07写入").is_err());
+            let settings = read_voice_settings(&path).unwrap();
+            assert_eq!(settings.match_template(" 日报。a！"), Some("一\n\t二"));
+            assert_eq!(settings.match_template("STRASSE"), Some("德语"));
+            assert_eq!(settings.match_template("请 日报 a"), None);
+            assert!(crate::parse_old_config(&path).is_ok());
+            save_voice_template(&path, Some("日报 Ａ"), "早报", "三").unwrap();
+            save_voice_template(&path, None, "Straße", "").unwrap();
+            let settings = read_voice_settings(&path).unwrap();
+            assert_eq!(settings.match_template("日报a"), None);
+            assert_eq!(settings.match_template("早报"), Some("三"));
+            assert_eq!(settings.snippets.len(), 1);
+        }
+    }
+}
