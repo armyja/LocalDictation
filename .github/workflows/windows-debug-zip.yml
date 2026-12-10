@@ -19,7 +19,6 @@ jobs:
       run:
         shell: pwsh
     env:
-      CARGO_TARGET_DIR: ${{ runner.temp }}/localdictation-target
       RUST_TARGET: x86_64-pc-windows-msvc
     steps:
       - name: Checkout source
@@ -29,6 +28,8 @@ jobs:
 
       - name: Build unsigned Windows x64 executables
         run: |
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'localdictation-target'
+          "CARGO_TARGET_DIR=$env:CARGO_TARGET_DIR" >> $env:GITHUB_ENV
           rustup toolchain install stable --profile minimal --target $env:RUST_TARGET
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable build --locked --target $env:RUST_TARGET -p ld-windows -p ld-settings -p ld-edit-harness
