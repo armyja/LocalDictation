@@ -12,8 +12,7 @@
 //! `{"join_spaced_uppercase", "recording_indicator"}` and rejects everything
 //! else with 「不支持的布尔设置」; CPython has no write path for
 //! `learning_enabled` yet (users edit `settings.toml` by hand). This module
-//! extends the allowlist with `learning_enabled` so the settings window can
-//! persist it; the write mechanism is unchanged.
+//! extends the allowlist for the Rust settings window.
 
 use std::path::Path;
 
@@ -31,6 +30,7 @@ pub const BOOLEAN_SETTING_KEYS: &[&str] = &[
     "join_spaced_uppercase",
     "recording_indicator",
     "learning_enabled",
+    "live_output",
 ];
 
 fn store_error(message: &str) -> StoreError {
@@ -121,15 +121,20 @@ pub fn save_hotkey_setting(path: &Path, key: &str) -> Result<(), StoreError> {
 /// Read `learning_enabled` with Python semantics: absent means true; a
 /// non-boolean value is an error (Python's group bool check rejects it).
 pub fn read_learning_enabled(path: &Path) -> Result<bool, StoreError> {
+    read_boolean_setting(path, "learning_enabled", true)
+}
+
+/// Read a settings switch, using its default when the file or key is missing.
+pub fn read_boolean_setting(path: &Path, key: &str, default: bool) -> Result<bool, StoreError> {
     if !path.is_file() {
-        return Ok(true);
+        return Ok(default);
     }
     let text = crate::config_migration::read_text_utf8_sig(path)?;
     if uses_json(path) {
         let value: JsonValue = serde_json::from_str(&text)
             .map_err(|e| store_error(&format!("配置文件解析失败：{e}")))?;
-        return match value.get("learning_enabled") {
-            None => Ok(true),
+        return match value.get(key) {
+            None => Ok(default),
             Some(JsonValue::Bool(b)) => Ok(*b),
             Some(_) => Err(store_error("相关开关设置必须是布尔值")),
         };
@@ -137,10 +142,10 @@ pub fn read_learning_enabled(path: &Path) -> Result<bool, StoreError> {
     let document: DocumentMut = text
         .parse()
         .map_err(|e| store_error(&format!("配置文件解析失败：{e}")))?;
-    match document.get("learning_enabled") {
-        None => Ok(true),
+    match document.get(key) {
+        None => Ok(default),
         Some(Item::Value(TomlValue::Boolean(b))) => Ok(*b.value()),
-        Some(Item::None) => Ok(true),
+        Some(Item::None) => Ok(default),
         Some(_) => Err(store_error("相关开关设置必须是布尔值")),
     }
 }

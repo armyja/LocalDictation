@@ -14,6 +14,7 @@ ld-core = { path = "../../crates/ld-core" }
 toml_edit = "0.25.21"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
@@ -33,6 +34,7 @@ path = "src/main.rs"
 # review, so it is deliberately NOT added. Target-gated because windows-future
 # (a transitive dependency) only compiles its imp bindings on Windows.
 [target.'cfg(windows)'.dependencies]
+png = "0.18"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_System_Com",

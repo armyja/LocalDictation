@@ -973,7 +973,7 @@ pub struct FocusedDocumentObservation {
     pub text_pattern_selection: bool,
 }
 
-pub fn focused_document_observation(window: isize) -> Option<FocusedDocumentObservation> {
+fn focused_element_attributed(window: isize) -> Option<IUIAutomationElement> {
     ensure_com();
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
@@ -996,13 +996,43 @@ pub fn focused_document_observation(window: isize) -> Option<FocusedDocumentObse
     if !handle_root_match && !upward_attribution(&automation, window, &focused) {
         return None;
     }
-    let runtime_id = runtime_id_of(&focused);
-    let document = element_document_text(&focused)?;
+    Some(focused)
+}
+
+pub fn focused_document_observation(window: isize) -> Option<FocusedDocumentObservation> {
+    document_observation(&focused_element_attributed(window)?)
+}
+
+pub fn focused_omnibox(
+    window: isize,
+) -> Option<(IUIAutomationElement, FocusedDocumentObservation)> {
+    let element = focused_element_attributed(window)?;
+    if unsafe { element.CurrentClassName().ok()? }.to_string() != "OmniboxViewViews"
+        || !unsafe { element.CurrentHasKeyboardFocus().ok()? }.as_bool()
+        || unsafe { element.CurrentIsPassword().ok()? }.as_bool()
+    {
+        return None;
+    }
+    let value = unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok()?
+    };
+    if unsafe { value.CurrentIsReadOnly().ok()? }.as_bool() {
+        return None;
+    }
+    let observation = document_observation(&element)?;
+    Some((element, observation))
+}
+
+fn document_observation(focused: &IUIAutomationElement) -> Option<FocusedDocumentObservation> {
+    let runtime_id = runtime_id_of(focused);
+    let document = element_document_text(focused)?;
     // gate59: selection evidence only from this same attributed element's
     // own TextPattern. A ValuePattern-only element keeps its document but
     // carries no invented selection; a failed selection read likewise
     // degrades to `None` fields instead of discarding the document.
-    let (selection_text, selection_position, text_pattern_selection) = match pattern_of(&focused) {
+    let (selection_text, selection_position, text_pattern_selection) = match pattern_of(focused) {
         Some(pattern) => {
             let supported = unsafe { pattern.SupportedTextSelection().ok() }
                 .map_or(false, |value| value.0 != 0);

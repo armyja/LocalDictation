@@ -466,6 +466,45 @@ pub struct KeyboardTarget {
     initial_document: Option<String>,
     initial_runtime_id: Option<Vec<i32>>,
     initial_position: Option<(usize, usize)>,
+    omnibox: Option<OmniboxContext>,
+}
+
+struct OmniboxContext {
+    runtime_id: Vec<i32>,
+    prefix: String,
+    suffix: String,
+    expected_document: String,
+    expected_selection: (usize, usize),
+    written: String,
+}
+
+impl OmniboxContext {
+    fn arm(window: isize) -> Option<Self> {
+        let (_, observation) = crate::uia_metadata::focused_omnibox(window)?;
+        let (start, end) = observation.selection_position?;
+        if !observation.text_pattern_selection
+            || end < start
+            || end > observation.document.chars().count()
+        {
+            return None;
+        }
+        let prefix = observation.document.chars().take(start).collect();
+        let suffix = observation.document.chars().skip(end).collect();
+        Some(Self {
+            runtime_id: observation.runtime_id?,
+            prefix,
+            suffix,
+            expected_document: observation.document,
+            expected_selection: (start, end),
+            written: String::new(),
+        })
+    }
+
+    fn matches(&self, observed: &crate::uia_metadata::FocusedDocumentObservation) -> bool {
+        observed.runtime_id.as_ref() == Some(&self.runtime_id)
+            && observed.document == self.expected_document
+            && observed.selection_position == Some(self.expected_selection)
+    }
 }
 
 impl KeyboardTarget {
@@ -568,6 +607,10 @@ impl KeyboardTarget {
                 thread,
             }
         });
+        let omnibox = OmniboxContext::arm(target.active);
+        if omnibox.is_some() {
+            crate::app::note("diag preview eligibility: route=chromium-omnibox");
+        }
         Ok(Self {
             target,
             tier,
@@ -582,6 +625,7 @@ impl KeyboardTarget {
             initial_document,
             initial_runtime_id,
             initial_position,
+            omnibox,
         })
     }
 
@@ -677,6 +721,11 @@ impl KeyboardTarget {
         }
         if replacement.is_empty() && self.written.is_empty() {
             return Ok(());
+        }
+        if let Some(mut context) = self.omnibox.take() {
+            let result = self.replace_omnibox(session_id, &mut context, replacement);
+            self.omnibox = Some(context);
+            return result;
         }
         // gate57: step decision over the actual write sequence. A visible
         // preview may only be replaced through a same-element own-fragment
@@ -850,6 +899,91 @@ impl KeyboardTarget {
             self.advance_replaceable = true;
         }
         Ok(())
+    }
+
+    fn replace_omnibox(
+        &mut self,
+        session_id: u64,
+        context: &mut OmniboxContext,
+        replacement: &str,
+    ) -> Result<(), String> {
+        use crate::uia_metadata::{focused_omnibox, select_span_on_element};
+
+        if replacement.chars().any(char::is_control) {
+            return Err("地址栏仅支持单行识别文字".into());
+        }
+        self.check_guard(session_id)?;
+        let window = self.target.active;
+        let (element, observed) = focused_omnibox(window)
+            .filter(|(_, observed)| context.matches(observed))
+            .ok_or("地址栏焦点、文字或选区已变化，已停止上屏")?;
+        let edit_start = context.prefix.chars().count();
+        let shared = context
+            .written
+            .chars()
+            .zip(replacement.chars())
+            .take_while(|(old, new)| old == new)
+            .map(|(ch, _)| ch.len_utf8())
+            .sum::<usize>();
+        let (retained, old_tail) = context.written.split_at(shared);
+        let delete = if context.written.is_empty() {
+            observed
+                .selection_position
+                .is_some_and(|(start, end)| start != end)
+        } else if !old_tail.is_empty() {
+            let start = context.prefix.encode_utf16().count() + retained.encode_utf16().count();
+            let end = start + old_tail.encode_utf16().count();
+            let (selected, _) = select_span_on_element(&element, start, end);
+            let verified = selected.as_deref() == Some(old_tail)
+                && focused_omnibox(window).is_some_and(|(_, current)| {
+                    current.runtime_id.as_ref() == Some(&context.runtime_id)
+                        && current.document == context.expected_document
+                        && current.selection_position
+                            == Some((
+                                edit_start + retained.chars().count(),
+                                edit_start + context.written.chars().count(),
+                            ))
+                });
+            if !verified {
+                return Err("无法核对地址栏中的听写片段，已停止上屏".into());
+            }
+            true
+        } else {
+            false
+        };
+
+        self.write_with_delete(session_id, &replacement[shared..], delete)?;
+        context.expected_document = format!("{}{}{}", context.prefix, replacement, context.suffix);
+        let caret = edit_start + replacement.chars().count();
+        context.expected_selection = (caret, caret);
+        context.written = replacement.to_string();
+        // SendInput queues events. Chromium can answer UIA before all queued
+        // characters reach the field, so bound the readback without reinjecting.
+        let deadline = Instant::now() + std::time::Duration::from_millis(300);
+        loop {
+            self.check_guard(session_id)?;
+            let (_, observed) = focused_omnibox(window)
+                .filter(|(_, observed)| observed.runtime_id.as_ref() == Some(&context.runtime_id))
+                .ok_or("地址栏焦点已变化，已停止上屏")?;
+            if context.matches(&observed) {
+                self.written = replacement.encode_utf16().collect();
+                self.written_start = Some(context.prefix.encode_utf16().count());
+                crate::app::note("diag omnibox write verified");
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                crate::app::note(&format!(
+                    "diag omnibox readback mismatch: expected_chars={} observed_chars={} document_matches={} expected_selection={:?} observed_selection={:?}",
+                    context.expected_document.chars().count(),
+                    observed.document.chars().count(),
+                    context.expected_document == observed.document,
+                    context.expected_selection,
+                    observed.selection_position,
+                ));
+                return Err("地址栏写入结果无法核对，已停止继续上屏".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
     }
 
     /// gate57: start offset of this session's own written fragment: the

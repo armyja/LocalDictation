@@ -75,6 +75,8 @@ pub struct PreviewState {
 /// Headless-testable state of the general page (dictation key binding).
 #[derive(Debug, Default)]
 pub struct GeneralState {
+    pub live_output: bool,
+    pub live_output_status: String,
     /// Raw text of the binding input box.
     pub binding_input: String,
     /// Canonical form of the live binding, for display.
@@ -124,7 +126,10 @@ impl SettingsApp {
             lexicon: LexiconState::default(),
             preview: PreviewState::default(),
             transfer: TransferState::default(),
-            general: GeneralState::default(),
+            general: GeneralState {
+                live_output: true,
+                ..GeneralState::default()
+            },
             settings_path: Some(settings_path.clone()),
             debug_log: ld_core::debug_log::DebugLog::open("ld-settings-debug.log"),
         };
@@ -168,6 +173,12 @@ impl SettingsApp {
             self.general.current = ld_core::DEFAULT_HOTKEY.to_string();
             return;
         };
+        match ld_core::settings_write::read_boolean_setting(path, "live_output", true) {
+            Ok(enabled) => self.general.live_output = enabled,
+            Err(error) => {
+                self.general.live_output_status = format!("实时上屏设置读取失败：{error}")
+            }
+        }
         match ld_core::read_hotkey_binding(path) {
             Ok(binding) => {
                 let canonical = binding.canonical();
@@ -1036,9 +1047,19 @@ impl SettingsApp {
 
     fn general_page(&mut self, ui: &mut Ui<'_>) {
         let mut binding_input = self.general.binding_input.clone();
+        let mut live_output = self.general.live_output;
         let mut save_clicked = false;
         ui.column().p(16).gap(10).children(|ui| {
             ui.heading("通用");
+            ui.card().children(|ui| {
+                ui.column().gap(6).children(|ui| {
+                    ui.checkbox(&mut live_output, "实时上屏");
+                    ui.text("开启后，支持的输入框会在录音时显示识别文字。关闭后，松开听写键再写入定稿。设置从下一次听写生效。");
+                    if !self.general.live_output_status.is_empty() {
+                        ui.text(format_args!("{}", self.general.live_output_status));
+                    }
+                });
+            });
             ui.card().children(|ui| {
                 ui.column().gap(6).children(|ui| {
                     ui.text("听写键");
@@ -1059,6 +1080,19 @@ impl SettingsApp {
             });
         });
         self.general.binding_input = binding_input;
+        if live_output != self.general.live_output {
+            match self.settings_path.as_deref() {
+                Some(path) => match ld_core::save_boolean_setting(path, "live_output", live_output)
+                {
+                    Ok(()) => {
+                        self.general.live_output = live_output;
+                        self.general.live_output_status.clear();
+                    }
+                    Err(error) => self.general.live_output_status = format!("保存失败：{error}"),
+                },
+                None => self.general.live_output_status = "没有设置文件路径，未保存。".to_string(),
+            }
+        }
         if save_clicked {
             self.save_hotkey();
         }

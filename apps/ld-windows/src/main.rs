@@ -4,6 +4,8 @@ mod audio;
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]
+mod recording_indicator;
+#[cfg(windows)]
 mod uia_metadata;
 #[cfg(windows)]
 mod win32;
@@ -114,6 +116,8 @@ pub(crate) mod app {
     struct LiveSession {
         session_id: u64,
         target: EditTarget,
+        live_output: bool,
+        recording_indicator: Option<crate::recording_indicator::RecordingIndicator>,
         finalizing: bool,
         preview: StablePreview,
         started_at: Instant,
@@ -552,6 +556,14 @@ pub(crate) mod app {
             while let Ok(event) = ui_receiver.try_recv() {
                 match event {
                     UiEvent::Tick => {
+                        if let Some(live) = session.as_mut() {
+                            if let Some(indicator) = live.recording_indicator.as_mut() {
+                                if let Err(error) = indicator.update() {
+                                    note_error(&format!("录音提示更新失败：{error}"));
+                                    live.recording_indicator = None;
+                                }
+                            }
+                        }
                         // Idle-only settings reload: never interrupt a live
                         // session with a hook restart.
                         if session.is_none() {
@@ -931,6 +943,16 @@ pub(crate) mod app {
                             window.notify("暂时无法听写", "模型仍在加载或上一会话尚未结束");
                             continue;
                         }
+                        let live_output = ld_core::settings_write::read_boolean_setting(
+                            &settings_path,
+                            "live_output",
+                            true,
+                        )
+                        .unwrap_or_else(|error| {
+                            note_error(&format!("实时上屏设置读取失败：{error}"));
+                            false
+                        });
+                        note(&format!("diag live output: enabled={live_output}"));
                         let target = match EditTarget::open(session_id) {
                             Ok(target) => target,
                             Err(error) => {
@@ -998,6 +1020,13 @@ pub(crate) mod app {
                         session = Some(LiveSession {
                             session_id,
                             target,
+                            live_output,
+                            recording_indicator:
+                                crate::recording_indicator::RecordingIndicator::show(&settings_path)
+                                    .unwrap_or_else(|error| {
+                                        note_error(&format!("录音提示打开失败：{error}"));
+                                        None
+                                    }),
                             finalizing: false,
                             preview: StablePreview::new(),
                             started_at: Instant::now(),
@@ -1019,6 +1048,7 @@ pub(crate) mod app {
                                 Ok(()) => {
                                     if let Some(live) = session.as_mut() {
                                         live.finalizing = true;
+                                        live.recording_indicator = None;
                                     }
                                     window.set_status("正在定稿", false);
                                 }
@@ -1404,6 +1434,9 @@ pub(crate) mod app {
         formatted: &str,
         is_final: bool,
     ) -> Result<(), String> {
+        if !is_final && !live.live_output {
+            return Ok(());
+        }
         let previous = live.preview.visible().to_string();
         let now = live.started_at.elapsed().as_secs_f64();
         if let Some(next) = live.preview.offer(formatted, now, is_final) {
@@ -1725,6 +1758,8 @@ pub(crate) mod app {
             }
         };
         let mut live = LiveSession {
+            live_output: false,
+            recording_indicator: None,
             session_id: *corr_counter,
             target,
             finalizing: true,
@@ -2007,6 +2042,9 @@ pub(crate) mod app {
     }
 
     fn flush_due_preview(live: &mut LiveSession) -> Result<(), String> {
+        if !live.live_output {
+            return Ok(());
+        }
         let previous = live.preview.visible().to_string();
         let now = live.started_at.elapsed().as_secs_f64();
         if let Some(next) = live.preview.flush(now) {
