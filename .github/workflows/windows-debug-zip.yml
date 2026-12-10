@@ -1,0 +1,90 @@
+name: Windows Debug ZIP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TARGET_DIR: ${{ runner.temp }}/localdictation-target
+      RUST_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build unsigned Windows x64 executables
+        run: |
+          rustup toolchain install stable --profile minimal --target $env:RUST_TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable build --locked --target $env:RUST_TARGET -p ld-windows -p ld-settings -p ld-edit-harness
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package executables and runtime DLLs
+        id: package
+        run: |
+          $buildDir = Join-Path $env:CARGO_TARGET_DIR "$env:RUST_TARGET/debug"
+          $packageDir = Join-Path $env:RUNNER_TEMP 'localdictation-debug-package'
+          $name = "LocalDictation-windows-x64-debug-$($env:GITHUB_SHA.Substring(0, 12)).zip"
+          $zip = Join-Path $env:RUNNER_TEMP $name
+          New-Item -ItemType Directory -Path $packageDir | Out-Null
+
+          $files = @(
+            'ld-windows.exe'
+            'ld-settings.exe'
+            'ld-edit-harness.exe'
+            'onnxruntime.dll'
+            'onnxruntime_providers_shared.dll'
+            'sherpa-onnx-c-api.dll'
+            'sherpa-onnx-cxx-api.dll'
+          )
+          foreach ($file in $files) {
+            $source = Join-Path $buildDir $file
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+              throw "Missing build output: $source"
+            }
+            Copy-Item -LiteralPath $source -Destination $packageDir
+          }
+
+          $fixturesDir = Join-Path $packageDir 'fixtures'
+          New-Item -ItemType Directory -Path $fixturesDir | Out-Null
+          Copy-Item -LiteralPath 'tests/fixtures/input-targets.html' -Destination $fixturesDir
+
+          @(
+            "Source commit: $env:GITHUB_SHA"
+            "Target: $env:RUST_TARGET"
+            'Unsigned Debug build. Keep the executables and DLLs together.'
+            'Supply the local X-ASR model separately via --model-dir or models/ beside ld-windows.exe.'
+          ) | Set-Content -LiteralPath (Join-Path $packageDir 'README.txt') -Encoding utf8
+
+          Get-ChildItem -LiteralPath $packageDir -File -Recurse | Sort-Object FullName |
+            ForEach-Object {
+              $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              $relativePath = [IO.Path]::GetRelativePath($packageDir, $_.FullName).Replace('\', '/')
+              "$hash  $relativePath"
+            } | Set-Content -LiteralPath (Join-Path $packageDir 'SHA256SUMS.txt') -Encoding ascii
+
+          Compress-Archive -Path (Join-Path $packageDir '*') -DestinationPath $zip
+          $zipSha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "### Windows Debug ZIP" >> $env:GITHUB_STEP_SUMMARY
+          "- File: $name" >> $env:GITHUB_STEP_SUMMARY
+          "- Source: $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
+          "- SHA-256: $zipSha" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload ZIP for 7 days
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.zip }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
