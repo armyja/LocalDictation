@@ -739,9 +739,7 @@ impl SettingsApp {
         let editor = self
             .literal_rules
             .get_or_insert_with(|| literal_rules_editor::LiteralRulesEditor::open(path));
-        if editor.show(ui, path) {
-            self.page = Page::Lexicon;
-        }
+        editor.show(ui, path);
     }
 
     fn lexicon_page(&mut self, ui: &mut Ui<'_>) {

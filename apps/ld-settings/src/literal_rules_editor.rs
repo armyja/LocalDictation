@@ -29,18 +29,10 @@ impl LiteralRulesEditor {
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui<'_>, path: &Path) -> bool {
-        let mut back = false;
+    pub(super) fn show(&mut self, ui: &mut Ui<'_>, path: &Path) {
         let mut remove = None;
         ui.column().fill().p(16).gap(10).children(|ui| {
-            ui.row()
-                .w_fill()
-                .items_center()
-                .justify_between()
-                .children(|ui| {
-                    ui.heading("文本替换");
-                    back = ui.button("返回个人词库").clicked();
-                });
+            ui.heading("文本替换");
             ui.text("改写已经识别出来的文字，例如把「空格 杠 空格」换成短横线。␣ 表示一个空格。")
                 .text_sm();
             ui.scroll().fill().children(|ui| {
@@ -117,6 +109,5 @@ impl LiteralRulesEditor {
                 Err(error) => self.status = format!("删除失败：{error}"),
             }
         }
-        back
     }
 }

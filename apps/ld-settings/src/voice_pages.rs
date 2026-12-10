@@ -11,6 +11,25 @@ use ld_core::{save_boolean_setting, StoreError};
 
 use crate::{Page, SettingsApp};
 
+fn silence_milliseconds(input: &str) -> Option<u32> {
+    let seconds = input.trim().parse::<f64>().ok()?;
+    (0.8..=10.0)
+        .contains(&seconds)
+        .then(|| (seconds * 1000.0).round() as u32)
+}
+
+#[cfg(test)]
+#[test]
+fn silence_duration_accepts_seconds_and_rejects_invalid_values() {
+    assert_eq!(silence_milliseconds("3"), Some(3000));
+    assert_eq!(silence_milliseconds(" 2.5 "), Some(2500));
+    assert_eq!(silence_milliseconds("0.8"), Some(800));
+    assert_eq!(silence_milliseconds("10"), Some(10000));
+    for invalid in ["0.7", "10.1", "NaN", "", "3000"] {
+        assert_eq!(silence_milliseconds(invalid), None);
+    }
+}
+
 fn binding_label(binding: DictationBinding) -> String {
     match binding {
         DictationBinding::Mouse4 => "鼠标侧键 4（MOUSE4）".into(),
@@ -47,7 +66,7 @@ pub(super) struct VoicePages {
     status: String,
     saved_until: Option<Instant>,
     snippet_binding_input: String,
-    silence_ms: u32,
+    silence_seconds: String,
     opacity_percent: u32,
     template: Option<TemplateDraft>,
     detection: Option<(BindingTarget, detect::Capture)>,
@@ -64,7 +83,7 @@ impl VoicePages {
                 .snippet_hotkey
                 .map(|binding| binding.canonical())
                 .unwrap_or_default(),
-            silence_ms: settings.toggle_silence_ms,
+            silence_seconds: (f64::from(settings.toggle_silence_ms) / 1000.0).to_string(),
             opacity_percent: (settings.recording_indicator_opacity * 100.0).round() as u32,
             settings,
             status,
@@ -237,28 +256,36 @@ impl SettingsApp {
                             ui.text("开始录音后即计时；检测到说话会重新计算静音。")
                                 .text_sm();
                         }
-                        let mut tenths = self.voice.silence_ms / 100;
-                        ui.text(format_args!(
-                            "静音时长 · {}.{:01} 秒",
-                            tenths / 10,
-                            tenths % 10
-                        ));
+                        ui.text("静音时长（秒）");
                         ui.row().gap(8).items_center().children(|ui| {
-                            if toggle {
-                                let prior = tenths;
-                                ui.slider(&mut tenths, 8..=100).step(1);
-                                if tenths != prior {
-                                    self.voice.silence_ms = tenths * 100;
+                            ui.text_input(&mut self.voice.silence_seconds)
+                                .w_fill()
+                                .placeholder("0.8–10 秒，例如 3")
+                                .disabled(!toggle);
+                            if ui.button("保存时长").disabled(!toggle).clicked() {
+                                match silence_milliseconds(&self.voice.silence_seconds) {
+                                    Some(ms) => {
+                                        self.save_voice_option("静音设置已保存。", |path| {
+                                            save_toggle_silence(path, auto_stop, ms)
+                                        });
+                                    }
+                                    None => {
+                                        self.voice.saved_until = None;
+                                        self.voice.status =
+                                            "请输入 0.8 到 10 秒之间的时长。".into();
+                                    }
                                 }
-                            }
-                            let save = ui.button("保存时长").disabled(!toggle).clicked();
-                            if save || auto_stop != self.voice.settings.toggle_silence_auto_stop {
-                                let ms = self.voice.silence_ms;
+                            } else if auto_stop != self.voice.settings.toggle_silence_auto_stop {
+                                let ms = self.voice.settings.toggle_silence_ms;
                                 self.save_voice_option("静音设置已保存。", |path| {
                                     save_toggle_silence(path, auto_stop, ms)
                                 });
                             }
                         });
+                        if toggle {
+                            ui.text("可直接输入秒数，例如 3 或 2.5，再点保存时长。")
+                                .text_sm();
+                        }
                     });
                 });
 
