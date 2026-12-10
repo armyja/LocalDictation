@@ -123,7 +123,11 @@ pub(crate) mod app {
 
     struct LiveSession {
         session_id: u64,
-        target: EditTarget,
+        target: Option<EditTarget>,
+        delivered_chars: usize,
+        latest_text: String,
+        next_target_probe: Instant,
+        preview_blocked: bool,
         live_output: bool,
         template: bool,
         recording_indicator: Option<crate::recording_indicator::RecordingIndicator>,
@@ -137,9 +141,64 @@ pub(crate) mod app {
     // the resident loop below owns one CorrFixtureApplyState.
 
     impl LiveSession {
-        fn target_ids(&self) -> (isize, isize) {
-            self.target.target_ids()
+        fn refresh_target(&mut self, force: bool) -> bool {
+            if self.target.as_ref().is_some_and(EditTarget::retains_focus) {
+                return false;
+            }
+            if let Some(mut old) = self.target.take() {
+                let written = old.written_chars();
+                if written > 0 {
+                    self.delivered_chars =
+                        undelivered_start(&self.latest_text, self.delivered_chars) + written;
+                }
+                old.cancel();
+                self.preview = StablePreview::new();
+                self.preview_blocked = false;
+                self.next_target_probe = Instant::now();
+            }
+            if !force && Instant::now() < self.next_target_probe {
+                return false;
+            }
+            self.next_target_probe = Instant::now() + Duration::from_millis(180);
+            self.target = EditTarget::open(self.session_id).ok();
+            self.target.is_some()
         }
+
+        fn refresh_indicator(&mut self, settings: &VoiceSettings) {
+            let editable = self.target.as_ref().is_some_and(|target| {
+                target.tier() != ld_core::text_target::CapabilityTier::FocusedKeyboardOnly
+            });
+            if editable && settings.recording_indicator && self.recording_indicator.is_none() {
+                self.recording_indicator = crate::recording_indicator::RecordingIndicator::show(
+                    true,
+                    settings.recording_indicator_opacity,
+                )
+                .unwrap_or_else(|error| {
+                    note_error(&format!("录音提示打开失败：{error}"));
+                    None
+                });
+            } else if !editable {
+                self.recording_indicator = None;
+            }
+        }
+    }
+
+    fn undelivered_start(text: &str, delivered_chars: usize) -> usize {
+        if delivered_chars == 0 {
+            return 0;
+        }
+        delivered_chars
+            + text
+                .chars()
+                .skip(delivered_chars)
+                .take_while(|ch| ch.is_whitespace())
+                .count()
+    }
+
+    fn undelivered_text(text: &str, delivered_chars: usize) -> &str {
+        text.char_indices()
+            .nth(undelivered_start(text, delivered_chars))
+            .map_or("", |(offset, _)| &text[offset..])
     }
 
     /// Post-voice-edit learning watch armed at finalize (Python
@@ -613,25 +672,21 @@ pub(crate) mod app {
                                 &voice_settings,
                                 &message,
                             );
-                        } else if let Some(result) = session.as_mut().map(|live| {
-                            match live.target.matches(live.session_id) {
-                                Ok(true) => flush_due_preview(live),
-                                Ok(false) => {
-                                    Err("输入焦点或目标文字发生变化；已停止上屏".to_string())
-                                }
-                                Err(error) => Err(error),
-                            }
-                        }) {
+                        } else if let Some(live) = session
+                            .as_mut()
+                            .filter(|live| !live.finalizing && !live.template)
+                        {
+                            let rebound = live.refresh_target(false);
+                            live.refresh_indicator(&voice_settings);
+                            let result = if rebound {
+                                let latest = live.latest_text.clone();
+                                offer_preview(live, &latest, false)
+                            } else {
+                                flush_due_preview(live)
+                            };
                             if let Err(error) = result {
-                                cancel_session(
-                                    &mut machine,
-                                    &mut session,
-                                    &mut capture,
-                                    &worker_sender,
-                                    Some(&mut window),
-                                    &voice_settings,
-                                    &error,
-                                );
+                                note(&format!("diag preview paused: {error}"));
+                                live.preview_blocked = true;
                             }
                         }
                     }
@@ -735,23 +790,15 @@ pub(crate) mod app {
                         WorkerEvent::Partial {
                             session_id, text, ..
                         } => {
-                            let result = session.as_mut().and_then(|live| {
-                                if live.session_id == session_id && !live.finalizing {
-                                    Some(offer_preview(live, &text, false))
-                                } else {
-                                    None
+                            if let Some(live) = session.as_mut().filter(|live| {
+                                live.session_id == session_id && !live.finalizing && !live.template
+                            }) {
+                                live.refresh_target(false);
+                                live.refresh_indicator(&voice_settings);
+                                if let Err(error) = offer_preview(live, &text, false) {
+                                    note(&format!("diag preview paused: {error}"));
+                                    live.preview_blocked = true;
                                 }
-                            });
-                            if let Some(Err(error)) = result {
-                                cancel_session(
-                                    &mut machine,
-                                    &mut session,
-                                    &mut capture,
-                                    &worker_sender,
-                                    Some(&mut window),
-                                    &voice_settings,
-                                    &error,
-                                );
                             }
                         }
                         WorkerEvent::SilenceReached { session_id } => {
@@ -773,7 +820,11 @@ pub(crate) mod app {
                                                 .as_mut()
                                                 .expect("session checked above")
                                                 .target
-                                                .insert_template(session_id, body)
+                                                .as_mut()
+                                                .ok_or("没有可写入的输入框".to_string())
+                                                .and_then(|target| {
+                                                    target.insert_template(session_id, body)
+                                                })
                                         });
                                     machine.handle(HotkeyEvent::Finalized { session_id });
                                     session = None;
@@ -785,6 +836,15 @@ pub(crate) mod app {
                                             window.notify("未能插入语音模板", &error);
                                         }
                                     }
+                                    continue;
+                                }
+                                let live = session.as_mut().expect("session checked above");
+                                let segment =
+                                    undelivered_text(&text, live.delivered_chars).to_string();
+                                if live.target.is_none() {
+                                    machine.handle(HotkeyEvent::Finalized { session_id });
+                                    session = None;
+                                    window.set_status(&ready_status(&voice_settings), false);
                                     continue;
                                 }
                                 let result = offer_preview(
@@ -812,17 +872,21 @@ pub(crate) mod app {
                                     if learn_profile
                                         .as_ref()
                                         .is_some_and(|profile| profile.learning_enabled())
-                                        && text.chars().count() <= 512
+                                        && !segment.is_empty()
+                                        && segment.chars().count() <= 512
                                     {
-                                        let (watch_active, watch_control) =
-                                            session.as_ref().expect("live session").target_ids();
+                                        let (watch_active, watch_control) = session
+                                            .as_ref()
+                                            .and_then(|live| live.target.as_ref())
+                                            .expect("target checked above")
+                                            .target_ids();
                                         let watch_app_id =
                                             win32::foreground_process_name(watch_active)
                                                 .unwrap_or_default();
                                         let _ = worker_sender.send(WorkerCommand::EditWatchArmed {
                                             control: watch_control,
-                                            final_text: text.clone(),
-                                            raw_text: text.clone(),
+                                            final_text: segment.clone(),
+                                            raw_text: segment.clone(),
                                             utterance_id: ld_core::utterance_store::next_uuid_hex(),
                                             app_id: watch_app_id,
                                         });
@@ -830,12 +894,12 @@ pub(crate) mod app {
                                     // Post-final correction bar: offer a fix
                                     // when the finalized text ends with a
                                     // high-confidence near-homophone span.
-                                    if !text.is_empty() {
+                                    if !segment.is_empty() {
                                         // gate63: a real correction offer supersedes any
                                         // pending synthetic-fixture registration.
                                         if offer_post_final_correction(
                                             session.as_mut().expect("live session"),
-                                            &text,
+                                            &segment,
                                             &settings_path,
                                         )
                                         .is_some()
@@ -1010,55 +1074,6 @@ pub(crate) mod app {
                             false
                         });
                         note(&format!("diag live output: enabled={live_output}"));
-                        let target = match EditTarget::open(session_id) {
-                            Ok(target) => target,
-                            Err(error) => {
-                                machine.handle(HotkeyEvent::Cancel);
-                                note(&format!("diag start discarded: {error}"));
-                                window.set_status(&ready_status(&voice_settings), false);
-                                continue;
-                            }
-                        };
-                        let show_indicator = voice_settings.recording_indicator
-                            && target.tier()
-                                != ld_core::text_target::CapabilityTier::FocusedKeyboardOnly;
-                        let early_indicator = crate::recording_indicator::RecordingIndicator::show(
-                            show_indicator,
-                            voice_settings.recording_indicator_opacity,
-                        )
-                        .unwrap_or_else(|error| {
-                            note_error(&format!("录音提示打开失败：{error}"));
-                            None
-                        });
-                        note(&format!(
-                            "diag arm stage: target+indicator={}ms",
-                            arm_started.elapsed().as_millis()
-                        ));
-                        let context_started = Instant::now();
-                        let mut target = target;
-                        let context = match target.verified_nearby_context(session_id) {
-                            Ok(context) => context,
-                            Err(error) => {
-                                machine.handle(HotkeyEvent::Cancel);
-                                note_error(&format!("diag start context: {error}"));
-                                window.set_status(&ready_status(&voice_settings), false);
-                                continue;
-                            }
-                        };
-                        let process_name =
-                            match win32::foreground_process_name(target.active_window()) {
-                                Ok(name) => name,
-                                Err(error) => {
-                                    eprintln!(
-                                        "ld-windows: foreground process name unavailable: {error}"
-                                    );
-                                    String::new()
-                                }
-                            };
-                        note(&format!(
-                            "diag arm stage: context+process={}ms",
-                            context_started.elapsed().as_millis()
-                        ));
                         if capture.as_ref().and_then(Router::stream_fault).is_some() {
                             capture = None;
                         }
@@ -1079,6 +1094,17 @@ pub(crate) mod app {
                                 continue;
                             }
                         };
+                        let mut target = EditTarget::open(session_id).ok();
+                        let context = target
+                            .as_mut()
+                            .and_then(|target| target.verified_nearby_context(session_id).ok())
+                            .unwrap_or_default();
+                        let process_name = target
+                            .as_ref()
+                            .and_then(|target| {
+                                win32::foreground_process_name(target.active_window()).ok()
+                            })
+                            .unwrap_or_default();
                         if worker_sender
                             .send(WorkerCommand::Start {
                                 session_id,
@@ -1111,13 +1137,20 @@ pub(crate) mod app {
                         session = Some(LiveSession {
                             session_id,
                             target,
+                            delivered_chars: 0,
+                            latest_text: String::new(),
+                            next_target_probe: Instant::now(),
+                            preview_blocked: false,
                             live_output: live_output && !template,
                             template,
-                            recording_indicator: early_indicator,
+                            recording_indicator: None,
                             finalizing: false,
                             preview: StablePreview::new(),
                             started_at: Instant::now(),
                         });
+                        if let Some(live) = session.as_mut() {
+                            live.refresh_indicator(&voice_settings);
+                        }
                         let status = if template {
                             "正在听取模板口令".to_string()
                         } else {
@@ -1130,6 +1163,9 @@ pub(crate) mod app {
                             .as_ref()
                             .is_some_and(|live| live.session_id == session_id && !live.finalizing);
                         if should_finish {
+                            if let Some(live) = session.as_mut().filter(|live| !live.template) {
+                                live.refresh_target(true);
+                            }
                             if let Some(microphone) = capture.as_ref() {
                                 microphone.disarm();
                             }
@@ -1345,7 +1381,9 @@ pub(crate) mod app {
             "diag session cancel had_session={had_session} cancel_generation={generation} message={message}"
         ));
         if let Some(mut live) = live_taken {
-            live.target.cancel();
+            if let Some(target) = live.target.as_mut() {
+                target.cancel();
+            }
             let _ = machine.handle(HotkeyEvent::Cancel);
             // Tell the worker before closing the capture: a Cancel queued
             // while the audio channel is still alive lets the worker drop the
@@ -1437,13 +1475,28 @@ pub(crate) mod app {
         formatted: &str,
         is_final: bool,
     ) -> Result<(), String> {
-        if !is_final && !live.live_output {
+        if !is_final {
+            formatted.clone_into(&mut live.latest_text);
+        }
+        if live.target.is_none() || !is_final && (!live.live_output || live.preview_blocked) {
             return Ok(());
         }
+        if is_final && live.preview_blocked {
+            return Err("写入状态无法确认".into());
+        }
+        let formatted = undelivered_text(formatted, live.delivered_chars);
         let previous = live.preview.visible().to_string();
         let now = live.started_at.elapsed().as_secs_f64();
         if let Some(next) = live.preview.offer(formatted, now, is_final) {
             apply_preview(live, &previous, &next, is_final)?;
+        } else if is_final
+            && live
+                .target
+                .as_ref()
+                .is_some_and(|target| !target.has_written(formatted))
+        {
+            // A keyboard-only target may have deferred the identical partial.
+            apply_preview(live, &previous, formatted, true)?;
         }
         Ok(())
     }
@@ -1462,8 +1515,8 @@ pub(crate) mod app {
             Ok(profile) => profile,
             Err(_) => return None,
         };
-        let nearby = live
-            .target
+        let target = live.target.as_mut()?;
+        let nearby = target
             .verified_nearby_context(live.session_id)
             .unwrap_or_default();
         let now_ns = std::time::SystemTime::now()
@@ -1480,15 +1533,15 @@ pub(crate) mod app {
             ld_core::correction_protocol::wrong_span_utf16(text, &suggestion);
         // gate38: document coordinates via the target's write offset; a
         // relative span against a residual document rejected every correction.
-        let Some((start, end)) = live.target.absolute_correction_span(rel_start, rel_end) else {
+        let Some((start, end)) = target.absolute_correction_span(rel_start, rel_end) else {
             note("diag correction bar: span unmappable (no write offset recorded)");
             return None;
         };
-        let (active, control) = live.target_ids();
+        let (active, control) = target.target_ids();
         let _ = active;
         // gate35: the keyboard tier's apply state is captured once, after the
         // commit write, and travels owned into the correction-bar thread.
-        let apply_state = live.target.capture_apply_state();
+        let apply_state = target.capture_apply_state();
         let init = ld_core::correction_protocol::CorrectionInit {
             wrong: suggestion.wrong.clone(),
             right: String::new(),
@@ -1765,7 +1818,11 @@ pub(crate) mod app {
             template: false,
             recording_indicator: None,
             session_id: *corr_counter,
-            target,
+            target: Some(target),
+            delivered_chars: 0,
+            latest_text: String::new(),
+            next_target_probe: Instant::now(),
+            preview_blocked: false,
             finalizing: true,
             preview: StablePreview::new(),
             started_at: Instant::now(),
@@ -1784,7 +1841,10 @@ pub(crate) mod app {
         note(&format!(
             "diag corr fixture: injected_len={} readback={}",
             text.chars().count(),
-            live.target.readback_provenance()
+            live.target
+                .as_ref()
+                .expect("fixture target")
+                .readback_provenance()
         ));
         if offer_correction {
             if let Some(registered) = offer_post_final_correction(&mut live, text, settings_path) {
@@ -2046,7 +2106,7 @@ pub(crate) mod app {
     }
 
     fn flush_due_preview(live: &mut LiveSession) -> Result<(), String> {
-        if !live.live_output {
+        if !live.live_output || live.target.is_none() || live.preview_blocked {
             return Ok(());
         }
         let previous = live.preview.visible().to_string();
@@ -2065,12 +2125,17 @@ pub(crate) mod app {
         next: &str,
         is_final: bool,
     ) -> Result<(), String> {
-        if matches!(&live.target, EditTarget::Native(_)) {
+        let Some(target) = live.target.as_mut() else {
+            return Ok(());
+        };
+        if is_final && !target.matches(live.session_id)? {
+            return Err("松键后的输入焦点已变化".into());
+        }
+        if matches!(target, EditTarget::Native(_)) {
             ld_core::typing_delta(previous, next)
                 .map_err(|error| format!("{error}；已停止修改输入框"))?;
         }
-        live.target
-            .replace_own_text(live.session_id, next, is_final)
+        target.replace_own_text(live.session_id, next, is_final)
     }
 
     fn spawn_recognizer(
@@ -2656,6 +2721,17 @@ pub(crate) mod app {
     mod tests {
         use super::*;
         use std::process::Command;
+
+        #[test]
+        fn routed_segments_skip_only_already_delivered_characters() {
+            assert_eq!(undelivered_text("先说的", 0), "先说的");
+            assert_eq!(undelivered_text("第一段 第二段", 3), "第二段");
+            assert_eq!(undelivered_text("第一段", 3), "");
+            assert_eq!(undelivered_text("短", 3), "");
+            let text = "第一段 第二段 第三段";
+            let second_start = undelivered_start(text, 3);
+            assert_eq!(undelivered_text(text, second_start + 3), "第三段");
+        }
 
         #[test]
         fn action_names_label_every_machine_outcome_for_the_log() {

@@ -1086,7 +1086,9 @@ impl KeyboardTarget {
 
     /// Identity-based match for the transient-HWND keyboard tier.
     pub fn matches(&mut self, _session_id: u64) -> Result<bool, String> {
-        Ok(self.identity_stable() && win32::foreground_window() == self.target.active)
+        Ok(self.identity_stable()
+            && win32::foreground_window() == self.target.active
+            && self.check_keyboard_focus().is_ok())
     }
 }
 
@@ -1684,6 +1686,32 @@ impl EditTarget {
                 other,
                 observed.uia,
             )?)),
+        }
+    }
+
+    fn written_text(&self) -> &[u16] {
+        match self {
+            Self::Native(target) => &target.previous,
+            Self::Keyboard(target) => &target.written,
+        }
+    }
+
+    pub fn written_chars(&self) -> usize {
+        char::decode_utf16(self.written_text().iter().copied()).count()
+    }
+
+    pub fn has_written(&self, text: &str) -> bool {
+        self.written_text().iter().copied().eq(text.encode_utf16())
+    }
+
+    pub fn retains_focus(&self) -> bool {
+        match self {
+            Self::Native(target) => focused_target() == Some(target.target),
+            Self::Keyboard(target) => {
+                target.identity_stable()
+                    && win32::foreground_window() == target.target.active
+                    && target.check_keyboard_focus().is_ok()
+            }
         }
     }
 
