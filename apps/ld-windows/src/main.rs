@@ -38,13 +38,13 @@ pub(crate) mod app {
     };
 
     use crate::audio::{self, CapturePacket, MonoResampler, Router};
-    use crate::input::EditTarget;
+    use crate::input::{EditTarget, FocusTarget};
     use crate::silence_stop::SilenceAutoStop;
     #[cfg(windows)]
     use crate::uia_metadata;
     use crate::win32::{self, NativeWindow};
     use ld_core::voice_settings::{read_voice_settings, DictationMode, VoiceSettings};
-    use ld_windows::mouse_hook::MouseHook;
+    use ld_windows::mouse_hook::{edit_input_generation, MouseHook};
 
     const CHUNK_SAMPLES: usize = CHUNK_BYTES / 2;
     /// Idle worker tick used only for the post-voice-edit learning watch.
@@ -126,7 +126,8 @@ pub(crate) mod app {
         target: Option<EditTarget>,
         delivered_chars: usize,
         latest_text: String,
-        next_target_probe: Instant,
+        output_focus: Option<(FocusTarget, u64)>,
+        written: String,
         preview_blocked: bool,
         live_output: bool,
         template: bool,
@@ -141,28 +142,35 @@ pub(crate) mod app {
     // the resident loop below owns one CorrFixtureApplyState.
 
     impl LiveSession {
-        fn refresh_target(&mut self, force: bool) -> bool {
-            if self.target.as_ref().is_some_and(EditTarget::retains_focus) {
-                return false;
-            }
-            if let Some(mut old) = self.target.take() {
-                let written = old.written_chars();
-                if written > 0 {
-                    self.delivered_chars =
-                        undelivered_start(&self.latest_text, self.delivered_chars) + written;
-                }
-                old.cancel();
-                self.preview = StablePreview::new();
-                self.preview_blocked = false;
-                self.next_target_probe = Instant::now();
-            }
-            if !force && Instant::now() < self.next_target_probe {
-                return false;
-            }
-            self.next_target_probe = Instant::now() + Duration::from_millis(180);
-            self.target = EditTarget::open(self.session_id).ok();
-            self.target.is_some()
+        fn refresh_output_focus(&mut self) -> bool {
+            self.rebind_output(current_output_focus())
         }
+
+        fn rebind_output(&mut self, focus: Option<(FocusTarget, u64)>) -> bool {
+            if self.output_focus == focus {
+                return false;
+            }
+            self.output_focus = focus;
+            if !self.written.is_empty() {
+                self.delivered_chars = undelivered_start(&self.latest_text, self.delivered_chars)
+                    + self.written.chars().count();
+                self.written.clear();
+            }
+            self.preview = StablePreview::new();
+            self.preview_blocked = false;
+            true
+        }
+    }
+
+    fn current_output_focus() -> Option<(FocusTarget, u64)> {
+        let active = win32::foreground_window();
+        if active == 0 {
+            return None;
+        }
+        let focus = win32::gui_thread_focus()
+            .filter(|(window, _)| *window == active)
+            .map_or(0, |(_, focus)| focus);
+        Some((FocusTarget { active, focus }, edit_input_generation()))
     }
 
     fn undelivered_start(text: &str, delivered_chars: usize) -> usize {
@@ -657,7 +665,7 @@ pub(crate) mod app {
                         } else if let Some(live) = session.as_mut().filter(|live| {
                             !live.finalizing && live.live_output && !live.latest_text.is_empty()
                         }) {
-                            let rebound = live.refresh_target(false);
+                            let rebound = live.refresh_output_focus();
                             let result = if rebound {
                                 let latest = live.latest_text.clone();
                                 offer_preview(live, &latest, false)
@@ -774,7 +782,7 @@ pub(crate) mod app {
                                 live.session_id == session_id && !live.finalizing && !live.template
                             }) {
                                 if live.live_output && !text.is_empty() {
-                                    live.refresh_target(false);
+                                    live.refresh_output_focus();
                                 }
                                 if let Err(error) = offer_preview(live, &text, false) {
                                     note(&format!("diag preview paused: {error}"));
@@ -820,19 +828,10 @@ pub(crate) mod app {
                                     continue;
                                 }
                                 let live = session.as_mut().expect("session checked above");
+                                live.refresh_output_focus();
                                 let segment =
                                     undelivered_text(&text, live.delivered_chars).to_string();
-                                if live.target.is_none() {
-                                    machine.handle(HotkeyEvent::Finalized { session_id });
-                                    session = None;
-                                    window.set_status(&ready_status(&voice_settings), false);
-                                    continue;
-                                }
-                                let result = offer_preview(
-                                    session.as_mut().expect("session checked above"),
-                                    &text,
-                                    true,
-                                );
+                                let result = offer_preview(live, &text, true);
                                 if let Err(error) = result {
                                     cancel_session(
                                         &mut machine,
@@ -856,21 +855,23 @@ pub(crate) mod app {
                                         && !segment.is_empty()
                                         && segment.chars().count() <= 512
                                     {
-                                        let (watch_active, watch_control) = session
-                                            .as_ref()
-                                            .and_then(|live| live.target.as_ref())
-                                            .expect("target checked above")
-                                            .target_ids();
-                                        let watch_app_id =
-                                            win32::foreground_process_name(watch_active)
-                                                .unwrap_or_default();
-                                        let _ = worker_sender.send(WorkerCommand::EditWatchArmed {
-                                            control: watch_control,
-                                            final_text: segment.clone(),
-                                            raw_text: segment.clone(),
-                                            utterance_id: ld_core::utterance_store::next_uuid_hex(),
-                                            app_id: watch_app_id,
+                                        let focus = live.output_focus.filter(|(focus, _)| {
+                                            focus.focus != 0 && !live.written.is_empty()
                                         });
+                                        if let Some((focus, _)) = focus {
+                                            let app_id =
+                                                win32::foreground_process_name(focus.active)
+                                                    .unwrap_or_default();
+                                            let _ =
+                                                worker_sender.send(WorkerCommand::EditWatchArmed {
+                                                    control: focus.focus,
+                                                    final_text: segment.clone(),
+                                                    raw_text: segment,
+                                                    utterance_id:
+                                                        ld_core::utterance_store::next_uuid_hex(),
+                                                    app_id,
+                                                });
+                                        }
                                     }
                                     if worker_sender
                                         .send(WorkerCommand::FinalAccepted {
@@ -1104,7 +1105,8 @@ pub(crate) mod app {
                             target: None,
                             delivered_chars: 0,
                             latest_text: String::new(),
-                            next_target_probe: Instant::now(),
+                            output_focus: None,
+                            written: String::new(),
                             preview_blocked: false,
                             live_output: live_output && !template,
                             template,
@@ -1145,7 +1147,9 @@ pub(crate) mod app {
                                     if let Some(live) = session.as_mut() {
                                         live.finalizing = true;
                                         live.recording_indicator = None;
-                                        live.refresh_target(true);
+                                        if live.template {
+                                            live.target = EditTarget::open(session_id).ok();
+                                        }
                                     }
                                     window.set_status("正在定稿", false);
                                 }
@@ -1438,7 +1442,7 @@ pub(crate) mod app {
         if !is_final {
             formatted.clone_into(&mut live.latest_text);
         }
-        if live.target.is_none() || !is_final && (!live.live_output || live.preview_blocked) {
+        if !is_final && (!live.live_output || live.preview_blocked) {
             return Ok(());
         }
         if is_final && live.preview_blocked {
@@ -1449,13 +1453,7 @@ pub(crate) mod app {
         let now = live.started_at.elapsed().as_secs_f64();
         if let Some(next) = live.preview.offer(formatted, now, is_final) {
             apply_preview(live, &previous, &next, is_final)?;
-        } else if is_final
-            && live
-                .target
-                .as_ref()
-                .is_some_and(|target| !target.has_written(formatted))
-        {
-            // A keyboard-only target may have deferred the identical partial.
+        } else if is_final {
             apply_preview(live, &previous, formatted, true)?;
         }
         Ok(())
@@ -1781,7 +1779,8 @@ pub(crate) mod app {
             target: Some(target),
             delivered_chars: 0,
             latest_text: String::new(),
-            next_target_probe: Instant::now(),
+            output_focus: None,
+            written: String::new(),
             preview_blocked: false,
             finalizing: true,
             preview: StablePreview::new(),
@@ -2066,15 +2065,14 @@ pub(crate) mod app {
     }
 
     fn flush_due_preview(live: &mut LiveSession) -> Result<(), String> {
-        if !live.live_output || live.target.is_none() || live.preview_blocked {
+        if !live.live_output || live.preview_blocked {
             return Ok(());
         }
-        let previous = live.preview.visible().to_string();
         let now = live.started_at.elapsed().as_secs_f64();
-        if let Some(next) = live.preview.flush(now) {
-            // gate56: the idle flush is not the final write; an unreplaceable
-            // target defers here and the real final writes once.
-            apply_preview(live, &previous, &next, false)?;
+        let _ = live.preview.flush(now);
+        if live.preview.visible() != live.written {
+            let next = live.preview.visible().to_string();
+            apply_preview(live, "", &next, false)?;
         }
         Ok(())
     }
@@ -2085,17 +2083,48 @@ pub(crate) mod app {
         next: &str,
         is_final: bool,
     ) -> Result<(), String> {
-        let Some(target) = live.target.as_mut() else {
+        // The correction fixture still exercises the verified write route.
+        if let Some(target) = live.target.as_mut() {
+            if is_final && !target.matches(live.session_id)? {
+                return Err("松键后的输入焦点已变化".into());
+            }
+            if matches!(target, EditTarget::Native(_)) {
+                ld_core::typing_delta(previous, next)
+                    .map_err(|error| format!("{error}；已停止修改输入框"))?;
+            }
+            return target.replace_own_text(live.session_id, next, is_final);
+        }
+
+        let Ok((remove, inserted, normalized)) = ld_core::typing_delta(&live.written, next) else {
+            note("diag live delta skipped: unsafe Unicode suffix revision");
             return Ok(());
         };
-        if is_final && !target.matches(live.session_id)? {
-            return Err("松键后的输入焦点已变化".into());
+        if remove == 0 && inserted.is_empty() {
+            return Ok(());
         }
-        if matches!(target, EditTarget::Native(_)) {
-            ld_core::typing_delta(previous, next)
-                .map_err(|error| format!("{error}；已停止修改输入框"))?;
+        let Some((focus, _)) = live.output_focus else {
+            return Ok(());
+        };
+        if !is_final && (focus.focus == 0 || win32::pointer_button_down()) {
+            return Ok(());
         }
-        target.replace_own_text(live.session_id, next, is_final)
+        if win32::modifier_key_down() {
+            return if is_final {
+                Err("检测到组合键，已停止上屏".into())
+            } else {
+                Ok(())
+            };
+        }
+        if crate::input::is_native_password_edit(focus.focus) {
+            return Ok(());
+        }
+        if current_output_focus() != live.output_focus {
+            return Ok(());
+        }
+        let text: Vec<u16> = inserted.encode_utf16().collect();
+        win32::send_unicode_backspaces_then(remove, &text)?;
+        live.written = normalized;
+        Ok(())
     }
 
     fn spawn_recognizer(
@@ -2691,6 +2720,37 @@ pub(crate) mod app {
             let text = "第一段 第二段 第三段";
             let second_start = undelivered_start(text, 3);
             assert_eq!(undelivered_text(text, second_start + 3), "第三段");
+        }
+
+        #[test]
+        fn a_click_in_the_same_window_freezes_written_text_and_preserves_unsent_text() {
+            let target = FocusTarget {
+                active: 1,
+                focus: 2,
+            };
+            let mut live = LiveSession {
+                session_id: 1,
+                target: None,
+                delivered_chars: 0,
+                latest_text: "第一段 第二段".into(),
+                output_focus: Some((target, 7)),
+                written: "第一段".into(),
+                preview_blocked: false,
+                live_output: true,
+                template: false,
+                recording_indicator: None,
+                finalizing: false,
+                preview: StablePreview::new(),
+                started_at: Instant::now(),
+            };
+            assert!(!live.rebind_output(Some((target, 7))));
+            assert_eq!(live.written, "第一段");
+            assert!(live.rebind_output(Some((target, 8))));
+            assert!(live.written.is_empty());
+            assert_eq!(
+                undelivered_text(&live.latest_text, live.delivered_chars),
+                "第二段"
+            );
         }
 
         #[test]

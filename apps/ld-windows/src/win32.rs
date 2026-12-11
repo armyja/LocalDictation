@@ -1123,6 +1123,12 @@ pub fn set_selection(hwnd: Hwnd, start: usize, end: usize) -> Result<(), String>
     Ok(())
 }
 
+pub fn pointer_button_down() -> bool {
+    [0x01, 0x02, 0x04]
+        .iter()
+        .any(|key| unsafe { GetAsyncKeyState(*key) } as u16 & 0x8000 != 0)
+}
+
 pub fn modifier_key_down() -> bool {
     [0x10, 0x11, 0x12, 0x5B, 0x5C]
         .iter()

@@ -1691,32 +1691,6 @@ impl EditTarget {
         }
     }
 
-    fn written_text(&self) -> &[u16] {
-        match self {
-            Self::Native(target) => &target.previous,
-            Self::Keyboard(target) => &target.written,
-        }
-    }
-
-    pub fn written_chars(&self) -> usize {
-        char::decode_utf16(self.written_text().iter().copied()).count()
-    }
-
-    pub fn has_written(&self, text: &str) -> bool {
-        self.written_text().iter().copied().eq(text.encode_utf16())
-    }
-
-    pub fn retains_focus(&self) -> bool {
-        match self {
-            Self::Native(target) => focused_target() == Some(target.target),
-            Self::Keyboard(target) => {
-                target.identity_stable()
-                    && win32::foreground_window() == target.target.active
-                    && target.check_keyboard_focus().is_ok()
-            }
-        }
-    }
-
     pub fn target_ids(&self) -> (isize, isize) {
         match self {
             Self::Native(target) => target.target_ids(),
@@ -1911,6 +1885,13 @@ fn nearby_context_from_snapshot(
     let left = String::from_utf16_lossy(&initial[left_start..selection_start]);
     let right = String::from_utf16_lossy(&initial[selection_end..right_end]);
     Ok(format!("{left}{right}"))
+}
+
+pub fn is_native_password_edit(control: isize) -> bool {
+    control != 0
+        && win32::window_style(control) & ES_PASSWORD != 0
+        && win32::window_class(control)
+            .is_ok_and(|class| ld_core::text_target::is_native_edit_class(&class))
 }
 
 pub fn focused_target() -> Option<FocusTarget> {

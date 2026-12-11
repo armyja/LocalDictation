@@ -21,6 +21,8 @@ use std::thread::JoinHandle;
 
 use ld_core::hotkey::HotkeyEvent;
 use ld_core::hotkey_binding::DictationBinding;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_INVALID_THREAD_ID, HWND, LPARAM, LRESULT, WAIT_OBJECT_0,
     WPARAM,
@@ -30,8 +32,9 @@ use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, Se
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetPropW, MsgWaitForMultipleObjectsEx,
     PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PM_REMOVE,
+    QS_ALLINPUT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// `WM_XBUTTONDOWN` / `WM_XBUTTONUP` (kept local so classification is pure
@@ -201,6 +204,13 @@ impl HookState {
     }
 }
 
+static EDIT_INPUT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// A physical edit or pointer press can move the caret within one HWND.
+pub fn edit_input_generation() -> u64 {
+    EDIT_INPUT_GENERATION.load(Ordering::Acquire)
+}
+
 unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
         let info = &*(lparam as *const MSLLHOOKSTRUCT);
@@ -212,6 +222,14 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
         });
         if handled {
             return 1;
+        }
+        if info.flags & LLMHF_INJECTED == 0
+            && matches!(
+                wparam as u32,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+            )
+        {
+            EDIT_INPUT_GENERATION.fetch_add(1, Ordering::Release);
         }
     }
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
@@ -228,6 +246,9 @@ unsafe extern "system" fn key_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM)
         });
         if handled {
             return 1;
+        }
+        if info.flags & LLKHF_INJECTED == 0 && matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            EDIT_INPUT_GENERATION.fetch_add(1, Ordering::Release);
         }
     }
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
@@ -258,22 +279,15 @@ fn hook_thread(
         })
     });
 
-    // Register only the device types used by the bindings. Both callbacks
-    // run on this thread and share its event channel and shutdown handshake.
+    // Watch both devices so a manual edit can end ownership of a preview,
+    // including when only one device is configured as a dictation trigger.
     type HookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
-    let devices: [(i32, HookProc, &str, bool); 2] = [
-        (WH_MOUSE_LL, mouse_ll_proc, "WH_MOUSE_LL", true),
-        (WH_KEYBOARD_LL, key_ll_proc, "WH_KEYBOARD_LL", false),
+    let devices: [(i32, HookProc, &str); 2] = [
+        (WH_MOUSE_LL, mouse_ll_proc, "WH_MOUSE_LL"),
+        (WH_KEYBOARD_LL, key_ll_proc, "WH_KEYBOARD_LL"),
     ];
     let mut hooks = Vec::with_capacity(devices.len());
-    for (hook_id, hook_proc, hook_name, mouse) in devices {
-        if !bindings
-            .iter()
-            .flatten()
-            .any(|binding| binding.is_mouse() == mouse)
-        {
-            continue;
-        }
+    for (hook_id, hook_proc, hook_name) in devices {
         let hook = unsafe {
             SetWindowsHookExW(
                 hook_id,
