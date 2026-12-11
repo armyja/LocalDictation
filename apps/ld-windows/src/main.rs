@@ -163,24 +163,6 @@ pub(crate) mod app {
             self.target = EditTarget::open(self.session_id).ok();
             self.target.is_some()
         }
-
-        fn refresh_indicator(&mut self, settings: &VoiceSettings) {
-            let editable = self.target.as_ref().is_some_and(|target| {
-                target.tier() != ld_core::text_target::CapabilityTier::FocusedKeyboardOnly
-            });
-            if editable && settings.recording_indicator && self.recording_indicator.is_none() {
-                self.recording_indicator = crate::recording_indicator::RecordingIndicator::show(
-                    true,
-                    settings.recording_indicator_opacity,
-                )
-                .unwrap_or_else(|error| {
-                    note_error(&format!("录音提示打开失败：{error}"));
-                    None
-                });
-            } else if !editable {
-                self.recording_indicator = None;
-            }
-        }
     }
 
     fn undelivered_start(text: &str, delivered_chars: usize) -> usize {
@@ -672,12 +654,10 @@ pub(crate) mod app {
                                 &voice_settings,
                                 &message,
                             );
-                        } else if let Some(live) = session
-                            .as_mut()
-                            .filter(|live| !live.finalizing && !live.template)
-                        {
+                        } else if let Some(live) = session.as_mut().filter(|live| {
+                            !live.finalizing && live.live_output && !live.latest_text.is_empty()
+                        }) {
                             let rebound = live.refresh_target(false);
-                            live.refresh_indicator(&voice_settings);
                             let result = if rebound {
                                 let latest = live.latest_text.clone();
                                 offer_preview(live, &latest, false)
@@ -793,8 +773,9 @@ pub(crate) mod app {
                             if let Some(live) = session.as_mut().filter(|live| {
                                 live.session_id == session_id && !live.finalizing && !live.template
                             }) {
-                                live.refresh_target(false);
-                                live.refresh_indicator(&voice_settings);
+                                if live.live_output && !text.is_empty() {
+                                    live.refresh_target(false);
+                                }
                                 if let Err(error) = offer_preview(live, &text, false) {
                                     note(&format!("diag preview paused: {error}"));
                                     live.preview_blocked = true;
@@ -890,23 +871,6 @@ pub(crate) mod app {
                                             utterance_id: ld_core::utterance_store::next_uuid_hex(),
                                             app_id: watch_app_id,
                                         });
-                                    }
-                                    // Post-final correction bar: offer a fix
-                                    // when the finalized text ends with a
-                                    // high-confidence near-homophone span.
-                                    if !segment.is_empty() {
-                                        // gate63: a real correction offer supersedes any
-                                        // pending synthetic-fixture registration.
-                                        if offer_post_final_correction(
-                                            session.as_mut().expect("live session"),
-                                            &segment,
-                                            &settings_path,
-                                        )
-                                        .is_some()
-                                        {
-                                            pending_fixture_apply.clear();
-                                            note("diag corr fixture apply: pending invalidated by real correction offer");
-                                        }
                                     }
                                     if worker_sender
                                         .send(WorkerCommand::FinalAccepted {
@@ -1064,6 +1028,15 @@ pub(crate) mod app {
                             continue;
                         }
                         let arm_started = Instant::now();
+                        let recording_indicator =
+                            crate::recording_indicator::RecordingIndicator::show(
+                                voice_settings.recording_indicator,
+                                voice_settings.recording_indicator_opacity,
+                            )
+                            .unwrap_or_else(|error| {
+                                note_error(&format!("录音提示打开失败：{error}"));
+                                None
+                            });
                         let live_output = ld_core::settings_write::read_boolean_setting(
                             &settings_path,
                             "live_output",
@@ -1094,24 +1067,16 @@ pub(crate) mod app {
                                 continue;
                             }
                         };
-                        let mut target = EditTarget::open(session_id).ok();
-                        let context = target
-                            .as_mut()
-                            .and_then(|target| target.verified_nearby_context(session_id).ok())
-                            .unwrap_or_default();
-                        let process_name = target
-                            .as_ref()
-                            .and_then(|target| {
-                                win32::foreground_process_name(target.active_window()).ok()
-                            })
-                            .unwrap_or_default();
+                        let process_name =
+                            win32::foreground_process_name(win32::foreground_window())
+                                .unwrap_or_default();
                         if worker_sender
                             .send(WorkerCommand::Start {
                                 session_id,
                                 audio: packets,
                                 input_rate: format.sample_rate,
                                 channels: format.channels,
-                                context,
+                                context: String::new(),
                                 process_name,
                                 template,
                                 pre_roll_frames,
@@ -1136,21 +1101,18 @@ pub(crate) mod app {
                         ));
                         session = Some(LiveSession {
                             session_id,
-                            target,
+                            target: None,
                             delivered_chars: 0,
                             latest_text: String::new(),
                             next_target_probe: Instant::now(),
                             preview_blocked: false,
                             live_output: live_output && !template,
                             template,
-                            recording_indicator: None,
+                            recording_indicator,
                             finalizing: false,
                             preview: StablePreview::new(),
                             started_at: Instant::now(),
                         });
-                        if let Some(live) = session.as_mut() {
-                            live.refresh_indicator(&voice_settings);
-                        }
                         let status = if template {
                             "正在听取模板口令".to_string()
                         } else {
@@ -1163,9 +1125,6 @@ pub(crate) mod app {
                             .as_ref()
                             .is_some_and(|live| live.session_id == session_id && !live.finalizing);
                         if should_finish {
-                            if let Some(live) = session.as_mut().filter(|live| !live.template) {
-                                live.refresh_target(true);
-                            }
                             if let Some(microphone) = capture.as_ref() {
                                 microphone.disarm();
                             }
@@ -1186,6 +1145,7 @@ pub(crate) mod app {
                                     if let Some(live) = session.as_mut() {
                                         live.finalizing = true;
                                         live.recording_indicator = None;
+                                        live.refresh_target(true);
                                     }
                                     window.set_status("正在定稿", false);
                                 }

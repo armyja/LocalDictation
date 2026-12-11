@@ -1649,7 +1649,9 @@ impl EditTarget {
             foreground_hwnd: win32::foreground_window(),
             foreground_pid: win32::window_process_id(win32::foreground_window()).unwrap_or(0),
             own_pid: std::process::id(),
-            uia: crate::uia_metadata::observe_focused(),
+            uia: (!ld_core::text_target::is_native_edit_class(&class))
+                .then(crate::uia_metadata::observe_focused)
+                .flatten(),
         };
         if is_known_non_text_target(
             ld_core::text_target::is_native_edit_class(&class),
