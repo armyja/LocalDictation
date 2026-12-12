@@ -1,0 +1,730 @@
+//! Built-in realtime ASR WebSocket server ("server mode" in settings).
+//!
+//! Protocol-compatible with the Python bridge (`asr_realtime_server.py`) so
+//! existing clients (e.g. the Cindy custom-realtime-asr provider) can use
+//! this Rust server instead of the Python one without changes:
+//!
+//! * `GET /health` → `{"ok": true, "model": MODEL_ID}`
+//! * `GET /v1/models` (or `/models`) → OpenAI-style model list
+//! * `ws://<host>:<port>/v1/realtime` → WebSocket upgrade (any path with an
+//!   `Upgrade: websocket` header is accepted, like the Python bridge).
+//!   Client messages are JSON text frames (OpenAI Realtime subset):
+//!   `session.update` (sets input sample rate), `input_audio_buffer.append`
+//!   (`audio` = base64 PCM16 little-endian, many frames allowed),
+//!   `input_audio_buffer.commit` (end of utterance), `session.finish`.
+//!   Server events: `session.updated`,
+//!   `conversation.item.input_audio_transcription.delta` (`delta`/`snapshot`),
+//!   `input_audio_buffer.committed` +
+//!   `conversation.item.input_audio_transcription.completed` (`transcript`),
+//!   `session.finished`. Audio is PCM16; the native rate is 16000 Hz and any
+//!   other declared rate is resampled to 16 kHz. Any Bearer token (or none)
+//!   is accepted, matching the Python bridge.
+//!
+//! The server loads its own recognizer (same model directory as dictation)
+//! on a background thread and serves one recognition connection at a time:
+//! the shared recognizer is locked for the life of a connection.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use ld_asr_sherpa::{EngineConfig, XasrEngine, XasrSession};
+use ld_core::{RecognizerStream, DEFAULT_HOTWORD_SCORE, DEFAULT_THREADS};
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+
+use crate::app::{note, note_error};
+use crate::audio::MonoResampler;
+
+pub const MODEL_ID: &str = "localdictation-x-asr-480ms";
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const NATIVE_RATE: u32 = 16_000;
+const MAX_FRAME_PAYLOAD: u64 = 16 * 1024 * 1024;
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+pub struct WsServerHandle {
+    shutdown: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    port: u16,
+}
+
+impl WsServerHandle {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn stop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for WsServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Start the server on a background thread. Bind/model failures are logged
+/// (diag log) from that thread; this call itself never blocks the caller on
+/// model loading.
+pub fn spawn(model_dir: PathBuf, port: u16) -> WsServerHandle {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&shutdown);
+    let thread = thread::spawn(move || run_server(model_dir, port, flag));
+    WsServerHandle {
+        shutdown,
+        thread: Some(thread),
+        port,
+    }
+}
+
+fn run_server(model_dir: PathBuf, port: u16, shutdown: Arc<AtomicBool>) {
+    let engine = match XasrEngine::new(&EngineConfig {
+        model_dir,
+        threads: DEFAULT_THREADS,
+        hotwords_score: DEFAULT_HOTWORD_SCORE,
+        bpe_vocab: None,
+    }) {
+        Ok(engine) => engine,
+        Err(error) => {
+            note_error(&format!("diag ws server model load failed: {error}"));
+            return;
+        }
+    };
+    if shutdown.load(Ordering::Relaxed) {
+        return;
+    }
+    let listener = match TcpListener::bind(("0.0.0.0", port)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            note_error(&format!(
+                "diag ws server bind failed port={port}: {error} (port may be held by the Python server)"
+            ));
+            return;
+        }
+    };
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    note(&format!("diag ws server listening port={port} model={MODEL_ID}"));
+    let engine = Arc::new(Mutex::new(engine));
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let engine = Arc::clone(&engine);
+                thread::spawn(move || handle_connection(stream, engine));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => {
+                note_error(&format!("diag ws server accept failed: {error}"));
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    note(&format!("diag ws server stopped port={port}"));
+}
+
+/// Minimal buffered reader over a client socket: HTTP head first, then
+/// WebSocket frames, with any bytes past the head kept for frame parsing.
+struct BufferedSocket {
+    stream: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl BufferedSocket {
+    fn fill(&mut self) -> bool {
+        let mut chunk = [0u8; 16 * 1024];
+        match self.stream.read(&mut chunk) {
+            Ok(0) => false,
+            Ok(n) => {
+                self.buf.extend_from_slice(&chunk[..n]);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn read_head(&mut self) -> Option<(String, HashMap<String, String>)> {
+        loop {
+            if let Some(pos) = find_subslice(&self.buf, b"\r\n\r\n") {
+                let head: Vec<u8> = self.buf.drain(..pos + 4).collect();
+                let text = String::from_utf8_lossy(&head);
+                let mut lines = text.lines();
+                let request_line = lines.next()?.to_string();
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if let Some((key, value)) = line.split_once(':') {
+                        headers.insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
+                    }
+                }
+                return Some((request_line, headers));
+            }
+            if self.buf.len() > MAX_HEAD_BYTES || !self.fill() {
+                return None;
+            }
+        }
+    }
+
+    fn read_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+        loop {
+            if let Some((opcode, payload, consumed)) = decode_frame(&self.buf) {
+                self.buf.drain(..consumed);
+                return Some((opcode, payload));
+            }
+            if self.buf.len() > MAX_FRAME_PAYLOAD as usize + 18 || !self.fill() {
+                return None;
+            }
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    Health,
+    Models,
+    WebSocket,
+    NotFound,
+}
+
+fn classify_route(path: &str, headers: &HashMap<String, String>) -> Route {
+    match path {
+        "/health" => Route::Health,
+        "/v1/models" | "/models" => Route::Models,
+        _ => {
+            let upgrade = headers.get("upgrade").map(|v| v.to_ascii_lowercase());
+            if upgrade.as_deref().is_some_and(|v| v.contains("websocket")) {
+                Route::WebSocket
+            } else {
+                Route::NotFound
+            }
+        }
+    }
+}
+
+fn websocket_accept(key: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(key.as_bytes());
+    hasher.update(WS_GUID.as_bytes());
+    BASE64.encode(hasher.finalize())
+}
+
+fn encode_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0x80 | opcode];
+    let len = payload.len();
+    if len < 126 {
+        frame.push(len as u8);
+    } else if len < 65_536 {
+        frame.push(126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// Decode one client frame from `buf`. Returns None when more bytes are
+/// needed (or the declared payload exceeds MAX_FRAME_PAYLOAD).
+fn decode_frame(buf: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let opcode = buf[0] & 0x0f;
+    let masked = buf[1] & 0x80 != 0;
+    let mut len = u64::from(buf[1] & 0x7f);
+    let mut idx = 2usize;
+    if len == 126 {
+        if buf.len() < idx + 2 {
+            return None;
+        }
+        len = u64::from(u16::from_be_bytes([buf[idx], buf[idx + 1]]));
+        idx += 2;
+    } else if len == 127 {
+        if buf.len() < idx + 8 {
+            return None;
+        }
+        len = u64::from_be_bytes(buf[idx..idx + 8].try_into().ok()?);
+        idx += 8;
+    }
+    if len > MAX_FRAME_PAYLOAD {
+        return None;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        if buf.len() < idx + 4 {
+            return None;
+        }
+        mask.copy_from_slice(&buf[idx..idx + 4]);
+        idx += 4;
+    }
+    let len = len as usize;
+    if buf.len() < idx + len {
+        return None;
+    }
+    let mut payload = vec![0u8; len];
+    for (i, out) in payload.iter_mut().enumerate() {
+        let byte = buf[idx + i];
+        *out = if masked { byte ^ mask[i % 4] } else { byte };
+    }
+    Some((opcode, payload, idx + len))
+}
+
+fn write_http_json(writer: &mut TcpStream, code: u16, reason: &str, obj: &Value) {
+    let body = obj.to_string();
+    let head = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = writer.write_all(head.as_bytes());
+    let _ = writer.write_all(body.as_bytes());
+}
+
+fn send_json(writer: &mut TcpStream, obj: &Value) -> bool {
+    writer.write_all(&encode_frame(0x1, obj.to_string().as_bytes())).is_ok()
+}
+
+fn short_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{:08x}", (nanos ^ (nanos >> 32)) & 0xffff_ffff)
+}
+
+fn parse_rate(msg: &Value) -> u32 {
+    let rate = msg
+        .pointer("/session/audio/input/format/rate")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if rate == 0 || rate > 192_000 {
+        NATIVE_RATE
+    } else {
+        rate as u32
+    }
+}
+
+fn next_item_id(item_id: &mut Option<String>, item_seq: &mut u64) -> String {
+    if item_id.is_none() {
+        *item_seq += 1;
+        *item_id = Some(format!("item_{}_{}", *item_seq, short_id()));
+    }
+    item_id.clone().unwrap_or_default()
+}
+
+/// Commit the current utterance: pad+finish (via the recognizer session),
+/// emit committed/completed, then open a fresh session stream.
+fn commit_session<'a>(
+    session: &mut Option<XasrSession<'a>>,
+    engine: &'a XasrEngine,
+    item_id: &mut Option<String>,
+    item_seq: &mut u64,
+    last_partial: &mut String,
+    writer: &mut TcpStream,
+) -> bool {
+    if session.is_none() {
+        *session = Some(engine.open(&[]));
+    }
+    let final_text = session
+        .as_mut()
+        .and_then(|s| s.finish().ok())
+        .unwrap_or_default();
+    let item = next_item_id(item_id, item_seq);
+    *item_id = None;
+    if !send_json(writer, &json!({"type": "input_audio_buffer.committed", "item_id": item})) {
+        return false;
+    }
+    if !send_json(
+        writer,
+        &json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": item,
+            "transcript": final_text
+        }),
+    ) {
+        return false;
+    }
+    last_partial.clear();
+    *session = Some(engine.open(&[]));
+    true
+}
+
+fn handle_connection(stream: TcpStream, engine: Arc<Mutex<XasrEngine>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+    let mut socket = BufferedSocket { stream, buf: Vec::new() };
+    let mut writer = match socket.stream.try_clone() {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    let Some((request_line, headers)) = socket.read_head() else {
+        return;
+    };
+    let path_full = request_line.split_whitespace().nth(1).unwrap_or("/");
+    let path = path_full.split('?').next().unwrap_or("/");
+    match classify_route(path, &headers) {
+        Route::Health => {
+            write_http_json(&mut writer, 200, "OK", &json!({"ok": true, "model": MODEL_ID}));
+            return;
+        }
+        Route::Models => {
+            write_http_json(
+                &mut writer,
+                200,
+                "OK",
+                &json!({"object": "list", "data": [{"id": MODEL_ID, "object": "model", "owned_by": "localdictation", "mode": "audio_transcription"}]}),
+            );
+            return;
+        }
+        Route::NotFound => {
+            write_http_json(
+                &mut writer,
+                404,
+                "Not Found",
+                &json!({"error": {"message": "not found"}}),
+            );
+            return;
+        }
+        Route::WebSocket => {
+            let key = headers.get("sec-websocket-key").map(String::as_str).unwrap_or("");
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                websocket_accept(key)
+            );
+            if writer.write_all(response.as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+    note(&format!("diag ws client connect path={path}"));
+    // One recognition connection at a time owns the shared recognizer.
+    let engine_guard = match engine.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut session: Option<XasrSession<'_>> = None;
+    let mut resampler: Option<MonoResampler> = None;
+    let mut item_id: Option<String> = None;
+    let mut item_seq: u64 = 0;
+    let mut last_partial = String::new();
+
+    'frames: loop {
+        let Some((opcode, payload)) = socket.read_frame() else {
+            break;
+        };
+        match opcode {
+            0x8 => {
+                let _ = writer.write_all(&encode_frame(0x8, &[]));
+                break;
+            }
+            0x9 => {
+                if writer.write_all(&encode_frame(0xA, &payload)).is_err() {
+                    break;
+                }
+            }
+            0x1 => {
+                let Ok(msg) = serde_json::from_slice::<Value>(&payload) else {
+                    continue;
+                };
+                let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                match msg_type.as_str() {
+                    "session.update" => {
+                        let rate = parse_rate(&msg);
+                        resampler = if rate == NATIVE_RATE {
+                            None
+                        } else {
+                            MonoResampler::new(rate).ok()
+                        };
+                        if resampler.is_none() && rate != NATIVE_RATE {
+                            // Unsupported rate: fall back to native passthrough.
+                        }
+                        session = Some(engine_guard.open(&[]));
+                        item_id = None;
+                        last_partial.clear();
+                        let model = msg
+                            .pointer("/session/audio/input/transcription/model")
+                            .and_then(Value::as_str)
+                            .unwrap_or(MODEL_ID)
+                            .to_string();
+                        let obj = json!({
+                            "type": "session.updated",
+                            "session": {
+                                "id": format!("sess_{}", short_id()),
+                                "model": model,
+                                "audio": {"input": {"format": {"type": "audio/pcm", "rate": rate}}}
+                            }
+                        });
+                        if !send_json(&mut writer, &obj) {
+                            break 'frames;
+                        }
+                    }
+                    "input_audio_buffer.append" => {
+                        if session.is_none() {
+                            session = Some(engine_guard.open(&[]));
+                            resampler = None;
+                            let obj = json!({
+                                "type": "session.updated",
+                                "session": {"id": "sess_boot", "model": MODEL_ID}
+                            });
+                            if !send_json(&mut writer, &obj) {
+                                break 'frames;
+                            }
+                        }
+                        let audio_b64 = msg.get("audio").and_then(Value::as_str).unwrap_or("");
+                        let cleaned: String =
+                            audio_b64.chars().filter(|c| !c.is_whitespace()).collect();
+                        let Ok(bytes) = BASE64.decode(cleaned) else {
+                            continue;
+                        };
+                        let pcm16: Vec<i16> = bytes
+                            .chunks_exact(2)
+                            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        let samples: Vec<i16> = match resampler.as_mut() {
+                            Some(r) => {
+                                let floats: Vec<f32> =
+                                    pcm16.iter().map(|s| *s as f32 / 32768.0).collect();
+                                r.push(&floats, 1)
+                            }
+                            None => pcm16,
+                        };
+                        let Some(sess) = session.as_mut() else {
+                            continue;
+                        };
+                        let Ok(update) = sess.feed(&samples) else {
+                            continue;
+                        };
+                        let snapshot = update.preview;
+                        if !snapshot.is_empty() && snapshot != last_partial {
+                            let item = next_item_id(&mut item_id, &mut item_seq);
+                            let delta = snapshot
+                                .strip_prefix(&last_partial)
+                                .unwrap_or(&snapshot)
+                                .to_string();
+                            let obj = json!({
+                                "type": "conversation.item.input_audio_transcription.delta",
+                                "item_id": item,
+                                "delta": delta,
+                                "snapshot": snapshot
+                            });
+                            last_partial = snapshot;
+                            if !send_json(&mut writer, &obj) {
+                                break 'frames;
+                            }
+                        }
+                    }
+                    "input_audio_buffer.commit" => {
+                        if !commit_session(
+                            &mut session,
+                            &engine_guard,
+                            &mut item_id,
+                            &mut item_seq,
+                            &mut last_partial,
+                            &mut writer,
+                        ) {
+                            break 'frames;
+                        }
+                    }
+                    "session.finish" => {
+                        if item_id.is_some()
+                            && !commit_session(
+                                &mut session,
+                                &engine_guard,
+                                &mut item_id,
+                                &mut item_seq,
+                                &mut last_partial,
+                                &mut writer,
+                            )
+                        {
+                            break 'frames;
+                        }
+                        if !send_json(&mut writer, &json!({"type": "session.finished"})) {
+                            break 'frames;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    note("diag ws client disconnect");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn websocket_accept_matches_rfc6455_example() {
+        assert_eq!(
+            websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn frame_encode_decode_roundtrip_unmasked() {
+        let frame = encode_frame(0x1, b"hello");
+        let (opcode, payload, consumed) = decode_frame(&frame).unwrap();
+        assert_eq!(opcode, 0x1);
+        assert_eq!(payload, b"hello");
+        assert_eq!(consumed, frame.len());
+    }
+
+    #[test]
+    fn frame_decode_masked_client_frame() {
+        // "hi" masked with 01 02 03 04: 'h'^01='i', 'i'^02='k'
+        let frame = [0x81u8, 0x82, 1, 2, 3, 4, b'i', b'k'];
+        let (opcode, payload, consumed) = decode_frame(&frame).unwrap();
+        assert_eq!(opcode, 0x1);
+        assert_eq!(payload, b"hi");
+        assert_eq!(consumed, frame.len());
+    }
+
+    #[test]
+    fn frame_decode_incomplete_returns_none() {
+        assert!(decode_frame(&[]).is_none());
+        assert!(decode_frame(&[0x81]).is_none());
+        assert!(decode_frame(&[0x81, 5, b'a']).is_none());
+        assert!(decode_frame(&[0x81, 126, 0]).is_none());
+    }
+
+    #[test]
+    fn route_classification_matches_python_bridge() {
+        let mut headers = HashMap::new();
+        assert_eq!(classify_route("/health", &headers), Route::Health);
+        assert_eq!(classify_route("/v1/models", &headers), Route::Models);
+        assert_eq!(classify_route("/models", &headers), Route::Models);
+        assert_eq!(classify_route("/v1/realtime", &headers), Route::NotFound);
+        headers.insert("upgrade".to_string(), "WebSocket".to_string());
+        assert_eq!(classify_route("/v1/realtime", &headers), Route::WebSocket);
+    }
+
+    #[test]
+    fn parse_rate_defaults_to_native() {
+        let msg = json!({"session": {"audio": {"input": {"format": {"rate": 48000}}}}});
+        assert_eq!(parse_rate(&msg), 48000);
+        let msg = json!({"session": {"audio": {"input": {"format": {"rate": 0}}}}});
+        assert_eq!(parse_rate(&msg), NATIVE_RATE);
+        assert_eq!(parse_rate(&json!({})), NATIVE_RATE);
+    }
+
+    /// Live protocol smoke test: real model + real socket on a scratch port.
+    /// Ignored by default (needs the sherpa DLLs next to the test binary and
+    /// a model dir; override with LD_WS_TEST_MODEL_DIR).
+    #[test]
+    #[ignore = "needs sherpa runtime DLLs and a real model directory"]
+    fn live_server_speaks_protocol_and_commits() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{SocketAddr, TcpStream};
+
+        fn client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+            let mask = [9u8, 8, 7, 6];
+            let mut frame = vec![0x80 | opcode];
+            let len = payload.len();
+            if len < 126 {
+                frame.push(0x80 | len as u8);
+            } else if len < 65_536 {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(len as u16).to_be_bytes());
+            } else {
+                frame.push(0x80 | 127);
+                frame.extend_from_slice(&(len as u64).to_be_bytes());
+            }
+            frame.extend_from_slice(&mask);
+            frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+            frame
+        }
+
+        fn read_json_msg(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Value> {
+            loop {
+                if let Some((_, payload, consumed)) = decode_frame(buf) {
+                    buf.drain(..consumed);
+                    return serde_json::from_slice(&payload).ok();
+                }
+                let mut chunk = [0u8; 16 * 1024];
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+        }
+
+        let model_dir = std::env::var("LD_WS_TEST_MODEL_DIR").unwrap_or_else(|_| {
+            r"F:\LocalDictation\models\sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05".to_string()
+        });
+        let port = 18766u16;
+        let mut server = spawn(PathBuf::from(model_dir), port);
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        // The server thread loads the model before binding; poll until ready.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let mut stream = loop {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
+                Ok(s) => break s,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => panic!("server never bound port {port}: {e}"),
+            }
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        // Handshake (RFC example key → known accept value).
+        stream
+            .write_all(b"GET /v1/realtime HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+            .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head);
+        assert!(head.contains("101"), "handshake failed: {head}");
+        assert!(head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "bad accept: {head}");
+
+        let mut buf: Vec<u8> = Vec::new();
+        let send = |stream: &mut TcpStream, obj: &Value| {
+            stream.write_all(&client_frame(0x1, obj.to_string().as_bytes())).unwrap();
+        };
+        send(&mut stream, &json!({"type": "session.update", "session": {"audio": {"input": {"format": {"rate": 16000}}}}}));
+        let msg = read_json_msg(&mut stream, &mut buf).expect("session.updated");
+        assert_eq!(msg["type"], "session.updated");
+
+        // 0.5 s of silence as PCM16/base64, then commit.
+        let pcm = vec![0u8; 16_000];
+        send(&mut stream, &json!({"type": "input_audio_buffer.append", "audio": BASE64.encode(pcm)}));
+        send(&mut stream, &json!({"type": "input_audio_buffer.commit"}));
+        let mut completed = None;
+        for _ in 0..16 {
+            let msg = read_json_msg(&mut stream, &mut buf).expect("commit events");
+            if msg["type"] == "conversation.item.input_audio_transcription.completed" {
+                completed = Some(msg);
+                break;
+            }
+        }
+        let completed = completed.expect("completed event");
+        assert!(completed["transcript"].is_string());
+
+        send(&mut stream, &json!({"type": "session.finish"}));
+        let msg = read_json_msg(&mut stream, &mut buf).expect("session.finished");
+        assert_eq!(msg["type"], "session.finished");
+        server.stop();
+    }
+}

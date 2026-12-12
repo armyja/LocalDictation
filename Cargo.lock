@@ -1768,11 +1768,13 @@ dependencies = [
 name = "ld-windows"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "cpal",
  "ld-asr-sherpa",
  "ld-core",
  "png",
  "serde_json",
+ "sha1",
  "toml_edit",
  "windows 0.62.2",
  "windows-sys 0.61.2",

@@ -21,6 +21,11 @@ const MAX_SILENCE_MS: u32 = 10_000;
 const MIN_OPACITY: f64 = 0.30;
 const MAX_OPACITY: f64 = 1.0;
 
+/// Default port for the built-in realtime ASR WebSocket server. This matches
+/// the Python bridge (`asr_realtime_server.py --port 8766`) so the Rust and
+/// Python servers are drop-in replacements for the same clients.
+pub const DEFAULT_SERVER_PORT: u16 = 8766;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DictationMode {
@@ -39,6 +44,10 @@ pub struct VoiceSettings {
     pub recording_indicator: bool,
     pub recording_indicator_opacity: f64,
     pub join_spaced_uppercase: bool,
+    /// Built-in WebSocket ASR server (ld-windows). Off unless the user opts in.
+    pub server_enabled: bool,
+    /// TCP port the WebSocket server listens on (all interfaces).
+    pub server_port: u16,
     pub snippets: BTreeMap<String, String>,
 }
 
@@ -53,6 +62,8 @@ impl Default for VoiceSettings {
             recording_indicator: true,
             recording_indicator_opacity: 0.70,
             join_spaced_uppercase: false,
+            server_enabled: false,
+            server_port: DEFAULT_SERVER_PORT,
             snippets: BTreeMap::new(),
         }
     }
@@ -105,6 +116,8 @@ struct StoredVoiceSettings {
     recording_indicator: bool,
     recording_indicator_opacity: f64,
     join_spaced_uppercase: bool,
+    server_enabled: bool,
+    server_port: u16,
     snippets: BTreeMap<String, String>,
 }
 
@@ -121,6 +134,8 @@ impl Default for StoredVoiceSettings {
             recording_indicator: defaults.recording_indicator,
             recording_indicator_opacity: defaults.recording_indicator_opacity,
             join_spaced_uppercase: defaults.join_spaced_uppercase,
+            server_enabled: defaults.server_enabled,
+            server_port: defaults.server_port,
             snippets: BTreeMap::new(),
         }
     }
@@ -279,6 +294,14 @@ pub(crate) fn valid_template_body(body: &str) -> bool {
             .all(|character| !character.is_control() || matches!(character, '\n' | '\t'))
 }
 
+fn validate_server_port(port: u16) -> Result<(), StoreError> {
+    if port == 0 {
+        Err(StoreError("服务器端口必须是 1 到 65535 之间的整数".into()))
+    } else {
+        Ok(())
+    }
+}
+
 fn validate_templates(templates: &BTreeMap<String, String>) -> Result<(), StoreError> {
     let mut seen = HashSet::new();
     for (trigger, body) in templates {
@@ -306,6 +329,7 @@ pub fn read_voice_settings(path: &Path) -> Result<VoiceSettings, StoreError> {
     let snippet_hotkey = optional_binding(&stored.snippet_hotkey)?;
     validate_silence_ms(stored.toggle_silence_ms)?;
     validate_opacity(stored.recording_indicator_opacity)?;
+    validate_server_port(stored.server_port)?;
     validate_templates(&stored.snippets)?;
     Ok(VoiceSettings {
         hotkey,
@@ -316,6 +340,8 @@ pub fn read_voice_settings(path: &Path) -> Result<VoiceSettings, StoreError> {
         recording_indicator: stored.recording_indicator,
         recording_indicator_opacity: stored.recording_indicator_opacity,
         join_spaced_uppercase: stored.join_spaced_uppercase,
+        server_enabled: stored.server_enabled,
+        server_port: stored.server_port,
         snippets: stored.snippets,
     })
 }
@@ -386,6 +412,15 @@ pub fn save_toggle_silence(
     update(path, |document| {
         document.set("toggle_silence_auto_stop", json!(enabled))?;
         document.set("toggle_silence_ms", json!(milliseconds))
+    })
+}
+
+/// Persist the built-in WebSocket ASR server toggle and port together.
+pub fn save_server_settings(path: &Path, enabled: bool, port: u16) -> Result<(), StoreError> {
+    validate_server_port(port)?;
+    update(path, |document| {
+        document.set("server_enabled", json!(enabled))?;
+        document.set("server_port", json!(port))
     })
 }
 
@@ -463,6 +498,9 @@ mod tests {
         .unwrap();
         let settings = read_voice_settings(&path).unwrap();
         assert_eq!(settings.recording_indicator_opacity, 1.0);
+        // Server mode defaults off on the Python bridge's port (8766).
+        assert!(!settings.server_enabled);
+        assert_eq!(settings.server_port, DEFAULT_SERVER_PORT);
         save_dictation_mode(&path, DictationMode::Toggle).unwrap();
         save_toggle_silence(&path, true, 10_000).unwrap();
         save_indicator_opacity(&path, 0.45).unwrap();
@@ -477,6 +515,11 @@ mod tests {
         assert!(settings.toggle_silence_auto_stop);
         assert_eq!(settings.toggle_silence_ms, 10_000);
         assert_eq!(settings.recording_indicator_opacity, 0.45);
+        save_server_settings(&path, true, 8877).unwrap();
+        assert!(save_server_settings(&path, true, 0).is_err());
+        let settings = read_voice_settings(&path).unwrap();
+        assert!(settings.server_enabled);
+        assert_eq!(settings.server_port, 8877);
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("# headline"));
         assert!(raw.contains("0.45 # keep me"));

@@ -13,6 +13,8 @@ mod silence_stop;
 mod uia_metadata;
 #[cfg(windows)]
 mod win32;
+#[cfg(windows)]
+mod ws_server;
 
 #[cfg(not(windows))]
 fn main() {
@@ -568,8 +570,19 @@ pub(crate) mod app {
                 "WH_KEYBOARD_LL"
             },
         ));
+        let server_model_dir = model_dir.clone();
         let (worker_sender, worker_thread) =
             spawn_recognizer(model_dir, settings_path.clone(), ui_sender.clone());
+        // Optional built-in WebSocket ASR server (server mode, default off).
+        // Runs on its own thread with its own recognizer; toggling it in
+        // settings applies at the same idle boundary as hook changes below.
+        let mut ws_server: Option<crate::ws_server::WsServerHandle> = None;
+        if voice_settings.server_enabled {
+            ws_server = Some(crate::ws_server::spawn(
+                server_model_dir.clone(),
+                voice_settings.server_port,
+            ));
+        }
         let mut ready = false;
         let mut model_loading = true;
         let mut machine = HoldHotkeyMachine::new();
@@ -645,6 +658,8 @@ pub(crate) mod app {
                                 &mut hotkey_events,
                                 &control_senders,
                                 &mut window,
+                                &mut ws_server,
+                                &server_model_dir,
                             );
                         }
                         let fault = if session.as_ref().is_some_and(|live| !live.finalizing) {
@@ -1381,6 +1396,8 @@ pub(crate) mod app {
         events: &mut Receiver<HotkeyEvent>,
         control_senders: &Arc<Mutex<Option<SyncSender<HotkeyEvent>>>>,
         window: &mut NativeWindow,
+        ws_server: &mut Option<crate::ws_server::WsServerHandle>,
+        server_model_dir: &Path,
     ) {
         let mtime = std::fs::metadata(settings_path)
             .ok()
@@ -1428,6 +1445,20 @@ pub(crate) mod app {
             }
             if !changed {
                 return;
+            }
+        }
+        // Server mode follows the same idle-apply boundary as the hooks:
+        // start/stop/rebind the WebSocket server only between sessions.
+        let desired_port = next.server_enabled.then_some(next.server_port);
+        if ws_server.as_ref().map(|server| server.port()) != desired_port {
+            if let Some(mut server) = ws_server.take() {
+                server.stop();
+            }
+            if let Some(port) = desired_port {
+                *ws_server = Some(crate::ws_server::spawn(
+                    server_model_dir.to_path_buf(),
+                    port,
+                ));
             }
         }
         *current = next;

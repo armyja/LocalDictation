@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 use cpui::Ui;
 use ld_core::hotkey_binding::DictationBinding;
 use ld_core::voice_settings::{
-    read_voice_settings, save_dictation_mode, save_indicator_opacity, save_snippet_hotkey,
-    save_toggle_silence, save_voice_template, DictationMode, VoiceSettings,
+    read_voice_settings, save_dictation_mode, save_indicator_opacity, save_server_settings,
+    save_snippet_hotkey, save_toggle_silence, save_voice_template, DictationMode,
+    VoiceSettings,
 };
 use ld_core::{save_boolean_setting, StoreError};
 
@@ -28,6 +29,23 @@ fn silence_duration_accepts_seconds_and_rejects_invalid_values() {
     for invalid in ["0.7", "10.1", "NaN", "", "3000"] {
         assert_eq!(silence_milliseconds(invalid), None);
     }
+}
+
+fn server_port(input: &str) -> Option<u16> {
+    let port = input.trim().parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
+#[cfg(test)]
+#[test]
+fn server_port_accepts_valid_ports_and_rejects_invalid() {
+    assert_eq!(server_port("8766"), Some(8766));
+    assert_eq!(server_port(" 8877 "), Some(8877));
+    assert_eq!(server_port("0"), None);
+    assert_eq!(server_port("65536"), None);
+    assert_eq!(server_port("8766.0"), None);
+    assert_eq!(server_port(""), None);
+    assert_eq!(server_port("abc"), None);
 }
 
 fn binding_label(binding: DictationBinding) -> String {
@@ -66,6 +84,7 @@ pub(super) struct VoicePages {
     status: String,
     saved_until: Option<Instant>,
     snippet_binding_input: String,
+    server_port_input: String,
     silence_seconds: String,
     opacity_percent: u32,
     template: Option<TemplateDraft>,
@@ -85,6 +104,7 @@ impl VoicePages {
                 .unwrap_or_default(),
             silence_seconds: (f64::from(settings.toggle_silence_ms) / 1000.0).to_string(),
             opacity_percent: (settings.recording_indicator_opacity * 100.0).round() as u32,
+            server_port_input: settings.server_port.to_string(),
             settings,
             status,
             saved_until: None,
@@ -117,7 +137,10 @@ impl SettingsApp {
     pub(super) fn reload_voice(&mut self) {
         if let Some(path) = self.settings_path.as_deref() {
             match read_voice_settings(path) {
-                Ok(settings) => self.voice.settings = settings,
+                Ok(settings) => {
+                    self.voice.server_port_input = settings.server_port.to_string();
+                    self.voice.settings = settings;
+                }
                 Err(error) => self.voice.status = format!("读取设置失败：{error}"),
             }
         }
@@ -330,6 +353,63 @@ impl SettingsApp {
                                 save_boolean_setting(path, "join_spaced_uppercase", join)
                             });
                         }
+                    });
+                });
+
+                ui.card().children(|ui| {
+                    ui.column().gap(8).children(|ui| {
+                        ui.heading("服务器模式").text_size(17);
+                        let mut enabled = self.voice.settings.server_enabled;
+                        ui.checkbox(&mut enabled, "启用服务器（默认关闭）");
+                        if enabled != self.voice.settings.server_enabled {
+                            let port = self.voice.settings.server_port;
+                            self.save_voice_option("服务器设置已保存，空闲时生效。", |path| {
+                                save_server_settings(path, enabled, port)
+                            });
+                        }
+                        ui.text("服务器端口");
+                        ui.row()
+                            .w_fill()
+                            .flex_wrap()
+                            .gap(8)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text_input(&mut self.voice.server_port_input)
+                                    .w(180)
+                                    .placeholder("例如 8766");
+                                if ui.button("保存端口").clicked() {
+                                    match server_port(&self.voice.server_port_input) {
+                                        Some(port) => {
+                                            let enabled = self.voice.settings.server_enabled;
+                                            self.save_voice_option(
+                                                "服务器端口已保存，空闲时生效。",
+                                                |path| {
+                                                    save_server_settings(path, enabled, port)
+                                                },
+                                            );
+                                        }
+                                        None => {
+                                            self.voice.saved_until = None;
+                                            self.voice.status =
+                                                "端口必须是 1 到 65535 之间的整数。".into();
+                                        }
+                                    }
+                                }
+                            });
+                        ui.text("开启后，本程序在 0.0.0.0:端口 对外提供与 Python 版相同的实时识别服务；本机鼠标听写照常，两者互不影响。")
+                            .text_sm();
+                        ui.text("连接格式：ws://<本机IP>:<端口>/v1/realtime（OpenAI Realtime 子集；Authorization 任意 Bearer 或不带都可以）。")
+                            .text_sm();
+                        ui.text("发送（JSON 文本帧）：session.update 设置采样率；input_audio_buffer.append 发音频，audio 字段是 base64 的 PCM16 小端裸音频，可多帧连发；input_audio_buffer.commit 表示一句说完；session.finish 结束。")
+                            .text_sm();
+                        ui.text("音频：PCM16，原始采样率 16000Hz；session.update 里填其他 rate 时会自动重采样到 16k，缺省按 16000。")
+                            .text_sm();
+                        ui.text("返回（JSON 文本帧）：session.updated 会话已创建；conversation.item.input_audio_transcription.delta 是增量结果（delta 新增字、snapshot 当前全文）；input_audio_buffer.committed 与 conversation.item.input_audio_transcription.completed 表示定稿（transcript 全文）；session.finished 表示结束。")
+                            .text_sm();
+                        ui.text("另有网页小接口：GET /health、GET /v1/models（模型 localdictation-x-asr-480ms）。")
+                            .text_sm();
+                        ui.text("注意：默认端口 8766 与 Python 版相同，同一时刻只能开一个；端口被占用时服务器启动失败，原因会写入诊断日志。")
+                            .text_sm();
                     });
                 });
                 self.render_voice_feedback(ui);
