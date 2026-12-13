@@ -21,7 +21,8 @@ use std::thread::JoinHandle;
 
 use ld_core::hotkey::HotkeyEvent;
 use ld_core::hotkey_binding::DictationBinding;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_INVALID_THREAD_ID, HWND, LPARAM, LRESULT, WAIT_OBJECT_0,
@@ -56,10 +57,8 @@ struct SendHandle(windows_sys::Win32::Foundation::HANDLE);
 // SAFETY: single-owner handoff described above; no concurrent Rust access.
 unsafe impl Send for SendHandle {}
 
-/// Pure classification of one low-level mouse message. Returns the hotkey
-/// event only for MOUSE5 (XBUTTON2) down/up; everything else yields `None`
-/// and must be forwarded unchanged. Repeated downs/up are passed through as
-/// they arrive — deduplication belongs to `HoldHotkeyMachine`, not here.
+/// Classify a single bound XBUTTON edge. Pairing and repeat suppression
+/// happen in the hook, before events reach the hotkey machine.
 fn classify_mouse(message: u32, mouse_data: u32, xbutton: u32) -> Option<HotkeyEvent> {
     let button = mouse_data >> 16;
     match message {
@@ -103,24 +102,70 @@ fn classify_key(message: u32, vk_code: u32, expected: u32, held: &mut bool) -> O
 /// is safe and supports several independent hooks.
 struct HookState {
     tx: SyncSender<HotkeyEvent>,
-    thread_id: u32,
+    request_quit: fn(),
     failure: Arc<Mutex<Option<String>>>,
     bindings: [Option<HookBinding>; 2],
+    anomalies: Arc<MouseAnomalies>,
     log: ld_core::debug_log::DebugLog,
+}
+
+#[derive(Default)]
+struct MouseAnomalies {
+    orphan_ups: AtomicU32,
+    repeated_downs: AtomicU32,
+}
+
+#[derive(Clone, Copy)]
+enum MouseOwner {
+    Windows,
+    Hotkey,
 }
 
 struct HookBinding {
     binding: DictationBinding,
-    held: bool,
+    key_held: bool,
+    mouse_owner: Option<MouseOwner>,
+}
+
+impl HookBinding {
+    fn new(binding: DictationBinding) -> Self {
+        Self {
+            binding,
+            key_held: false,
+            mouse_owner: None,
+        }
+    }
+}
+
+enum Route {
+    Forward,
+    Suppress,
+    Deliver(HotkeyEvent),
 }
 
 thread_local! {
     static HOOK_STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
 }
 
+fn detecting_hotkey() -> bool {
+    unsafe {
+        !GetPropW(
+            GetForegroundWindow(),
+            windows_sys::w!("LocalDictation.HotkeyDetection"),
+        )
+        .is_null()
+    }
+}
+
 impl HookState {
-    fn route(&mut self, mouse: bool, message: u32, code: u32) -> Option<Option<HotkeyEvent>> {
-        let (index, slot) = self
+    fn route(
+        &mut self,
+        mouse: bool,
+        message: u32,
+        code: u32,
+        detecting: impl FnOnce() -> bool,
+    ) -> Route {
+        let Some((index, slot)) = self
             .bindings
             .iter_mut()
             .enumerate()
@@ -131,48 +176,76 @@ impl HookState {
                 } else {
                     slot.binding.vk_code() == Some(code)
                 }
-            })?;
-        let is_transition = if mouse {
-            matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP)
-        } else {
-            matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
-        };
-        if !is_transition {
-            return None;
-        }
-        // The settings window owns key capture while it has focus. Forward
-        // these events so Windows updates the asynchronous key state.
-        if unsafe {
-            !GetPropW(
-                GetForegroundWindow(),
-                windows_sys::w!("LocalDictation.HotkeyDetection"),
-            )
-            .is_null()
-        } {
-            slot.held = false;
-            return None;
-        }
-        let event = if mouse {
-            classify_mouse(message, code, code >> 16).filter(|event| {
-                let pressed = *event == HotkeyEvent::TriggerDown;
-                std::mem::replace(&mut slot.held, pressed) != pressed
             })
-        } else {
-            classify_key(message, code, code, &mut slot.held)
+        else {
+            return Route::Forward;
         };
-        Some(event.map(|event| match (index, event) {
+        let event = if mouse {
+            // Only the first down consults the foreground window. Changing
+            // owners halfway through can leave Windows with a stuck button
+            // or the hotkey machine without its matching release.
+            let Some(edge) = classify_mouse(message, code, code >> 16) else {
+                return Route::Forward;
+            };
+            if edge == HotkeyEvent::TriggerDown {
+                if let Some(owner) = slot.mouse_owner {
+                    self.anomalies
+                        .repeated_downs
+                        .fetch_add(1, Ordering::Relaxed);
+                    return match owner {
+                        MouseOwner::Windows => Route::Forward,
+                        MouseOwner::Hotkey => Route::Suppress,
+                    };
+                }
+                if detecting() {
+                    slot.mouse_owner = Some(MouseOwner::Windows);
+                    return Route::Forward;
+                }
+                slot.mouse_owner = Some(MouseOwner::Hotkey);
+            } else {
+                match slot.mouse_owner.take() {
+                    Some(MouseOwner::Hotkey) => {}
+                    Some(MouseOwner::Windows) => return Route::Forward,
+                    None => {
+                        // A down before installation or in a rebind gap may
+                        // already have reached Windows. Do not hide its up.
+                        self.anomalies.orphan_ups.fetch_add(1, Ordering::Relaxed);
+                        return Route::Forward;
+                    }
+                }
+            }
+            edge
+        } else {
+            if !matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
+                return Route::Forward;
+            }
+            if detecting() {
+                slot.key_held = false;
+                return Route::Forward;
+            }
+            let Some(event) = classify_key(message, code, code, &mut slot.key_held) else {
+                return Route::Suppress;
+            };
+            event
+        };
+        Route::Deliver(match (index, event) {
             (1, HotkeyEvent::TriggerDown) => HotkeyEvent::TemplateDown,
             (1, HotkeyEvent::TriggerUp) => HotkeyEvent::TemplateUp,
             (_, event) => event,
-        }))
+        })
     }
 
-    fn dispatch(&mut self, mouse: bool, message: u32, code: u32) -> bool {
-        let Some(event) = self.route(mouse, message, code) else {
-            return false;
-        };
-        let Some(event) = event else {
-            return true;
+    fn dispatch(
+        &mut self,
+        mouse: bool,
+        message: u32,
+        code: u32,
+        detecting: impl FnOnce() -> bool,
+    ) -> bool {
+        let event = match self.route(mouse, message, code, detecting) {
+            Route::Forward => return false,
+            Route::Suppress => return true,
+            Route::Deliver(event) => event,
         };
         let down = matches!(event, HotkeyEvent::TriggerDown | HotkeyEvent::TemplateDown);
         let matched = if mouse {
@@ -197,9 +270,9 @@ impl HookState {
         };
         self.log.log("ERROR", &error);
         *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-        unsafe {
-            PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
-        }
+        // Delivery failure stops this registration. Do not leak an owned
+        // edge to the foreground application while the hook winds down.
+        (self.request_quit)();
         true
     }
 }
@@ -215,10 +288,9 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code >= 0 && lparam != 0 {
         let info = &*(lparam as *const MSLLHOOKSTRUCT);
         let handled = HOOK_STATE.with(|state| {
-            state
-                .borrow_mut()
-                .as_mut()
-                .is_some_and(|state| state.dispatch(true, wparam as u32, info.mouseData))
+            state.borrow_mut().as_mut().is_some_and(|state| {
+                state.dispatch(true, wparam as u32, info.mouseData, detecting_hotkey)
+            })
         });
         if handled {
             return 1;
@@ -239,10 +311,9 @@ unsafe extern "system" fn key_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM)
     if code >= 0 && lparam != 0 {
         let info = &*(lparam as *const KBDLLHOOKSTRUCT);
         let handled = HOOK_STATE.with(|state| {
-            state
-                .borrow_mut()
-                .as_mut()
-                .is_some_and(|state| state.dispatch(false, wparam as u32, info.vkCode))
+            state.borrow_mut().as_mut().is_some_and(|state| {
+                state.dispatch(false, wparam as u32, info.vkCode, detecting_hotkey)
+            })
         });
         if handled {
             return 1;
@@ -261,20 +332,19 @@ fn hook_thread(
     shutdown: SendHandle,
     bindings: [Option<DictationBinding>; 2],
     log: ld_core::debug_log::DebugLog,
+    anomalies: Arc<MouseAnomalies>,
 ) {
     let shutdown = shutdown.0;
     let thread_id = unsafe { GetCurrentThreadId() };
     HOOK_STATE.with(|state| {
         *state.borrow_mut() = Some(HookState {
             tx,
-            thread_id,
+            request_quit: || unsafe {
+                PostThreadMessageW(GetCurrentThreadId(), WM_QUIT, 0, 0);
+            },
             failure: Arc::clone(&failure),
-            bindings: bindings.map(|binding| {
-                binding.map(|binding| HookBinding {
-                    binding,
-                    held: false,
-                })
-            }),
+            bindings: bindings.map(|binding| binding.map(HookBinding::new)),
+            anomalies,
             log: log.clone(),
         })
     });
@@ -395,6 +465,8 @@ pub struct MouseHook {
     thread_id: u32,
     join: Option<JoinHandle<()>>,
     failure: Arc<Mutex<Option<String>>>,
+    anomalies: Arc<MouseAnomalies>,
+    last_mouse_report: Option<Instant>,
     shutdown: Option<SendHandle>,
 }
 
@@ -440,6 +512,8 @@ impl MouseHook {
         let (result_tx, result_rx) = mpsc::channel();
         let failure = Arc::new(Mutex::new(None));
         let thread_failure = Arc::clone(&failure);
+        let anomalies = Arc::new(MouseAnomalies::default());
+        let thread_anomalies = Arc::clone(&anomalies);
         let log = log.clone();
         // Manual-reset shutdown event: guarantees the hook thread wakes for
         // the join even if `PostThreadMessageW` were to fail.
@@ -461,6 +535,7 @@ impl MouseHook {
                     shutdown_for_thread,
                     bindings,
                     log,
+                    thread_anomalies,
                 )
             })
             .map_err(|error| {
@@ -473,6 +548,8 @@ impl MouseHook {
                     thread_id,
                     join: Some(join),
                     failure,
+                    anomalies,
+                    last_mouse_report: None,
                     shutdown: Some(SendHandle(shutdown)),
                 },
                 rx,
@@ -495,6 +572,25 @@ impl MouseHook {
     /// hook-thread bookkeeping in `win32.py`).
     pub fn thread_id(&self) -> u32 {
         self.thread_id
+    }
+
+    /// Called by the UI timer. Only counters cross the hook thread boundary.
+    pub fn take_mouse_diagnostics(&mut self) -> Option<String> {
+        if self
+            .last_mouse_report
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(60))
+        {
+            return None;
+        }
+        let orphan = self.anomalies.orphan_ups.swap(0, Ordering::Relaxed);
+        let repeats = self.anomalies.repeated_downs.swap(0, Ordering::Relaxed);
+        if orphan == 0 && repeats == 0 {
+            return None;
+        }
+        self.last_mouse_report = Some(Instant::now());
+        Some(format!(
+            "diag mouse hook orphan_ups_forwarded={orphan} repeated_downs={repeats}"
+        ))
     }
 
     /// Take the explicit delivery-failure signal, if the hook stopped itself
@@ -551,6 +647,194 @@ impl Drop for MouseHook {
 mod tests {
     use super::*;
     use ld_core::hotkey::{HoldHotkeyMachine, HotkeyAction};
+
+    // Exercise dispatch, including the actual suppress/forward return value
+    // and event channel. No installed hooks, window queries, or SendInput.
+    mod routing {
+        use super::*;
+        use DictationBinding::{FunctionKey, Mouse4, Mouse5};
+        use HotkeyEvent::{TemplateDown, TemplateUp, TriggerDown, TriggerUp};
+
+        const X1: u32 = 1 << 16;
+        const X2: u32 = XBUTTON_MOUSE5 << 16;
+        const DOWN: u32 = WM_XBUTTONDOWN;
+        const UP: u32 = WM_XBUTTONUP;
+
+        fn setup(bindings: [Option<DictationBinding>; 2]) -> (HookState, Receiver<HotkeyEvent>) {
+            let (tx, rx) = mpsc::sync_channel(QUEUE_CAPACITY);
+            (
+                HookState {
+                    tx,
+                    request_quit: || panic!("unexpected hook shutdown"),
+                    failure: Arc::default(),
+                    bindings: bindings.map(|b| b.map(HookBinding::new)),
+                    anomalies: Arc::default(),
+                    log: ld_core::debug_log::DebugLog::disabled(),
+                },
+                rx,
+            )
+        }
+
+        #[test]
+        fn detection_cancelled_or_unfocused_while_held_forwards_the_whole_press() {
+            let (mut hook, rx) = setup([Some(Mouse5), None]);
+            assert!(!hook.dispatch(true, DOWN, X2, || true));
+            assert!(!hook.dispatch(true, UP, X2, || false));
+            assert!(rx.try_recv().is_err());
+            assert!(hook.dispatch(true, DOWN, X2, || false));
+            assert!(hook.dispatch(true, UP, X2, || false));
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [TriggerDown, TriggerUp]);
+        }
+
+        #[test]
+        fn entering_detection_does_not_steal_a_held_trigger_release() {
+            let (mut hook, rx) = setup([Some(Mouse5), None]);
+            assert!(hook.dispatch(true, DOWN, X2, || false));
+            assert!(hook.dispatch(true, UP, X2, || true));
+            assert!(!hook.dispatch(true, DOWN, X2, || true));
+            assert!(!hook.dispatch(true, UP, X2, || true));
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [TriggerDown, TriggerUp]);
+        }
+
+        #[test]
+        fn orphan_and_repeated_releases_pass_through_even_after_reinstall() {
+            let (mut old, _) = setup([Some(Mouse5), None]);
+            assert!(!old.dispatch(true, DOWN, X2, || true));
+            drop(old);
+            let (mut hook, rx) = setup([Some(Mouse5), Some(Mouse4)]);
+            assert!(!hook.dispatch(true, UP, X2, || false));
+            assert!(!hook.dispatch(true, UP, X1, || false));
+            assert!(hook.dispatch(true, DOWN, X1, || false));
+            assert!(hook.dispatch(true, UP, X1, || false));
+            assert!(!hook.dispatch(true, UP, X1, || false));
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                [TemplateDown, TemplateUp]
+            );
+        }
+
+        #[test]
+        fn interleaved_side_buttons_keep_separate_owners_across_repeats() {
+            let (mut hook, rx) = setup([Some(Mouse5), Some(Mouse4)]);
+            assert!(!hook.dispatch(true, DOWN, X1, || true));
+            assert!(hook.dispatch(true, DOWN, X2, || false));
+            assert!(!hook.dispatch(true, DOWN, X1, || false));
+            assert!(hook.dispatch(true, DOWN, X2, || true));
+            assert!(!hook.dispatch(true, UP, X1, || false));
+            assert!(hook.dispatch(true, UP, X2, || true));
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [TriggerDown, TriggerUp]);
+        }
+
+        #[test]
+        fn failed_queue_keeps_owned_edges_suppressed_and_signals_shutdown() {
+            for disconnected in [false, true] {
+                let (mut hook, rx) = setup([Some(Mouse5), None]);
+                let (tx, limited) = mpsc::sync_channel(1);
+                hook.tx = tx;
+                drop(rx);
+                assert!(hook.dispatch(true, DOWN, X2, || false));
+                if disconnected {
+                    drop(limited);
+                }
+                static QUITS: AtomicU32 = AtomicU32::new(0);
+                hook.request_quit = || {
+                    QUITS.fetch_add(1, Ordering::Relaxed);
+                };
+                assert!(hook.dispatch(true, UP, X2, || unreachable!()));
+                assert_eq!(QUITS.swap(0, Ordering::Relaxed), 1);
+                let expected = if disconnected {
+                    "receiver dropped"
+                } else {
+                    "queue full"
+                };
+                assert!(hook
+                    .failure
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .unwrap()
+                    .contains(expected));
+                assert!(!hook.dispatch(true, UP, X2, || unreachable!()));
+            }
+        }
+
+        #[test]
+        fn anomaly_reports_are_aggregated_and_rate_limited() {
+            let (mut hook, rx) = setup([Some(Mouse5), None]);
+            let mut handle = MouseHook {
+                thread_id: 0,
+                join: None,
+                failure: Arc::clone(&hook.failure),
+                anomalies: Arc::clone(&hook.anomalies),
+                last_mouse_report: None,
+                shutdown: None,
+            };
+            assert!(handle.take_mouse_diagnostics().is_none());
+            assert!(!hook.dispatch(true, DOWN, X2, || true));
+            assert!(!hook.dispatch(true, DOWN, X2, || unreachable!()));
+            assert!(!hook.dispatch(true, UP, X2, || unreachable!()));
+            assert!(!hook.dispatch(true, UP, X2, || unreachable!()));
+            assert_eq!(
+                handle.take_mouse_diagnostics().as_deref(),
+                Some("diag mouse hook orphan_ups_forwarded=1 repeated_downs=1")
+            );
+            assert!(!hook.dispatch(true, UP, X2, || unreachable!()));
+            assert!(handle.take_mouse_diagnostics().is_none());
+            handle.last_mouse_report = None;
+            assert_eq!(
+                handle.take_mouse_diagnostics().as_deref(),
+                Some("diag mouse hook orphan_ups_forwarded=1 repeated_downs=0")
+            );
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn swapped_bindings_suppress_both_pairs_and_deduplicate_downs() {
+            let (mut hook, rx) = setup([Some(Mouse4), Some(Mouse5)]);
+            for (message, code) in [
+                (DOWN, X2),
+                (DOWN, X1),
+                (DOWN, X1),
+                (DOWN, X2),
+                (UP, X2),
+                (UP, X1),
+            ] {
+                assert!(hook.dispatch(true, message, code, || false));
+            }
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                [TemplateDown, TriggerDown, TemplateUp, TriggerUp]
+            );
+        }
+
+        #[test]
+        fn unrelated_input_leaves_the_pair_and_keyboard_semantics_intact() {
+            let (mut hook, rx) = setup([Some(Mouse5), Some(FunctionKey(9))]);
+            assert!(hook.dispatch(true, DOWN, X2, || false));
+            for msg in [
+                0x200, 0x201, 0x202, 0x204, 0x205, 0x207, 0x208, 0x20a, 0x20e,
+            ] {
+                for code in [0, X2] {
+                    assert!(!hook.dispatch(true, msg, code, || unreachable!()));
+                }
+            }
+            for code in [X1, 3 << 16] {
+                assert!(!hook.dispatch(true, DOWN, code, || unreachable!()));
+                assert!(!hook.dispatch(true, UP, code, || unreachable!()));
+            }
+            let vk = FunctionKey(9).vk_code().unwrap();
+            assert!(hook.dispatch(false, WM_KEYDOWN, vk, || false));
+            assert!(hook.dispatch(false, WM_KEYDOWN, vk, || false));
+            assert!(hook.dispatch(false, WM_KEYUP, vk, || false));
+            assert!(!hook.dispatch(false, WM_KEYDOWN, vk, || true));
+            assert!(!hook.dispatch(false, WM_KEYUP, vk, || true));
+            assert!(hook.dispatch(true, UP, X2, || false));
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                [TriggerDown, TemplateDown, TemplateUp, TriggerUp]
+            );
+        }
+    }
 
     #[test]
     fn xbutton2_down_and_up_become_trigger_events() {
@@ -650,9 +934,9 @@ mod tests {
     }
 
     #[test]
-    fn repeated_downs_and_ups_are_passed_through_for_the_state_machine() {
-        // The hook is stateless: every down/up is delivered as-is, and
-        // HoldHotkeyMachine decides what to do with duplicates.
+    fn classifier_and_machine_handle_repeated_edges_independently() {
+        // This tests the stateless classifier alone; the routing tests also
+        // cover deduplication before events enter the queue.
         let mut machine = HoldHotkeyMachine::new();
         let first_down = classify_mouse(WM_XBUTTONDOWN, 2 << 16, 2);
         let second_down = classify_mouse(WM_XBUTTONDOWN, 2 << 16, 2);
@@ -662,7 +946,7 @@ mod tests {
             machine.handle(first_down.unwrap()),
             Some(HotkeyAction::Start { session_id: 1 })
         );
-        // Duplicate down is ignored by the machine, not by the hook.
+        // The machine independently tolerates duplicate events.
         assert_eq!(machine.handle(second_down.unwrap()), None);
         assert_eq!(
             machine.handle(classify_mouse(WM_XBUTTONUP, 2 << 16, 2).unwrap()),

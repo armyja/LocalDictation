@@ -639,6 +639,9 @@ pub(crate) mod app {
             while let Ok(event) = ui_receiver.try_recv() {
                 match event {
                     UiEvent::Tick => {
+                        if let Some(summary) = mouse_hook.take_mouse_diagnostics() {
+                            note(&summary);
+                        }
                         if let Some(live) = session.as_mut() {
                             if let Some(indicator) = live.recording_indicator.as_mut() {
                                 if let Err(error) = indicator.update() {
