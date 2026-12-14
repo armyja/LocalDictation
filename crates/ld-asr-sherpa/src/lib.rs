@@ -20,7 +20,7 @@
 //! |                        | `bpe_vocab=<file>`,             |                               |
 //! |                        | `hotwords_score=1.5`            |                               |
 //! | PCM scaling            | `int16 / 32768 -> f32`          | same                          |
-//! | final silence          | 1200 ms of zeros at finish      | same (ld_core constants)      |
+//! | final silence          | 3000 ms of zeros at finish      | same (ld_core constants)      |
 //! | endpoint segment reset | commit + reset on endpoint      | same                          |
 //! | ASCII boundary spacing | `_combine` space insertion      | same                          |
 //!
@@ -379,7 +379,7 @@ impl RecognizerStream for XasrSession<'_> {
     }
 
     fn finish(&mut self) -> Result<String, AsrError> {
-        // 1200 ms of trailing silence gives the model right context for the
+        // 3000 ms of trailing silence gives the model right context for the
         // last syllable (sherpa_cpu.py::FINAL_SILENCE_MS).
         self.stream
             .accept_waveform(SAMPLE_RATE, &vec![0.0f32; FINAL_SILENCE_SAMPLES]);

@@ -115,7 +115,7 @@ pub const CHUNK_BYTES: usize = 1280;
 
 /// Trailing silence fed at key-up, matching `sherpa_cpu.py::FINAL_SILENCE_MS`.
 /// The streaming model needs right context before it emits the last syllable.
-pub const FINAL_SILENCE_MS: u32 = 1200;
+pub const FINAL_SILENCE_MS: u32 = 3000;
 
 /// Samples of trailing silence used at finish().
 pub const FINAL_SILENCE_SAMPLES: usize = (SAMPLE_RATE as usize * FINAL_SILENCE_MS as usize) / 1000;
