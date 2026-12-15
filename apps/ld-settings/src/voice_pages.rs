@@ -571,10 +571,7 @@ impl SettingsApp {
                         .w_fill()
                         .placeholder("例如：插入日报模板");
                     ui.text("展开内容");
-                    ui.textarea(&mut draft.body)
-                        .w_fill()
-                        .multiline(10)
-                        .placeholder("可包含多行文字");
+                    crate::multiline::multiline(ui, &mut draft.body, 10, "可包含多行文字");
                     if !draft.body.is_empty() && draft.body.bytes().all(|byte| byte == b' ') {
                         ui.text(format_args!("{} 个半角空格", draft.body.len()))
                             .text_sm();

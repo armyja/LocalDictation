@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 pub mod correction;
 mod literal_rules_editor;
+mod multiline;
 mod voice_pages;
 
 use cpui::{App, FileDialog, Ui};
@@ -947,15 +948,19 @@ impl SettingsApp {
                         }
                     } else {
                         ui.text("整句替换变体");
-                        ui.textarea(&mut self.lexicon.edit_automatic)
-                            .w_fill()
-                            .multiline(3)
-                            .placeholder("每行一个变体");
+                        multiline::multiline(
+                            ui,
+                            &mut self.lexicon.edit_automatic,
+                            3,
+                            "每行一个变体",
+                        );
                         ui.text("只作候选变体");
-                        ui.textarea(&mut self.lexicon.edit_candidates)
-                            .w_fill()
-                            .multiline(3)
-                            .placeholder("每行一个候选");
+                        multiline::multiline(
+                            ui,
+                            &mut self.lexicon.edit_candidates,
+                            3,
+                            "每行一个候选",
+                        );
                     }
                     let issues = self.edit_card_issues();
                     for issue in issues
