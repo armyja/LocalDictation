@@ -55,6 +55,7 @@ const WRITE_BUDGET: Duration = Duration::from_secs(2);
 #[derive(Default)]
 struct Probe {
     model: std::sync::Mutex<std::sync::Weak<XasrEngine>>,
+    bind_failed: AtomicBool,
     blocked: AtomicBool,
     timeout_ms: std::sync::atomic::AtomicU64,
 }
@@ -158,6 +159,8 @@ fn run_server(
         match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
             Ok(listener) => break listener,
             Err(error) => {
+                #[cfg(test)]
+                probe.bind_failed.store(true, Ordering::Release);
                 note_error(&format!(
                     "diag ws bind failed port={port}: {error}; retry in 5s"
                 ));
@@ -256,11 +259,10 @@ struct BufferedSocket {
 }
 
 impl BufferedSocket {
-    fn fill(&mut self) -> bool {
+    fn fill(&mut self, deadline: std::time::Instant) -> bool {
         let mut chunk = [0u8; 16 * 1024];
         // shutdown() on a duplicate Winsock handle can leave a blocking
         // recv pending. Poll cancellation without shortening the idle limit.
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !self.shutdown.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
             match self.stream.read(&mut chunk) {
                 Ok(0) => break,
@@ -283,8 +285,12 @@ impl BufferedSocket {
     }
 
     fn read_head(&mut self) -> Option<(String, HashMap<String, String>)> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(pos) = find_subslice(&self.buf, b"\r\n\r\n") {
+                if pos + 4 > MAX_HEAD_BYTES {
+                    return None;
+                }
                 let head: Vec<u8> = self.buf.drain(..pos + 4).collect();
                 let text = String::from_utf8_lossy(&head);
                 let mut lines = text.lines();
@@ -297,36 +303,61 @@ impl BufferedSocket {
                 }
                 return Some((request_line, headers));
             }
-            if self.buf.len() > MAX_HEAD_BYTES || !self.fill() {
+            if self.buf.len() >= MAX_HEAD_BYTES || !self.fill(deadline) {
                 return None;
             }
         }
     }
 
-    fn read_frame(&mut self, partial: &mut Option<(u8, Vec<u8>)>) -> Option<(u8, Vec<u8>)> {
+    fn read_frame(&mut self, partial: &mut Option<PartialMessage>) -> Option<(u8, Vec<u8>)> {
+        // Preserve one read budget across fragments, including intervening
+        // control frames. A completed message gets a fresh budget.
+        let deadline = partial
+            .as_ref()
+            .map(|p| p.deadline)
+            .unwrap_or_else(|| std::time::Instant::now() + Duration::from_secs(30));
         loop {
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            if let Some((opcode, _, size, _)) = frame_header(&self.buf) {
+                let used = if opcode == 0 {
+                    partial.as_ref()?.data.len()
+                } else {
+                    0
+                };
+                if size > MAX_FRAME_PAYLOAD - used as u64 || (opcode >= 8 && size > 125) {
+                    return None;
+                }
+            }
             if let Some((opcode, payload, consumed)) = decode_frame(&self.buf) {
                 let fin = self.buf[0] & 0x80 != 0;
                 self.buf.drain(..consumed);
                 match opcode {
                     0 => {
-                        let (_, data) = partial.as_mut()?;
+                        let data = &mut partial.as_mut()?.data;
                         if data.len() + payload.len() > MAX_FRAME_PAYLOAD as usize {
                             return None;
                         }
                         data.extend(payload);
                         if fin {
-                            return partial.take();
+                            return partial.take().map(|p| (p.opcode, p.data));
                         }
                     }
-                    1 | 2 if partial.is_none() && !fin => *partial = Some((opcode, payload)),
+                    1 | 2 if partial.is_none() && !fin => {
+                        *partial = Some(PartialMessage {
+                            opcode,
+                            data: payload,
+                            deadline,
+                        })
+                    }
                     1 | 2 if partial.is_none() => return Some((opcode, payload)),
                     8..=10 if fin && payload.len() <= 125 => return Some((opcode, payload)),
                     _ => return None,
                 }
                 continue;
             }
-            if self.buf.len() > MAX_FRAME_PAYLOAD as usize + 18 || !self.fill() {
+            if self.buf.len() > MAX_FRAME_PAYLOAD as usize + 18 || !self.fill(deadline) {
                 return None;
             }
         }
@@ -383,9 +414,14 @@ fn encode_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// Decode one client frame from `buf`. Returns None when more bytes are
-/// needed (or the declared payload exceeds MAX_FRAME_PAYLOAD).
-fn decode_frame(buf: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
+struct PartialMessage {
+    opcode: u8,
+    data: Vec<u8>,
+    deadline: std::time::Instant,
+}
+
+// Inspect the declared size before waiting for or allocating the payload.
+fn frame_header(buf: &[u8]) -> Option<(u8, bool, u64, usize)> {
     if buf.len() < 2 {
         return None;
     }
@@ -406,6 +442,11 @@ fn decode_frame(buf: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
         len = u64::from_be_bytes(buf[idx..idx + 8].try_into().ok()?);
         idx += 8;
     }
+    Some((opcode, masked, len, idx))
+}
+
+fn decode_frame(buf: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
+    let (opcode, masked, len, mut idx) = frame_header(buf)?;
     if len > MAX_FRAME_PAYLOAD {
         return None;
     }
@@ -899,6 +940,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn message_limits_include_the_delimiter_and_all_fragments() {
+        use std::time::Instant;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut socket = BufferedSocket {
+            stream,
+            buf: vec![b'x'; MAX_HEAD_BYTES - 3],
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        socket.buf.extend_from_slice(b"\r\n\r\n");
+        assert!(socket.read_head().is_none());
+        socket.buf = client_frame(1, b"one");
+        socket.buf[0] &= 0x7f;
+        socket.buf.extend(client_frame(9, b"ping"));
+        socket.buf.extend(client_frame(0, b"two"));
+        let mut partial = None;
+        assert_eq!(socket.read_frame(&mut partial).unwrap().0, 9);
+        partial.as_mut().unwrap().deadline = Instant::now();
+        assert!(socket.read_frame(&mut partial).is_none());
+        let part = partial.as_mut().unwrap();
+        part.deadline = Instant::now() + Duration::from_secs(30);
+        socket.buf = vec![0x80, 0xff];
+        socket.buf.extend(MAX_FRAME_PAYLOAD.to_be_bytes());
+        let start = Instant::now();
+        assert!(socket.read_frame(&mut partial).is_none());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        drop(peer);
+    }
+
+    #[test]
     fn websocket_accept_matches_rfc6455_example() {
         assert_eq!(
             websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
@@ -1060,6 +1135,55 @@ mod tests {
         }
         assert!(head.starts_with(b"HTTP/1.1 101 "));
         peer
+    }
+
+    #[test]
+    #[ignore = "isolated loopback listener and real model"]
+    fn occupied_port_retries_and_full_client_pool_recovers() {
+        use std::time::Instant;
+        let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = reservation.local_addr().unwrap();
+        let mut server = spawn(
+            std::env::var("LD_WS_TEST_MODEL_DIR").unwrap().into(),
+            addr.port(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !server.probe.bind_failed.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(50));
+        }
+        drop(reservation);
+        let mut peers: Vec<_> = (0..MAX_CLIENTS)
+            .map(|_| connect_local(addr.port(), "/v1/realtime"))
+            .collect();
+        let mut extra = TcpStream::connect(addr).unwrap();
+        extra
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        match extra.read(&mut [0]) {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            other => panic!("expected prompt refusal when full: {other:?}"),
+        }
+        peers
+            .pop()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Both)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while server.probe.model.lock().unwrap().strong_count() > MAX_CLIENTS {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Allow the nonblocking accept loop to reap the completed thread.
+        thread::sleep(Duration::from_millis(250));
+        drop(connect_local(addr.port(), "/healthz"));
+        server.stop();
+        assert_eq!(server.probe.model.lock().unwrap().strong_count(), 0);
     }
 
     #[test]
