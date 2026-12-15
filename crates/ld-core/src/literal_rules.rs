@@ -42,6 +42,7 @@ pub fn save(path: &Path, source: &str, result: Option<&str>) -> Result<(), Store
     if result.is_some_and(|result| result.chars().any(char::is_control)) {
         return Err(StoreError("替换结果不能包含换行或控制字符".into()));
     }
+    let _lock = crate::config_migration::lock_settings(path)?;
     initialize_settings(path)?;
     let mut document = read_document(path)?;
     if !document.contains_key(TABLE) {
@@ -192,5 +193,46 @@ mod tests {
         ] {
             assert_eq!(spoken_separators(raw), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod concurrency {
+    use super::*;
+
+    #[test]
+    fn independent_processes_merge_settings() {
+        const NAME: &str = "literal_rules::concurrency::independent_processes_merge_settings";
+        if let Some(file) = std::env::var_os("LD_MERGE_CHILD") {
+            for i in 0..12 {
+                save(
+                    Path::new(&file),
+                    &format!("{}-{i}", std::process::id()),
+                    Some("saved"),
+                )
+                .unwrap();
+            }
+            return;
+        }
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("settings.toml");
+        let children: Vec<_> = (0..4)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", NAME])
+                    .env("LD_MERGE_CHILD", &file)
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let results: Vec<_> = children
+            .into_iter()
+            .map(|mut c| c.wait().unwrap())
+            .collect();
+        assert!(results.iter().all(|s| s.success()), "{results:?}");
+        assert_eq!(read(&file).unwrap().len(), 48);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

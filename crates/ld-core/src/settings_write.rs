@@ -43,6 +43,7 @@ pub fn save_boolean_setting(path: &Path, key: &str, value: bool) -> Result<(), S
     if !BOOLEAN_SETTING_KEYS.contains(&key) {
         return Err(store_error("不支持的布尔设置"));
     }
+    let _lock = crate::config_migration::lock_settings(path)?;
     initialize_settings(path)?;
     if uses_json(path) {
         let text = crate::config_migration::read_text_utf8_sig(path)?;

@@ -350,6 +350,7 @@ fn update(
     path: &Path,
     modify: impl FnOnce(&mut SettingsDocument) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
+    let _lock = crate::config_migration::lock_settings(path)?;
     initialize_settings(path)?;
     let mut document = SettingsDocument::load(path)?;
     modify(&mut document)?;
@@ -417,11 +418,25 @@ pub fn save_toggle_silence(
 
 /// Persist the built-in WebSocket ASR server toggle and port together.
 pub fn save_server_settings(path: &Path, enabled: bool, port: u16) -> Result<(), StoreError> {
+    update_server(path, Some(enabled), Some(port))
+}
+
+pub fn update_server(
+    path: &Path,
+    enabled: Option<bool>,
+    port: Option<u16>,
+) -> Result<(), StoreError> {
+    let _lock = crate::config_migration::lock_settings(path)?;
+    initialize_settings(path)?;
+    let mut document = SettingsDocument::load(path)?;
+    let current = document.settings()?;
+    let enabled = enabled.unwrap_or(current.server_enabled);
+    let port = port.unwrap_or(current.server_port);
     validate_server_port(port)?;
-    update(path, |document| {
-        document.set("server_enabled", json!(enabled))?;
-        document.set("server_port", json!(port))
-    })
+    document.set("server_enabled", json!(enabled))?;
+    document.set("server_port", json!(port))?;
+    document.write(path)?;
+    crate::config_migration::remember_server(path, enabled, port)
 }
 
 pub fn save_indicator_opacity(path: &Path, opacity: f64) -> Result<(), StoreError> {
@@ -568,5 +583,21 @@ mod tests {
             assert_eq!(settings.match_template("早报"), Some("三"));
             assert_eq!(settings.snippets.len(), 1);
         }
+    }
+}
+
+#[test]
+fn restore_explicit_server_pair_after_deletion() {
+    for ext in ["toml", "json"] {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let file = dir.join(format!("settings.{ext}"));
+        update_server(&file, None, Some(8877)).unwrap();
+        update_server(&file, Some(true), None).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        save_indicator_opacity(&file, 0.55).unwrap();
+        let cfg = read_voice_settings(&file).unwrap();
+        assert!(cfg.server_enabled);
+        assert_eq!(cfg.server_port, 8877);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

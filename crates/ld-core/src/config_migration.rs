@@ -39,8 +39,7 @@ use unicode_general_category::{get_general_category, GeneralCategory};
 
 use crate::lexicon_store::{LexiconDb, StoreError};
 
-/// Verbatim port of `settings.DEFAULTS` (generated from the CPython source;
-/// do not edit by hand).
+/// Python-compatible defaults with Rust server settings.
 pub const DEFAULT_SETTINGS_TOML: &str = r#"# LocalDictation 本地设置。用 UTF-8 保存，修改在空闲时自动加载。
 # 字符串放在双引号内；行首的 # 是注释。示例行去掉 # 后才会生效。
 
@@ -48,6 +47,8 @@ pub const DEFAULT_SETTINGS_TOML: &str = r#"# LocalDictation 本地设置。用 U
 hotkey = "MOUSE5"
 # true：录音时在鼠标附近显示半透明提示动画；false：不显示。
 recording_indicator = true
+server_enabled = false
+server_port = 8766
 # 录音提示图标的不透明度，范围 0.30–1.00；默认 0.70（即 30% 透明）。
 recording_indicator_opacity = 0.70
 # hold：按住说话、松开结束；toggle：按一下开始、再按一下结束。
@@ -686,20 +687,55 @@ fn validate_mapping_json(
     Ok(out)
 }
 
-/// Atomic replace mirroring `settings._replace_settings` (temp file in the
-/// same directory, LF newlines, then rename over the target).
-pub(crate) fn replace_settings(path: &Path, text: &str) -> Result<(), StoreError> {
+// A stable sibling survives rename. Never unlink it on unlock: a queued writer
+// may already hold a handle to the old inode. The OS releases locks on crash.
+pub(crate) fn lock_settings(path: &Path) -> Result<std::fs::File, StoreError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(StoreError::from)?;
+        std::fs::create_dir_all(parent)?;
     }
-    let mut temp = path.as_os_str().to_os_string();
-    temp.push(".tmp-migrate");
-    let temp_path = Path::new(&temp);
-    let mut file = std::fs::File::create(temp_path).map_err(StoreError::from)?;
-    file.write_all(text.as_bytes()).map_err(StoreError::from)?;
-    file.flush().map_err(StoreError::from)?;
-    std::fs::rename(temp_path, path).map_err(StoreError::from)?;
-    Ok(())
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(sibling(path, ".lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn sibling(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+pub(crate) fn replace_settings(path: &Path, text: &str) -> Result<(), StoreError> {
+    let temp = sibling(path, &format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::File::create_new(&temp)?;
+    let result = (|| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(test)]
+        if std::env::var_os("LD_TEST_PAUSE_RENAME").as_deref() == Some(path.as_os_str()) {
+            std::fs::write(sibling(path, ".paused"), "")?;
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    Ok(result?)
+}
+
+// Only retain the last explicitly saved server pair, never credentials,
+// templates or dictation text. A missing settings file can then be rebuilt.
+pub(crate) fn remember_server(path: &Path, enabled: bool, port: u16) -> Result<(), StoreError> {
+    replace_settings(
+        &sibling(path, ".server"),
+        &serde_json::json!([enabled, port]).to_string(),
+    )
 }
 
 pub(crate) fn json_to_toml_item(value: &JsonValue) -> Result<Item, StoreError> {
@@ -795,25 +831,32 @@ pub(crate) fn initialize_settings(path: &Path) -> Result<(), StoreError> {
             }
         }
     }
-    // Python opens with "x" (exclusive create); an existing file is kept.
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(mut file) => {
-            file.write_all(text.as_bytes()).map_err(StoreError::from)?;
-            Ok(())
+    if let Ok(saved) = std::fs::read_to_string(sibling(path, ".server")) {
+        if let Ok((enabled, port @ 1..)) = serde_json::from_str::<(bool, u16)>(&saved) {
+            if uses_json(path) {
+                text = serde_json::json!({"server_enabled":enabled,"server_port":port}).to_string();
+            } else {
+                let mut doc = text
+                    .parse::<DocumentMut>()
+                    .map_err(|e| store_error(&e.to_string()))?;
+                doc["server_enabled"] = toml_edit::value(enabled);
+                doc["server_port"] = toml_edit::value(i64::from(port));
+                text = doc.to_string();
+            }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(StoreError::from(e)),
     }
+    replace_settings(path, &text)
 }
 
 /// Port of `settings.clear_manual_corrections`. Returns the number of removed
 /// config entries. The corrections table is emptied in place (created only
 /// when present); `hotwords` is always set to `[]` when `clear_hotwords`.
 pub fn clear_manual_corrections(path: &Path, clear_hotwords: bool) -> Result<usize, StoreError> {
+    let _lock = lock_settings(path)?;
+    clear_locked(path, clear_hotwords)
+}
+
+fn clear_locked(path: &Path, clear_hotwords: bool) -> Result<usize, StoreError> {
     initialize_settings(path)?;
     if uses_json(path) {
         let text = read_text_utf8_sig(path)?;
@@ -886,10 +929,11 @@ pub fn clear_manual_corrections(path: &Path, clear_hotwords: bool) -> Result<usi
 /// settings file. Idempotent: already-learned corrections and existing entries
 /// are skipped, and a second run finds nothing to migrate.
 pub fn migrate_config(path: &Path, db: &LexiconDb) -> Result<MigrationOutcome, StoreError> {
+    let _lock = lock_settings(path)?;
     let Some(config) = parse_old_config(path)? else {
         // No settings file: Python still runs clear_manual_corrections, which
         // initializes the file from DEFAULTS and removes nothing.
-        let removed = clear_manual_corrections(path, true)?;
+        let removed = clear_locked(path, true)?;
         return Ok(MigrationOutcome {
             migrated: 0,
             removed,
@@ -921,7 +965,7 @@ pub fn migrate_config(path: &Path, db: &LexiconDb) -> Result<MigrationOutcome, S
             migrated += 1;
         }
     }
-    let removed = clear_manual_corrections(path, true)?;
+    let removed = clear_locked(path, true)?;
     Ok(MigrationOutcome { migrated, removed })
 }
 
@@ -1271,4 +1315,35 @@ mod tests {
         assert!(!allowed_hotword("a!")); // disallowed char
         assert!(!allowed_hotword("a\tb")); // tab disallowed
     }
+}
+
+#[test]
+fn killed_writer_preserves_previous_document_and_releases_lock() {
+    if let Some(path) = std::env::var_os("LD_TEST_PAUSE_RENAME") {
+        clear_manual_corrections(Path::new(&path), true).unwrap();
+        return;
+    }
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("settings.toml");
+    let old = "hotwords = [\"sample\"]";
+    std::fs::write(&path, old).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "config_migration::killed_writer_preserves_previous_document_and_releases_lock",
+        ])
+        .env("LD_TEST_PAUSE_RENAME", &path)
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while !sibling(&path, ".paused").exists() && start.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(sibling(&path, ".paused").exists());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+    clear_manual_corrections(&path, true).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

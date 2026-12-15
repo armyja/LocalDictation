@@ -4,9 +4,8 @@ use std::time::{Duration, Instant};
 use cpui::Ui;
 use ld_core::hotkey_binding::DictationBinding;
 use ld_core::voice_settings::{
-    read_voice_settings, save_dictation_mode, save_indicator_opacity, save_server_settings,
-    save_snippet_hotkey, save_toggle_silence, save_voice_template, DictationMode,
-    VoiceSettings,
+    read_voice_settings, save_dictation_mode, save_indicator_opacity, save_snippet_hotkey,
+    save_toggle_silence, save_voice_template, update_server, DictationMode, VoiceSettings,
 };
 use ld_core::{save_boolean_setting, StoreError};
 
@@ -362,9 +361,8 @@ impl SettingsApp {
                         let mut enabled = self.voice.settings.server_enabled;
                         ui.checkbox(&mut enabled, "启用服务器（默认关闭）");
                         if enabled != self.voice.settings.server_enabled {
-                            let port = self.voice.settings.server_port;
                             self.save_voice_option("服务器设置已保存，空闲时生效。", |path| {
-                                save_server_settings(path, enabled, port)
+                                update_server(path, Some(enabled), None)
                             });
                         }
                         ui.text("服务器端口");
@@ -380,11 +378,10 @@ impl SettingsApp {
                                 if ui.button("保存端口").clicked() {
                                     match server_port(&self.voice.server_port_input) {
                                         Some(port) => {
-                                            let enabled = self.voice.settings.server_enabled;
                                             self.save_voice_option(
                                                 "服务器端口已保存，空闲时生效。",
                                                 |path| {
-                                                    save_server_settings(path, enabled, port)
+                                                    update_server(path, None, Some(port))
                                                 },
                                             );
                                         }
