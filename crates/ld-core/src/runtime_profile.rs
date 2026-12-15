@@ -514,7 +514,7 @@ impl RuntimeProfile {
         let (learned, entries) = if settings.learning_enabled {
             (db.load_corrections()?, db.list_entries()?)
         } else {
-            (Vec::new(), Vec::new())
+            db.manual_lexicon()?
         };
 
         // `_load_lexicon` hotword formation.

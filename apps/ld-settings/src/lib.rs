@@ -56,6 +56,8 @@ pub struct LexiconState {
     /// Persisted personal-learning choice, which defaults to off.
     pub learning_enabled: bool,
     pub learning_status: String,
+    reveal_saved: bool,
+    saved_group: Option<String>,
     /// First page index of the windowed lexicon list (large-lexicon node).
     pub page: usize,
 }
@@ -240,6 +242,11 @@ impl SettingsApp {
             .into_iter()
             .filter(|entry| self.matches_query(entry))
             .collect();
+        if let Some(term) = &self.lexicon.saved_group {
+            if let Some(index) = self.lexicon.entries.iter().position(|e| &e.term == term) {
+                self.lexicon.entries[..=index].rotate_right(1);
+            }
+        }
         // The window is clamped after every mutation because refresh is the
         // single place all list changes funnel through.
         self.clamp_lexicon_page();
@@ -266,6 +273,16 @@ impl SettingsApp {
         }
         if !ld_core::valid_alias(term) {
             self.lexicon.status = "正确写法不能为空，最多 64 字。".to_string();
+            return Ok(());
+        }
+        let active = |e: &EntryRow| e.term == term && e.disabled == 0;
+        if self.lexicon.entries.iter().any(active)
+            || (!self.lexicon.query.trim().is_empty() && self.db.list_entries()?.iter().any(active))
+        {
+            self.begin_edit(term)?;
+            self.lexicon.new_term.clear();
+            self.lexicon.status =
+                format!("「{term}」已有分组。请在下方补充变体，保存后合并到该组。");
             return Ok(());
         }
         self.db
@@ -335,6 +352,8 @@ impl SettingsApp {
         } else {
             None
         };
+        let destination = replacement_term.to_owned();
+        let existing = previous.is_some();
         let manual_corrections = std::collections::BTreeMap::new();
         let outcome = ld_core::save_entry(
             &self.db,
@@ -351,7 +370,15 @@ impl SettingsApp {
         match outcome {
             SaveOutcome::Saved => {
                 self.cancel_edit();
-                self.lexicon.status = "已保存".to_string();
+                self.lexicon.query.clear();
+                self.lexicon.saved_group = Some(destination.clone());
+                self.lexicon.page = 0;
+                self.lexicon.reveal_saved = true;
+                self.lexicon.status = if existing {
+                    format!("已保存，变体已合并到「{destination}」组。点击编辑可查看全部变体。")
+                } else {
+                    format!("已保存「{destination}」。")
+                };
             }
             SaveOutcome::Conflicts(conflicts) => {
                 let owners: Vec<String> = conflicts
@@ -572,7 +599,7 @@ impl SettingsApp {
     /// Read + parse a bundle and stage it for confirmation (no DB write yet).
     pub fn begin_import(&mut self, path: &Path) -> Result<(), StoreError> {
         self.transfer.replace_existing = false;
-        self.transfer.pending=None;
+        self.transfer.pending = None;
         let text = std::fs::read_to_string(path)
             .map_err(|err| StoreError(format!("导入文件读取失败：{}（{err}）", path.display())))?;
         let bundle: serde_json::Value = serde_json::from_str(&text)
@@ -763,6 +790,8 @@ impl SettingsApp {
             )
             .text_sm();
             ui.checkbox(&mut learning_enabled, "启用个人学习");
+            ui.text("关闭学习后，手动词条和文本替换仍生效。每组只显示一行，点击编辑查看变体。")
+                .text_sm();
             if !self.lexicon.learning_status.is_empty() {
                 ui.text(&self.lexicon.learning_status).text_sm();
             }
@@ -777,6 +806,7 @@ impl SettingsApp {
             let query_changed = query != self.lexicon.query;
             if query_changed {
                 self.lexicon.query = query;
+                self.lexicon.saved_group = None;
                 self.lexicon.page = 0;
                 self.refresh();
             }
@@ -826,7 +856,7 @@ impl SettingsApp {
                         }
                     });
                 });
-            if query_changed || page_changed {
+            if std::mem::take(&mut self.lexicon.reveal_saved) || query_changed || page_changed {
                 ui.set_scroll_offset(&list, 0);
             }
 
@@ -899,6 +929,9 @@ impl SettingsApp {
         let mut cancel = false;
         ui.column().fill().p(16).gap(10).children(|ui| {
             ui.heading(format_args!("编辑词条「{term}」"));
+            if !self.lexicon.status.is_empty() {
+                ui.text(&self.lexicon.status).text_sm();
+            }
             ui.scroll().fill().children(|ui| {
                 ui.column().w_fill().gap(8).children(|ui| {
                     ui.checkbox(&mut self.lexicon.edit_abbreviation, "设为缩写");
@@ -933,9 +966,6 @@ impl SettingsApp {
                         .chain(&issues.candidates)
                     {
                         ui.text(issue);
-                    }
-                    if !self.lexicon.status.is_empty() {
-                        ui.text(&self.lexicon.status);
                     }
                 });
             });
@@ -1388,7 +1418,7 @@ mod tests {
         // Single-char variants belong to candidates (Python rule).
         app.lexicon.edit_candidates = "里".to_string();
         app.save_edit().unwrap();
-        assert_eq!(app.lexicon.status, "已保存");
+        assert!(app.lexicon.status.contains("已保存"));
         app.lexicon.query = "里".to_string();
         app.refresh();
         assert_eq!(app.lexicon.entries.len(), 1);
@@ -1919,6 +1949,61 @@ mod tests {
     }
 
     #[test]
+    fn disabled_learning_uses_explicit_aliases_only_and_locates_the_group() {
+        let (mut app, dir) = preview_app("manual-group", Some("learning_enabled = false\n"));
+        app.add_term("Welink").unwrap();
+        app.begin_edit("Welink").unwrap();
+        app.lexicon.edit_automatic = "V link\nWe link".into();
+        app.lexicon.edit_candidates = "为灵".into();
+        app.save_edit().unwrap();
+        // The last upsert changes the source of the group. Its new alias
+        // must not hide explicit ones or reactivate learning for the group.
+        app.db
+            .confirm("微连接", "Welink", "", "windows-edit-watch", "", "", "")
+            .unwrap();
+        app.db
+            .add_hotword("仅学习", "只学习", "", "", "edit-watch", "", "", "")
+            .unwrap();
+        let profile =
+            ld_core::settings_read::load_runtime_profile(app.settings_path.as_ref().unwrap())
+                .unwrap();
+        assert!(!profile.learning_enabled());
+        assert_eq!(profile.format("V link", true, None), "Welink");
+        assert_eq!(profile.format("微连接", true, None), "微连接。");
+        assert!(!profile.personal_terms().iter().any(|term| term == "仅学习"));
+        assert!(profile.personal_terms().iter().any(|term| term == "Welink"));
+        app.lexicon.query = "unrelated".into();
+        app.add_term("Welink").unwrap();
+        assert_eq!(app.lexicon.editing.as_deref(), Some("Welink"));
+        assert!(app.lexicon.edit_automatic.contains("V link"));
+        app.lexicon.edit_automatic.push_str("\n为 link");
+        app.save_edit().unwrap();
+        assert!(app.lexicon.status.contains("合并") && app.lexicon.status.contains("Welink"));
+        assert_eq!(app.lexicon.entries[0].term, "Welink");
+        assert!(app.lexicon.entries[0]
+            .aliases
+            .contains(&"为 link".to_string()));
+        app.preview.input = "为 link".into();
+        app.run_preview();
+        assert_eq!(app.preview.output, "Welink");
+        app.preview.input = "微连接".into();
+        app.run_preview();
+        assert_eq!(app.preview.output, "微连接。");
+        app.begin_edit("Welink").unwrap();
+        app.lexicon.edit_automatic = "We link\n为 link\n微连接".into();
+        app.lexicon.edit_candidates.push_str("\nV link");
+        app.save_edit().unwrap();
+        app.preview.input = "V link".into();
+        app.run_preview();
+        assert_ne!(app.preview.output, "Welink");
+        app.preview.input = "微连接".into();
+        app.set_learning_enabled(true);
+        app.run_preview();
+        assert_eq!(app.preview.output, "Welink");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn manual_edit_saves_even_with_learning_disabled() {
         let dir = temp_mig_dir("abbr-gate");
         let settings = dir.join("settings.toml");
@@ -1929,7 +2014,7 @@ mod tests {
         app.begin_edit("MA").unwrap();
         app.lexicon.edit_abbreviation = true;
         app.save_edit().unwrap();
-        assert_eq!(app.lexicon.status, "已保存");
+        assert!(app.lexicon.status.contains("已保存"));
         assert!(!app.lexicon.learning_enabled);
         assert!(app
             .db
