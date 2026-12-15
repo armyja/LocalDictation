@@ -50,6 +50,12 @@ pub(crate) mod app {
     use ld_core::voice_settings::{read_voice_settings, DictationMode, VoiceSettings};
     use ld_windows::mouse_hook::{edit_input_generation, MouseHook};
 
+    const SETTINGS_POLL: Duration = Duration::from_millis(750);
+
+    fn pump_delay(idle: bool) -> Duration {
+        Duration::from_millis(if idle { 15 } else { 5 })
+    }
+
     const CHUNK_SAMPLES: usize = CHUNK_BYTES / 2;
     /// Idle worker tick used only for the post-voice-edit learning watch.
     const WATCH_TICK: Duration = Duration::from_millis(250);
@@ -1007,7 +1013,7 @@ pub(crate) mod app {
                         }
                         // Idle-only settings reload: never interrupt a live
                         // session with a hook restart.
-                        if session.is_none() && last_poll.elapsed() >= Duration::from_millis(750) {
+                        if session.is_none() && last_poll.elapsed() >= SETTINGS_POLL {
                             last_poll = Instant::now();
                             reload_voice_settings_if_changed(
                                 &settings_path,
@@ -1689,11 +1695,7 @@ pub(crate) mod app {
                 }
             }
             // Keep recording responsive without polling an idle tray at 200 Hz.
-            thread::sleep(Duration::from_millis(if session.is_none() {
-                15
-            } else {
-                5
-            }));
+            thread::sleep(pump_delay(session.is_none()));
         }
 
         cancel_session(
@@ -3816,6 +3818,98 @@ pub(crate) mod app {
     mod tests {
         use super::*;
         use std::process::Command;
+
+        #[test]
+        #[ignore = "isolated 32 s timing comparison; no tray, hooks or recording"]
+        fn idle_pump_reports_wakeups_stats_and_thread_cpu() {
+            use windows_sys::Win32::{
+                Foundation::{FILETIME, HANDLE},
+                System::Threading::{GetCurrentThread, GetThreadTimes},
+                UI::WindowsAndMessaging::{
+                    KillTimer, PeekMessageW, SetTimer, MSG, PM_REMOVE, WM_TIMER,
+                },
+            };
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
+            }
+            fn cpu() -> (u64, u64) {
+                let to_u64 =
+                    |x: FILETIME| ((x.dwHighDateTime as u64) << 32) | x.dwLowDateTime as u64;
+                unsafe {
+                    let mut created = FILETIME::default();
+                    let mut exit = FILETIME::default();
+                    let mut kernel = FILETIME::default();
+                    let mut user = FILETIME::default();
+                    let mut cycles = 0;
+                    let thread = GetCurrentThread();
+                    assert_ne!(
+                        GetThreadTimes(thread, &mut created, &mut exit, &mut kernel, &mut user),
+                        0
+                    );
+                    assert_ne!(QueryThreadCycleTime(thread, &mut cycles), 0);
+                    (to_u64(kernel) + to_u64(user), cycles)
+                }
+            }
+            let root = isolated_runtime_dir("idle-pump");
+            let path = root.join("settings.toml");
+            std::fs::write(&path, "learning_enabled = false\n").unwrap();
+            assert_eq!(pump_delay(false), Duration::from_millis(5));
+            // Thread-only timer. Count returns from sleep, not hardware
+            // interrupts. CPU time is coarse, so report cycle counts as well.
+            for current in [false, true, true, false] {
+                let delay = pump_delay(current);
+                let period = if current {
+                    SETTINGS_POLL
+                } else {
+                    Duration::ZERO
+                };
+                let mut message = MSG::default();
+                let timer = unsafe { SetTimer(std::ptr::null_mut(), 0, 50, None) };
+                assert_ne!(timer, 0);
+                let (mut wakes, mut ticks, mut stats) = (0, 0, 0);
+                let before = cpu();
+                let start = Instant::now();
+                let mut poll = start;
+                while start.elapsed() < Duration::from_secs(8) {
+                    while unsafe {
+                        PeekMessageW(
+                            &mut message,
+                            std::ptr::null_mut(),
+                            WM_TIMER,
+                            WM_TIMER,
+                            PM_REMOVE,
+                        )
+                    } != 0
+                    {
+                        if message.wParam == timer {
+                            ticks += 1;
+                            if poll.elapsed() >= period {
+                                poll = Instant::now();
+                                std::hint::black_box(
+                                    std::fs::metadata(&path).unwrap().modified().unwrap(),
+                                );
+                                stats += 1;
+                            }
+                        }
+                    }
+                    thread::sleep(delay);
+                    wakes += 1;
+                }
+                let after = cpu();
+                unsafe {
+                    KillTimer(std::ptr::null_mut(), timer);
+                }
+                eprintln!("idle current={current} wall_ms={} wakes={wakes} ticks={ticks} stats={stats} thread_cpu_us={} cycles={}",start.elapsed().as_millis(),(after.0-before.0)/10,after.1-before.1);
+                assert!(ticks > 0 && stats > 0);
+                if current {
+                    assert!(stats <= 11);
+                } else {
+                    assert_eq!(stats, ticks);
+                }
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
 
         #[test]
         fn silent_learning_keeps_ten_watches_and_only_arms_explicit_shortcuts() {

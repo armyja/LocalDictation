@@ -654,6 +654,55 @@ mod tests {
         );
     }
 
+    /// Paired replay on the model's reference clips. Hold BPE, beam,
+    /// recognizer, chunking and samples fixed. These targets are not a
+    /// held-out accuracy benchmark. Never print the transcript.
+    #[test]
+    #[ignore = "requires the X-ASR model with the three documented sample WAVs"]
+    fn compare_hotwords_on_fixed_samples() {
+        let dir = PathBuf::from(std::env::var("LD_MODEL_DIR").unwrap());
+        let vocab =
+            ld_core::bpe_vocab::generate(&fs::read(dir.join("bpe.model")).unwrap()).unwrap();
+        let path = std::env::temp_dir().join(format!("ld-paired-{}.vocab", std::process::id()));
+        fs::write(&path, vocab).unwrap();
+        let engine = XasrEngine::new(&EngineConfig {
+            model_dir: dir.clone(),
+            threads: ld_core::DEFAULT_THREADS,
+            hotwords_score: ld_core::DEFAULT_HOTWORD_SCORE,
+            bpe_vocab: Some(path.clone()),
+        })
+        .unwrap();
+        fs::remove_file(path).unwrap();
+        let targets = [
+            vec!["Monday", "礼拜二"],
+            vec!["always"],
+            vec!["不认识", "frequently"],
+        ];
+        let words: Vec<String> = targets.iter().flatten().map(|s| s.to_string()).collect();
+        for (index, terms) in targets.iter().enumerate() {
+            let audio =
+                ld_core::load_wav(&dir.join("test_wavs").join(format!("{index}.wav"))).unwrap();
+            let mut baseline = None;
+            for enabled in [false, true, true, false] {
+                let stream = engine.open(if enabled { &words } else { &[] });
+                let start = std::time::Instant::now();
+                let result =
+                    ld_core::replay::replay_session_default(stream, &audio.samples, &mut |_| {})
+                        .unwrap();
+                assert_eq!(result.hotword_count, if enabled { words.len() } else { 0 });
+                assert!(!result.final_text.trim().is_empty());
+                let text = result.final_text.to_lowercase();
+                let hits = terms
+                    .iter()
+                    .filter(|term| text.contains(&term.to_lowercase()))
+                    .count();
+                let first = baseline.get_or_insert_with(|| text.clone());
+                eprintln!("paired clip={index} enabled={enabled} prepared={} hits={hits}/{} same_as_first={} decode_ms={}",
+                    result.hotword_count,terms.len(), *first==text,start.elapsed().as_millis());
+            }
+        }
+    }
+
     /// Model-gated hotword smoke test: generates bpe.vocab from bpe.model,
     /// builds the modified-beam-search recognizer, and replays one clip.
     /// Requires LD_MODEL_DIR with bpe.model and test_wavs.
