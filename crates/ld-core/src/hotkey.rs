@@ -108,6 +108,12 @@ impl HoldHotkeyMachine {
         Self::default()
     }
 
+    /// Discard a lost physical release at a desktop boundary. A normal
+    /// user cancellation still keeps the repeat latch until key-up.
+    pub fn reset_pressed(&mut self) {
+        self.dictation_key_held = false;
+    }
+
     /// Feed one event; returns the action to perform, if any.
     pub fn handle(&mut self, event: HotkeyEvent) -> Option<HotkeyAction> {
         self.handle_with_mode(event, false)

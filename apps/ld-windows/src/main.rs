@@ -765,40 +765,40 @@ pub(crate) mod app {
                 match event {
                     UiEvent::DesktopLost => {
                         mouse_hook.reset_pressed();
-                        while hotkey_events.try_recv().is_ok() {}
-                        silence_finish = None;
-                        cancel_session(
+                        let message = release_input(
                             &mut machine,
                             &mut session,
                             &mut capture,
                             &worker_sender,
-                            Some(&mut window),
                             &voice_settings,
-                            "桌面已切换，听写已取消",
+                            &hotkey_events,
+                            &mut silence_finish,
+                            "桌面已切换",
                         );
-                        drop(capture.take());
+                        if message.notification.is_some() {
+                            message.show(&mut window);
+                        }
                     }
                     UiEvent::Tick => {
-                        if session.as_ref().is_some_and(|live| {
-                            !win32::input_desktop_available()
-                                || (!live.finalizing
-                                    && live.started_at.elapsed() >= Duration::from_secs(30 * 60))
+                        if let Some(reason) = session.as_ref().and_then(|live| {
+                            interruption(
+                                win32::input_desktop_available(),
+                                live.finalizing,
+                                live.started_at.elapsed(),
+                            )
                         }) {
                             mouse_hook.reset_pressed();
-                            while hotkey_events.try_recv().is_ok() {}
-                            silence_finish = None;
-                            cancel_session(
+                            let message = release_input(
                                 &mut machine,
                                 &mut session,
                                 &mut capture,
                                 &worker_sender,
-                                Some(&mut window),
                                 &voice_settings,
-                                "桌面不可用或达到 30 分钟上限",
+                                &hotkey_events,
+                                &mut silence_finish,
+                                reason,
                             );
-                            drop(capture.take());
-                            window
-                                .notify("听写已取消", "桌面已切换或录音已达 30 分钟，已停止采集。");
+                            message.show(&mut window);
                             continue;
                         }
                         if let Some(summary) = mouse_hook.take_mouse_diagnostics() {
@@ -1615,6 +1615,148 @@ pub(crate) mod app {
             Some(ld_core::hotkey::HotkeyAction::Finish { .. }) => "Finish",
             Some(_) => "Other",
             None => "None",
+        }
+    }
+
+    struct TrayMessage {
+        status: String,
+        notification: Option<(&'static str, &'static str)>,
+    }
+
+    impl TrayMessage {
+        fn show(self, window: &mut NativeWindow) {
+            window.set_status(&self.status, false);
+            if let Some((title, body)) = self.notification {
+                window.notify(title, body);
+            }
+        }
+    }
+
+    fn interruption(
+        desktop_available: bool,
+        finalizing: bool,
+        elapsed: Duration,
+    ) -> Option<&'static str> {
+        if !desktop_available {
+            Some("桌面已切换")
+        } else if !finalizing && elapsed >= Duration::from_secs(30 * 60) {
+            Some("录音达到 30 分钟上限")
+        } else {
+            None
+        }
+    }
+
+    fn release_input(
+        machine: &mut HoldHotkeyMachine,
+        session: &mut Option<LiveSession>,
+        capture: &mut Option<Router>,
+        worker: &mpsc::Sender<WorkerCommand>,
+        settings: &VoiceSettings,
+        events: &Receiver<HotkeyEvent>,
+        silence: &mut Option<HotkeyEvent>,
+        reason: &'static str,
+    ) -> TrayMessage {
+        let interrupted = session.is_some();
+        machine.reset_pressed();
+        while events.try_recv().is_ok() {}
+        *silence = None;
+        cancel_session(machine, session, capture, worker, None, settings, reason);
+        drop(capture.take());
+        TrayMessage {
+            status: ready_status(settings),
+            notification: interrupted.then_some(("听写已取消", reason)),
+        }
+    }
+
+    #[cfg(test)]
+    fn test_live(session_id: u64, template: bool) -> LiveSession {
+        LiveSession {
+            session_id,
+            target: None,
+            delivered_chars: 0,
+            latest_text: String::new(),
+            output_focus: None,
+            written: String::new(),
+            preview_blocked: false,
+            live_output: false,
+            template,
+            recording_indicator: None,
+            finalizing: false,
+            preview: StablePreview::new(),
+            started_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn lost_input_releases_real_packet_router_and_rearms_all_modes() {
+        assert_eq!(interruption(true, false, Duration::from_secs(1799)), None);
+        assert_eq!(interruption(true, true, Duration::from_secs(1800)), None);
+        for (desktop, elapsed) in [(false, 1), (true, 1800)] {
+            for (toggle, template) in [(false, false), (true, false), (true, true)] {
+                let mut machine = HoldHotkeyMachine::new();
+                let mut settings = VoiceSettings::default();
+                if toggle {
+                    settings.mode = DictationMode::Toggle;
+                }
+                let event = if template {
+                    HotkeyEvent::TemplateDown
+                } else {
+                    HotkeyEvent::TriggerDown
+                };
+                assert_eq!(
+                    machine.handle_with_mode(event.clone(), toggle),
+                    Some(HotkeyAction::Start { session_id: 1 })
+                );
+                let (router, audio) = Router::synthetic();
+                let (packets, _) = router.arm().unwrap();
+                audio.send(CapturePacket::new(vec![0.5; 320])).unwrap();
+                assert_eq!(
+                    packets
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap()
+                        .0
+                        .len(),
+                    320
+                );
+                let mut capture = Some(router);
+                let mut session = Some(test_live(1, template));
+                let mut silence = Some(HotkeyEvent::FinishRecording { session_id: 1 });
+                let (tx, rx) = mpsc::channel();
+                let (q, events) = mpsc::channel();
+                q.send(event.clone()).unwrap();
+                let notice = release_input(
+                    &mut machine,
+                    &mut session,
+                    &mut capture,
+                    &tx,
+                    &settings,
+                    &events,
+                    &mut silence,
+                    interruption(desktop, false, Duration::from_secs(elapsed)).unwrap(),
+                );
+                assert!(notice.status.starts_with("待命"));
+                assert_eq!(notice.notification.unwrap().0, "听写已取消");
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(WorkerCommand::Cancel { session_id: 1 })
+                ));
+                assert!(audio.send(CapturePacket::new(vec![0.2; 64])).is_err());
+                assert!(matches!(
+                    packets.try_recv(),
+                    Err(TryRecvError::Disconnected)
+                ));
+                assert!(
+                    capture.is_none()
+                        && session.is_none()
+                        && silence.is_none()
+                        && events.try_recv().is_err()
+                );
+                assert_eq!(
+                    machine.handle_with_mode(event, toggle),
+                    Some(HotkeyAction::Start { session_id: 2 }),
+                    "toggle={toggle} template={template}"
+                );
+            }
         }
     }
 

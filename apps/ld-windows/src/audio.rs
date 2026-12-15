@@ -36,7 +36,7 @@ pub struct Capture {
     pub overflowed: Arc<AtomicBool>,
     pub consumer_gone: Arc<AtomicBool>,
     pub error: Arc<Mutex<Option<String>>>,
-    stream: Stream,
+    stream: Option<Stream>,
 }
 
 impl Capture {
@@ -311,7 +311,7 @@ pub fn start() -> Result<Capture, String> {
         overflowed,
         consumer_gone,
         error,
-        stream,
+        stream: Some(stream),
     })
 }
 
@@ -347,7 +347,27 @@ pub struct Router {
 
 impl Router {
     pub fn start() -> Result<Self, String> {
-        let mut capture = start()?;
+        Self::from_capture(start()?)
+    }
+
+    #[cfg(test)]
+    pub(super) fn synthetic() -> (Self, SyncSender<CapturePacket>) {
+        let (source, packets) = sync_channel(AUDIO_QUEUE_CAPACITY);
+        let capture = Capture {
+            packets: Some(packets),
+            sample_rate: 16_000,
+            channels: 1,
+            sample_format: SampleFormat::F32,
+            native_16k_mono: true,
+            overflowed: Arc::new(AtomicBool::new(false)),
+            consumer_gone: Arc::new(AtomicBool::new(false)),
+            error: Arc::new(Mutex::new(None)),
+            stream: None,
+        };
+        (Self::from_capture(capture).unwrap(), source)
+    }
+
+    fn from_capture(mut capture: Capture) -> Result<Self, String> {
         let packets = capture.take_packets();
         let (commands, command_rx) = channel();
         let overflowed = Arc::new(AtomicBool::new(false));
