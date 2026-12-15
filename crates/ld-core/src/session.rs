@@ -32,6 +32,12 @@ pub trait RecognizerStream {
     /// Accept one block of 16 kHz mono PCM16 samples and return the update.
     fn feed(&mut self, pcm: &[i16]) -> Result<StreamUpdate, AsrError>;
 
+    /// Return None when an unchanged hypothesis can be recognized before
+    /// constructing the cumulative preview. Endpoints must still be emitted.
+    fn feed_changed(&mut self, pcm: &[i16]) -> Result<Option<StreamUpdate>, AsrError> {
+        self.feed(pcm).map(Some)
+    }
+
     /// Flush trailing context (including final silence) and return the
     /// complete cumulative transcript.
     fn finish(&mut self) -> Result<String, AsrError>;
@@ -53,6 +59,10 @@ pub enum AsrError {
 impl<S: RecognizerStream + ?Sized> RecognizerStream for &mut S {
     fn feed(&mut self, pcm: &[i16]) -> Result<StreamUpdate, AsrError> {
         (**self).feed(pcm)
+    }
+
+    fn feed_changed(&mut self, pcm: &[i16]) -> Result<Option<StreamUpdate>, AsrError> {
+        (**self).feed_changed(pcm)
     }
 
     fn finish(&mut self) -> Result<String, AsrError> {
@@ -112,13 +122,21 @@ impl<S: RecognizerStream> Dictation<S> {
         if pcm.is_empty() {
             return Ok(None);
         }
-        let update = self.stream.feed(pcm)?;
+        let Some(update) = self.stream.feed_changed(pcm)? else {
+            self.pending_endpoint = None;
+            return Ok(None);
+        };
         self.pending_endpoint = update.endpoint;
-        let text = update.preview.trim().to_string();
-        if text == self.preview {
+        let trimmed = update.preview.trim();
+        if trimmed == self.preview {
             return Ok(None);
         }
-        self.preview = text.clone();
+        let text = if trimmed.len() == update.preview.len() {
+            update.preview
+        } else {
+            trimmed.to_owned()
+        };
+        self.preview.clone_from(&text);
         Ok(Some(Transcript {
             text,
             is_final: false,

@@ -76,6 +76,69 @@ pub fn typing_delta(
     Ok((removed.chars().count(), inserted, text))
 }
 
+/// Fast path for an already normalized output prefix. ASCII display
+/// characters and unified Han have no combining behavior across the cut.
+/// Other text, including Jamo and combining marks, uses the full NFC planner.
+pub fn simple_append<'a>(written: &str, next: &'a str) -> Option<&'a str> {
+    let tail = next.strip_prefix(written)?;
+    tail.chars()
+        .all(|c| matches!(c,' '..='~'|'\u{4e00}'..='\u{9fff}'))
+        .then_some(tail)
+}
+
+#[test]
+fn append_fast_path_agrees_with_full_planner_and_rejects_unsafe_boundaries() {
+    for prefix in ["", "你好", "hello", "😀", "é"] {
+        for tail in ["", "test 2", "中文", "a中文2"] {
+            let next = format!("{prefix}{tail}");
+            assert_eq!(simple_append(prefix, &next), Some(tail));
+            assert_eq!(
+                typing_delta(prefix, &next).unwrap(),
+                (0, tail.to_owned(), next)
+            );
+        }
+    }
+    for next in ["e\u{301}", "e\u{1100}", "e\n", "e\u{2028}", "é"] {
+        assert_eq!(simple_append("e", next), None);
+    }
+}
+
+#[test]
+#[ignore = "standalone release microbenchmark"]
+fn compare_long_append_planners() {
+    use std::{hint::black_box, time::Instant};
+    for count in [256usize, 1024, 4096] {
+        let input = "字".repeat(count);
+        let mut times = [Vec::new(), Vec::new()];
+        for repeat in 0..7 {
+            for variant in [repeat % 2, 1 - repeat % 2] {
+                let start = Instant::now();
+                let mut total = 0;
+                for i in 0..count {
+                    let before = black_box(&input[..i * 3]);
+                    let after = black_box(&input[..i * 3 + 3]);
+                    if variant == 0 {
+                        let (_, delta, normalized) = typing_delta(before, after).unwrap();
+                        total += black_box(delta).len();
+                        black_box(normalized);
+                    } else {
+                        total += black_box(simple_append(before, after).unwrap()).len();
+                    }
+                }
+                times[variant].push(start.elapsed().as_nanos());
+                assert_eq!(total, count * 3);
+            }
+        }
+        for list in &mut times {
+            list.sort_unstable();
+        }
+        eprintln!(
+            "append chars={count} runs=7 previous_median_ns={} incremental_median_ns={}",
+            times[0][3], times[1][3]
+        );
+    }
+}
+
 fn common_prefix_chars(a: &str, b: &str) -> usize {
     a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
 }

@@ -698,12 +698,16 @@ fn handle_connection(
                     .map(|b| i16::from_le_bytes([b[0], b[1]]))
                     .collect::<Vec<_>>();
                 let sess = session.get_or_insert_with(|| engine.open(&[]));
-                let Ok(update) = sess.feed(&samples) else {
-                    send_json(
-                        &mut writer,
-                        &json!({"type":"error","message":"audio processing failed"}),
-                    );
-                    break;
+                let update = match sess.feed_changed(&samples) {
+                    Ok(Some(update)) => update,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        send_json(
+                            &mut writer,
+                            &json!({"type":"error","message":"audio processing failed"}),
+                        );
+                        break;
+                    }
                 };
                 if !update.preview.is_empty() && update.preview != last_partial {
                     last_partial = update.preview;
@@ -820,12 +824,16 @@ fn handle_connection(
                         let Some(sess) = session.as_mut() else {
                             continue;
                         };
-                        let Ok(update) = sess.feed(&samples) else {
-                            send_json(
-                                &mut writer,
-                                &json!({"type":"error","error":{"message":"audio processing failed"}}),
-                            );
-                            break;
+                        let update = match sess.feed_changed(&samples) {
+                            Ok(Some(update)) => update,
+                            Ok(None) => continue,
+                            Err(_) => {
+                                send_json(
+                                    &mut writer,
+                                    &json!({"type":"error","error":{"message":"audio processing failed"}}),
+                                );
+                                break;
+                            }
                         };
                         let snapshot = update.preview;
                         if !snapshot.is_empty() && snapshot != last_partial {

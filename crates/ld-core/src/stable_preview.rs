@@ -79,7 +79,11 @@ impl StablePreview {
         if text == self.visible {
             return None;
         }
-        let removed = self.visible.chars().count() - common_prefix_chars(&self.visible, &text);
+        let removed = if text.starts_with(&self.visible) {
+            0
+        } else {
+            self.visible.chars().count() - common_prefix_chars(&self.visible, &text)
+        };
         if removed > 0 {
             self.rewrites += 1;
             self.max_backspaces = self.max_backspaces.max(removed);

@@ -233,6 +233,7 @@ impl XasrEngine {
             recognizer: &self.recognizer,
             stream,
             committed: String::new(),
+            previous_tail: String::new(),
             fed_samples: 0,
             hotword_count,
         }
@@ -331,6 +332,7 @@ pub struct XasrSession<'a> {
     recognizer: &'a OnlineRecognizer,
     stream: sherpa_onnx::OnlineStream,
     committed: String,
+    previous_tail: String,
     fed_samples: usize,
     hotword_count: usize,
 }
@@ -353,10 +355,12 @@ impl<'a> XasrSession<'a> {
         append_segment(&mut preview, text)?;
         Ok(preview)
     }
-}
 
-impl RecognizerStream for XasrSession<'_> {
-    fn feed(&mut self, pcm: &[i16]) -> Result<StreamUpdate, AsrError> {
+    fn advance(
+        &mut self,
+        pcm: &[i16],
+        changes_only: bool,
+    ) -> Result<Option<StreamUpdate>, AsrError> {
         // Python: np.frombuffer(pcm, "<i2").astype(np.float32) / 32768
         let samples: Vec<f32> = pcm.iter().map(|sample| *sample as f32 / 32768.0).collect();
         self.stream.accept_waveform(SAMPLE_RATE, &samples);
@@ -374,10 +378,43 @@ impl RecognizerStream for XasrSession<'_> {
             self.recognizer.reset(&self.stream);
             text = String::new();
         }
-        Ok(StreamUpdate {
-            preview: self.combine(&text)?,
+        build_update(
+            &self.committed,
+            &mut self.previous_tail,
+            text,
             endpoint,
-        })
+            changes_only,
+        )
+    }
+}
+
+fn build_update(
+    committed: &str,
+    previous_tail: &mut String,
+    text: String,
+    endpoint: Option<EndpointEvent>,
+    changes_only: bool,
+) -> Result<Option<StreamUpdate>, AsrError> {
+    // The committed prefix only changes on an endpoint. Compare the live
+    // decoder tail before allocating or copying that prefix on every block.
+    if changes_only && endpoint.is_none() && text == *previous_tail {
+        return Ok(None);
+    }
+    let mut preview = String::with_capacity(committed.len() + text.len() + 1);
+    preview.push_str(committed);
+    append_segment(&mut preview, &text)?;
+    *previous_tail = text;
+    Ok(Some(StreamUpdate { preview, endpoint }))
+}
+
+impl RecognizerStream for XasrSession<'_> {
+    fn feed(&mut self, pcm: &[i16]) -> Result<StreamUpdate, AsrError> {
+        self.advance(pcm, false)
+            .map(|update| update.expect("unconditional update"))
+    }
+
+    fn feed_changed(&mut self, pcm: &[i16]) -> Result<Option<StreamUpdate>, AsrError> {
+        self.advance(pcm, true)
     }
 
     fn finish(&mut self) -> Result<String, AsrError> {
@@ -410,6 +447,75 @@ fn append_segment(out: &mut String, part: &str) -> Result<(), AsrError> {
     out.push_str(part);
     Ok(())
 }
+#[test]
+fn changed_tail_keeps_endpoints_and_whole_preview_semantics() {
+    let mut tail = String::new();
+    let mut prefix = String::new();
+    for (text, endpoint) in [
+        ("a", false),
+        ("a", false),
+        ("a", true),
+        ("", false),
+        ("x", false),
+        ("字", true),
+        ("b", false),
+    ] {
+        let event = endpoint.then(|| EndpointEvent {
+            text: text.into(),
+            audio_time_s: 1.0,
+        });
+        let text = if endpoint {
+            append_segment(&mut prefix, text).unwrap();
+            ""
+        } else {
+            text
+        };
+        let same = tail == text && !endpoint;
+        let actual = build_update(&prefix, &mut tail, text.into(), event.clone(), true).unwrap();
+        if same {
+            assert!(actual.is_none());
+            continue;
+        }
+        let update = actual.unwrap();
+        assert_eq!(update.endpoint, event);
+        assert_eq!(update.preview, combine_segments(&[prefix.clone()], text));
+    }
+}
+
+#[test]
+#[ignore = "standalone release microbenchmark"]
+fn compare_repeated_decoder_tail() {
+    use std::{hint::black_box, time::Instant};
+    for bytes in [1024, 16384, 61440] {
+        let prefix = "a".repeat(bytes);
+        let mut values = [vec![], vec![]];
+        for repeat in 0..7 {
+            for mode in [repeat % 2, 1 - repeat % 2] {
+                let mut last = "tail".to_owned();
+                let start = Instant::now();
+                for _ in 0..10000 {
+                    let incoming = black_box("tail").to_owned();
+                    if mode == 0 {
+                        let mut out = black_box(&prefix).clone();
+                        append_segment(&mut out, &incoming).unwrap();
+                        black_box(out);
+                    } else {
+                        let item =
+                            build_update(black_box(&prefix), &mut last, incoming, None, true)
+                                .unwrap();
+                        assert!(black_box(item).is_none());
+                    }
+                }
+                values[mode].push(start.elapsed().as_nanos());
+            }
+        }
+        for v in &mut values {
+            v.sort_unstable();
+        }
+        eprintln!("unchanged prefix_bytes={bytes} blocks=10000 runs=7 previous_median_ns={} filtered_median_ns={}",values[0][3],values[1][3]);
+    }
+}
+
 #[test]
 fn endpoint_accumulator_is_bounded_without_partial_writes() {
     let mut out = "A".repeat(65534);

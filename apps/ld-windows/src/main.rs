@@ -138,6 +138,8 @@ pub(crate) mod app {
         latest_text: String,
         output_focus: Option<(FocusTarget, u64)>,
         written: String,
+        written_units: usize,
+        retry_preview: bool,
         preview_blocked: bool,
         live_output: bool,
         template: bool,
@@ -166,6 +168,8 @@ pub(crate) mod app {
                     + self.written.chars().count();
                 self.written.clear();
             }
+            self.written_units = 0;
+            self.retry_preview = false;
             self.preview = StablePreview::new();
             self.preview_blocked = false;
             true
@@ -1401,6 +1405,8 @@ pub(crate) mod app {
                             latest_text: String::new(),
                             output_focus: None,
                             written: String::new(),
+                            written_units: 0,
+                            retry_preview: false,
                             preview_blocked: false,
                             live_output: live_output && !template,
                             template,
@@ -1684,6 +1690,8 @@ pub(crate) mod app {
             latest_text: String::new(),
             output_focus: None,
             written: String::new(),
+            written_units: 0,
+            retry_preview: false,
             preview_blocked: false,
             live_output: false,
             template,
@@ -1888,7 +1896,11 @@ pub(crate) mod app {
             return Err("写入状态无法确认".into());
         }
         let formatted = undelivered_text(formatted, live.delivered_chars);
-        let previous = live.preview.visible().to_string();
+        let previous = if live.target.is_some() {
+            live.preview.visible().to_string()
+        } else {
+            String::new()
+        };
         let now = live.started_at.elapsed().as_secs_f64();
         if let Some(next) = live.preview.offer(formatted, now, is_final) {
             apply_preview(live, &previous, &next, is_final)?;
@@ -2221,6 +2233,8 @@ pub(crate) mod app {
             latest_text: String::new(),
             output_focus: None,
             written: String::new(),
+            written_units: 0,
+            retry_preview: false,
             preview_blocked: false,
             finalizing: true,
             preview: StablePreview::new(),
@@ -2526,8 +2540,11 @@ pub(crate) mod app {
             return Ok(());
         }
         let now = live.started_at.elapsed().as_secs_f64();
-        let _ = live.preview.flush(now);
-        if live.preview.visible() != live.written {
+        // A stable tick has no work. Retry only a transient input guard,
+        // never recompare cumulative text just because 50 ms passed.
+        if let Some(next) = live.preview.flush(now) {
+            apply_preview(live, "", &next, false)?;
+        } else if live.retry_preview {
             let next = live.preview.visible().to_string();
             apply_preview(live, "", &next, false)?;
         }
@@ -2568,11 +2585,32 @@ pub(crate) mod app {
             return target.replace_own_text(live.session_id, next, is_final);
         }
 
-        let Ok((remove, inserted, normalized)) = ld_core::typing_delta(&live.written, next) else {
-            note("diag live delta skipped: unsafe Unicode suffix revision");
-            return Ok(());
-        };
-        validate_revision(next, remove)?;
+        live.retry_preview = false;
+        let (remove, inserted, revised, units) =
+            if let Some(delta) = ld_core::typing_delta::simple_append(&live.written, next) {
+                let units = live.written_units + delta.encode_utf16().take(4097).count();
+                if units > 4096 {
+                    return Err("听写超过 4096 个 UTF-16 单元，请分段输入".into());
+                }
+                (0, std::borrow::Cow::Borrowed(delta), None, units)
+            } else {
+                let Ok((remove, inserted, normalized)) = ld_core::typing_delta(&live.written, next)
+                else {
+                    note("diag live delta skipped: unsafe Unicode suffix revision");
+                    return Ok(());
+                };
+                validate_revision(next, remove)?;
+                let units = normalized.encode_utf16().count();
+                if units > 4096 {
+                    return Err("听写超过 4096 个 UTF-16 单元，请分段输入".into());
+                }
+                (
+                    remove,
+                    std::borrow::Cow::Owned(inserted),
+                    Some(normalized),
+                    units,
+                )
+            };
         if remove == 0 && inserted.is_empty() {
             return Ok(());
         }
@@ -2580,9 +2618,11 @@ pub(crate) mod app {
             return Ok(());
         };
         if !is_final && (focus.focus == 0 || win32::pointer_button_down()) {
+            live.retry_preview = true;
             return Ok(());
         }
         if win32::modifier_key_down() {
+            live.retry_preview = !is_final;
             return if is_final {
                 Err("检测到组合键，已停止上屏".into())
             } else {
@@ -2597,7 +2637,12 @@ pub(crate) mod app {
         }
         let text: Vec<u16> = inserted.encode_utf16().collect();
         win32::send_unicode_backspaces_then(remove, &text)?;
-        live.written = normalized;
+        if let Some(normalized) = revised {
+            live.written = normalized;
+        } else {
+            live.written.push_str(&inserted);
+        }
+        live.written_units = units;
         Ok(())
     }
 
@@ -3499,6 +3544,8 @@ pub(crate) mod app {
                 latest_text: "第一段 第二段".into(),
                 output_focus: Some((target, 7)),
                 written: "第一段".into(),
+                written_units: 0,
+                retry_preview: false,
                 preview_blocked: false,
                 live_output: true,
                 template: false,
