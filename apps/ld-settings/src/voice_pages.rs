@@ -84,6 +84,7 @@ pub(super) struct VoicePages {
     saved_until: Option<Instant>,
     snippet_binding_input: String,
     server_port_input: String,
+    idle_input: String,
     silence_seconds: String,
     opacity_percent: u32,
     template: Option<TemplateDraft>,
@@ -104,6 +105,7 @@ impl VoicePages {
             silence_seconds: (f64::from(settings.toggle_silence_ms) / 1000.0).to_string(),
             opacity_percent: (settings.recording_indicator_opacity * 100.0).round() as u32,
             server_port_input: settings.server_port.to_string(),
+            idle_input: settings.server_idle_seconds.to_string(),
             settings,
             status,
             saved_until: None,
@@ -138,6 +140,7 @@ impl SettingsApp {
             match read_voice_settings(path) {
                 Ok(settings) => {
                     self.voice.server_port_input = settings.server_port.to_string();
+                    self.voice.idle_input = settings.server_idle_seconds.to_string();
                     self.voice.settings = settings;
                 }
                 Err(error) => self.voice.status = format!("读取设置失败：{error}"),
@@ -393,6 +396,16 @@ impl SettingsApp {
                                     }
                                 }
                             });
+                        ui.text("首个语音连接会加载模型，可能需等待几秒。断开全部语音连接后，空闲达到以下秒数就释放模型。").text_sm();
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text_input(&mut self.voice.idle_input).w(110).placeholder("默认 300");
+                            if ui.button("保存空闲秒数").clicked() {
+                                let seconds = self.voice.idle_input.trim().parse().unwrap_or(0);
+                                self.save_voice_option("空闲卸载时间已保存。", |path| {
+                                    ld_core::voice_settings::save_server_idle_seconds(path, seconds)
+                                });
+                            }
+                        });
                         ui.text("服务器仅监听本机。连接地址为 ws://127.0.0.1:<端口>/v1/realtime，不在局域网开放。跨机请在客户端启用 SSH 本地转发，见 docs/rust-asr-tunnel.md。")
                             .text_sm();
                         ui.text("发送（JSON 文本帧）：session.update 设置采样率；input_audio_buffer.append 发音频，audio 字段是 base64 的 PCM16 小端裸音频，可多帧连发；input_audio_buffer.commit 表示一句说完；session.finish 结束。")

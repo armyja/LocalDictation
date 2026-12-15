@@ -716,10 +716,10 @@ pub(crate) mod app {
         // settings applies at the same idle boundary as hook changes below.
         let mut ws_server: Option<crate::ws_server::WsServerHandle> = None;
         if voice_settings.server_enabled {
-            ws_server = Some(crate::ws_server::spawn(
-                server_model_dir.clone(),
-                voice_settings.server_port,
-            ));
+            let server =
+                crate::ws_server::spawn(server_model_dir.clone(), voice_settings.server_port);
+            server.set_idle_seconds(voice_settings.server_idle_seconds);
+            ws_server = Some(server);
         }
         let mut last_poll = Instant::now();
         let mut ready = false;
@@ -1939,6 +1939,9 @@ pub(crate) mod app {
         // start/stop/rebind the WebSocket server only between sessions.
         let desired_port = next.server_enabled.then_some(next.server_port);
         crate::ws_server::reconfigure(ws_server, server_model_dir, desired_port);
+        if let Some(server) = ws_server {
+            server.set_idle_seconds(next.server_idle_seconds);
+        }
         reload.commit(mtime);
         *current = next;
         window.set_status(&ready_status(current), false);

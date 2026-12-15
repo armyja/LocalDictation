@@ -25,6 +25,7 @@ const MAX_OPACITY: f64 = 1.0;
 /// the Python bridge (`asr_realtime_server.py --port 8766`) so the Rust and
 /// Python servers are drop-in replacements for the same clients.
 pub const DEFAULT_SERVER_PORT: u16 = 8766;
+pub const DEFAULT_SERVER_IDLE_SECONDS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,8 +47,9 @@ pub struct VoiceSettings {
     pub join_spaced_uppercase: bool,
     /// Built-in WebSocket ASR server (ld-windows). Off unless the user opts in.
     pub server_enabled: bool,
-    /// TCP port the WebSocket server listens on (all interfaces).
+    /// TCP port the WebSocket server listens on (loopback only).
     pub server_port: u16,
+    pub server_idle_seconds: u64,
     pub snippets: BTreeMap<String, String>,
 }
 
@@ -64,6 +66,7 @@ impl Default for VoiceSettings {
             join_spaced_uppercase: false,
             server_enabled: false,
             server_port: DEFAULT_SERVER_PORT,
+            server_idle_seconds: DEFAULT_SERVER_IDLE_SECONDS,
             snippets: BTreeMap::new(),
         }
     }
@@ -118,6 +121,7 @@ struct StoredVoiceSettings {
     join_spaced_uppercase: bool,
     server_enabled: bool,
     server_port: u16,
+    server_idle_seconds: u64,
     snippets: BTreeMap<String, String>,
 }
 
@@ -136,6 +140,7 @@ impl Default for StoredVoiceSettings {
             join_spaced_uppercase: defaults.join_spaced_uppercase,
             server_enabled: defaults.server_enabled,
             server_port: defaults.server_port,
+            server_idle_seconds: defaults.server_idle_seconds,
             snippets: BTreeMap::new(),
         }
     }
@@ -330,6 +335,7 @@ pub fn read_voice_settings(path: &Path) -> Result<VoiceSettings, StoreError> {
     validate_silence_ms(stored.toggle_silence_ms)?;
     validate_opacity(stored.recording_indicator_opacity)?;
     validate_server_port(stored.server_port)?;
+    validate_idle_seconds(stored.server_idle_seconds)?;
     validate_templates(&stored.snippets)?;
     Ok(VoiceSettings {
         hotkey,
@@ -342,6 +348,7 @@ pub fn read_voice_settings(path: &Path) -> Result<VoiceSettings, StoreError> {
         join_spaced_uppercase: stored.join_spaced_uppercase,
         server_enabled: stored.server_enabled,
         server_port: stored.server_port,
+        server_idle_seconds: stored.server_idle_seconds,
         snippets: stored.snippets,
     })
 }
@@ -413,6 +420,20 @@ pub fn save_toggle_silence(
     update(path, |document| {
         document.set("toggle_silence_auto_stop", json!(enabled))?;
         document.set("toggle_silence_ms", json!(milliseconds))
+    })
+}
+
+fn validate_idle_seconds(seconds: u64) -> Result<(), StoreError> {
+    if !(1..=86400).contains(&seconds) {
+        return Err(StoreError("空闲卸载时间应为 1 到 86400 秒".into()));
+    }
+    Ok(())
+}
+
+pub fn save_server_idle_seconds(path: &Path, seconds: u64) -> Result<(), StoreError> {
+    validate_idle_seconds(seconds)?;
+    update(path, |document| {
+        document.set("server_idle_seconds", json!(seconds))
     })
 }
 
@@ -495,6 +516,23 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn server_idle_seconds_default_and_round_trip() {
+        let scratch = Scratch::new();
+        for name in ["settings.toml", "settings.json"] {
+            let p = scratch.0.join(name);
+            assert_eq!(read_voice_settings(&p).unwrap().server_idle_seconds, 300);
+            save_server_settings(&p, true, 8877).unwrap();
+            save_server_idle_seconds(&p, 15).unwrap();
+            for bad in [0, 86401] {
+                assert!(save_server_idle_seconds(&p, bad).is_err());
+            }
+            let cfg = read_voice_settings(&p).unwrap();
+            assert!(cfg.server_enabled);
+            assert_eq!((cfg.server_port, cfg.server_idle_seconds), (8877, 15));
         }
     }
 

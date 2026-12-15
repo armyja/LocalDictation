@@ -27,10 +27,10 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -54,13 +54,105 @@ const WRITE_BUDGET: Duration = Duration::from_secs(2);
 #[cfg(test)]
 #[derive(Default)]
 struct Probe {
-    model: std::sync::Mutex<std::sync::Weak<XasrEngine>>,
+    model: Mutex<std::sync::Weak<XasrEngine>>,
+    loads: AtomicU64,
     bind_failed: AtomicBool,
     blocked: AtomicBool,
     timeout_ms: std::sync::atomic::AtomicU64,
 }
 
+/// Only a successful upgrade can acquire a lease. HTTP requests never start
+/// model loading. The accept loop only tries the lock and never waits for a
+/// cold load. Neither stream decoding nor socket I/O holds this mutex.
+#[derive(Default)]
+struct EngineSlot {
+    model: Option<Arc<XasrEngine>>,
+    idle_since: Option<Instant>,
+    retry_after: Option<Instant>,
+}
+
+struct EngineCache {
+    dir: PathBuf,
+    slot: Mutex<EngineSlot>,
+    idle_seconds: Arc<AtomicU64>,
+    #[cfg(test)]
+    probe: Arc<Probe>,
+}
+
+impl EngineCache {
+    fn acquire(&self, stop: &AtomicBool) -> Option<Arc<XasrEngine>> {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        slot.idle_since = None;
+        if let Some(model) = &slot.model {
+            return Some(Arc::clone(model));
+        }
+        let start = Instant::now();
+        if slot.retry_after.is_some_and(|t| t > start) {
+            return None;
+        }
+        let result = XasrEngine::new(&EngineConfig {
+            model_dir: self.dir.clone(),
+            threads: DEFAULT_THREADS,
+            hotwords_score: DEFAULT_HOTWORD_SCORE,
+            bpe_vocab: None,
+        });
+        let model = match result {
+            Ok(model) => Arc::new(model),
+            Err(error) => {
+                slot.retry_after = Some(Instant::now() + Duration::from_secs(2));
+                drop(slot);
+                note_error(&format!("diag ws server model load failed: {error}"));
+                return None;
+            }
+        };
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            *self.probe.model.lock().unwrap() = Arc::downgrade(&model);
+            self.probe.loads.fetch_add(1, Ordering::Release);
+        }
+        slot.model = Some(Arc::clone(&model));
+        slot.retry_after = None;
+        drop(slot);
+        note(&format!(
+            "diag ws model loaded on first connection elapsed_ms={}",
+            start.elapsed().as_millis()
+        ));
+        Some(model)
+    }
+
+    fn evict_idle(&self) {
+        let Ok(mut slot) = self.slot.try_lock() else {
+            return;
+        };
+        let Some(model) = slot.model.as_ref() else {
+            return;
+        };
+        // All strong leases originate under this lock. A client dropping
+        // its lease after this check can only postpone eviction by one tick.
+        if Arc::strong_count(model) != 1 {
+            slot.idle_since = None;
+            return;
+        }
+        let since = slot.idle_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < Duration::from_secs(self.idle_seconds.load(Ordering::Acquire)) {
+            return;
+        }
+        slot.idle_since = None;
+        let old = slot.model.take();
+        drop(slot);
+        drop(old);
+        note("diag ws idle model released");
+    }
+}
+
 pub struct WsServerHandle {
+    idle_seconds: Arc<AtomicU64>,
     #[cfg(test)]
     probe: Arc<Probe>,
     shutdown: Arc<AtomicBool>,
@@ -71,6 +163,10 @@ pub struct WsServerHandle {
 impl WsServerHandle {
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub fn set_idle_seconds(&self, seconds: u64) {
+        self.idle_seconds.store(seconds, Ordering::Release);
     }
 
     pub fn stop(&mut self) {
@@ -98,6 +194,10 @@ impl Drop for WsServerHandle {
 pub fn spawn(model_dir: PathBuf, port: u16) -> WsServerHandle {
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&shutdown);
+    let idle_seconds = Arc::new(AtomicU64::new(
+        ld_core::voice_settings::DEFAULT_SERVER_IDLE_SECONDS,
+    ));
+    let idle = Arc::clone(&idle_seconds);
     #[cfg(test)]
     let probe = Arc::new(Probe::default());
     #[cfg(test)]
@@ -107,11 +207,13 @@ pub fn spawn(model_dir: PathBuf, port: u16) -> WsServerHandle {
             model_dir,
             port,
             flag,
+            idle,
             #[cfg(test)]
             monitor,
         )
     });
     WsServerHandle {
+        idle_seconds,
         #[cfg(test)]
         probe,
         shutdown,
@@ -138,20 +240,9 @@ fn run_server(
     model_dir: PathBuf,
     port: u16,
     shutdown: Arc<AtomicBool>,
+    idle_seconds: Arc<AtomicU64>,
     #[cfg(test)] probe: Arc<Probe>,
 ) {
-    let engine = match XasrEngine::new(&EngineConfig {
-        model_dir,
-        threads: DEFAULT_THREADS,
-        hotwords_score: DEFAULT_HOTWORD_SCORE,
-        bpe_vocab: None,
-    }) {
-        Ok(engine) => engine,
-        Err(error) => {
-            note_error(&format!("diag ws server model load failed: {error}"));
-            return;
-        }
-    };
     if shutdown.load(Ordering::Relaxed) {
         return;
     }
@@ -184,15 +275,18 @@ fn run_server(
     note(&format!(
         "diag ws server listening port={port} model={MODEL_ID}"
     ));
-    let engine = Arc::new(engine);
-    #[cfg(test)]
-    {
-        *probe.model.lock().unwrap() = Arc::downgrade(&engine);
-    }
+    let cache = Arc::new(EngineCache {
+        dir: model_dir,
+        slot: Mutex::default(),
+        idle_seconds,
+        #[cfg(test)]
+        probe: probe.clone(),
+    });
     let mut clients: Vec<(TcpStream, JoinHandle<()>)> = Vec::new();
     while !shutdown.load(Ordering::Relaxed) {
         // Close the control duplicate even if no new client ever connects.
         clients.retain(|(_, job)| !job.is_finished());
+        cache.evict_idle();
         match listener.accept() {
             Ok((stream, _)) => {
                 if clients.len() >= MAX_CLIENTS || stream.set_nonblocking(false).is_err() {
@@ -201,14 +295,14 @@ fn run_server(
                 let Ok(control) = stream.try_clone() else {
                     continue;
                 };
-                let engine = Arc::clone(&engine);
+                let cache = Arc::clone(&cache);
                 let stop = shutdown.clone();
                 #[cfg(test)]
                 let monitor = probe.clone();
                 let job = thread::spawn(move || {
                     handle_connection(
                         stream,
-                        engine,
+                        cache,
                         stop,
                         #[cfg(test)]
                         monitor,
@@ -243,7 +337,7 @@ fn run_server(
     }
     #[cfg(test)]
     assert_eq!(
-        Arc::strong_count(&engine),
+        Arc::strong_count(&cache),
         1,
         "client retained old recognizer"
     );
@@ -622,7 +716,7 @@ fn commit_session<'a>(
 
 fn handle_connection(
     stream: TcpStream,
-    engine: Arc<XasrEngine>,
+    cache: Arc<EngineCache>,
     shutdown: Arc<AtomicBool>,
     #[cfg(test)] probe: Arc<Probe>,
 ) {
@@ -687,6 +781,15 @@ fn handle_connection(
                 .get("sec-websocket-key")
                 .map(String::as_str)
                 .unwrap_or("");
+            if key.is_empty() {
+                write_http_json(
+                    &mut writer,
+                    400,
+                    "Bad Request",
+                    &json!({"error":"missing websocket key"}),
+                );
+                return;
+            }
             let response = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
                 websocket_accept(key)
@@ -696,6 +799,15 @@ fn handle_connection(
             }
         }
     }
+    let Some(engine) = cache.acquire(&socket.shutdown) else {
+        if !socket.shutdown.load(Ordering::Acquire) {
+            send_json(
+                &mut writer,
+                &json!({"type":"error","message":"ASR model unavailable","error":{"message":"ASR model unavailable"}}),
+            );
+        }
+        return;
+    };
     let binary_pcm = path == "/v1/audio/stream";
     note(if binary_pcm {
         "diag ws client stream"
@@ -1156,6 +1268,10 @@ mod tests {
         let mut peers: Vec<_> = (0..MAX_CLIENTS)
             .map(|_| connect_local(addr.port(), "/v1/realtime"))
             .collect();
+        while server.probe.model.lock().unwrap().strong_count() < MAX_CLIENTS + 1 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
         let mut extra = TcpStream::connect(addr).unwrap();
         extra
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -1184,6 +1300,114 @@ mod tests {
         drop(connect_local(addr.port(), "/healthz"));
         server.stop();
         assert_eq!(server.probe.model.lock().unwrap().strong_count(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires real model; measure process memory in isolation"]
+    fn server_mode_zero_clients_does_not_load_a_second_model() {
+        let dir = PathBuf::from(std::env::var("LD_WS_TEST_MODEL_DIR").unwrap());
+        let baseline = XasrEngine::new(&EngineConfig {
+            model_dir: dir.clone(),
+            threads: DEFAULT_THREADS,
+            hotwords_score: DEFAULT_HOTWORD_SCORE,
+            bpe_vocab: None,
+        })
+        .unwrap();
+        let before = process_memory();
+        let port = isolated_port();
+        let mut server = spawn(dir, port);
+        for _ in 0..3 {
+            drop(connect_local(port, "/healthz"));
+        }
+        let idle = process_memory();
+        eprintln!("zero_ws: baseline_kib={before:?} listening_kib={idle:?}");
+        assert!(idle.0.abs_diff(before.0) < 20 * 1024);
+        assert!(server.probe.model.lock().unwrap().upgrade().is_none());
+        server.stop();
+        std::hint::black_box(&baseline);
+    }
+
+    #[test]
+    #[ignore = "requires isolated loopback and LD_WS_TEST_MODEL_DIR"]
+    fn lazy_load_preserves_inflight_audio_and_reloads_after_idle() {
+        fn finish(mut peer: TcpStream, pcm: &[u8]) -> String {
+            peer.set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            peer.write_all(&client_frame(2, pcm)).unwrap();
+            peer.write_all(&client_frame(1, br#"{"type":"finish"}"#))
+                .unwrap();
+            let mut replies = Vec::new();
+            loop {
+                let v = read_json_msg(&mut peer, &mut replies).unwrap();
+                if v["type"] == "partial" {
+                    continue;
+                }
+                assert_eq!(v["type"], "final");
+                let text = v["text"].as_str().unwrap();
+                assert!(!text.trim().is_empty());
+                return text.to_owned();
+            }
+        }
+        let dir = PathBuf::from(std::env::var("LD_WS_TEST_MODEL_DIR").unwrap());
+        let pcm: Vec<_> = ld_core::load_wav(&dir.join("test_wavs").join("0.wav"))
+            .unwrap()
+            .samples
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let port = isolated_port();
+        let mut server = spawn(dir, port);
+        let probe = server.probe.clone();
+        server.set_idle_seconds(1);
+        let cold = Instant::now();
+        let mut first = connect_local(port, "/v1/audio/stream");
+        let half = pcm.len() / 4 * 2;
+        first.write_all(&client_frame(2, &pcm[..half])).unwrap();
+        let second = connect_local(port, "/v1/audio/stream");
+        drop(connect_local(port, "/healthz"));
+        let text = finish(second, &pcm);
+        eprintln!(
+            "cold_to_final_ms={} active_kib={:?}",
+            cold.elapsed().as_millis(),
+            process_memory()
+        );
+        let old = probe.model.lock().unwrap().clone();
+        thread::sleep(Duration::from_millis(1500));
+        assert!(old.strong_count() >= 2);
+        assert_eq!(text, finish(first, &pcm[half..]));
+        assert_eq!(probe.loads.load(Ordering::Acquire), 1);
+        let start = Instant::now();
+        while old.strong_count() > 0 {
+            assert!(start.elapsed() < Duration::from_secs(6));
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(connect_local(port, "/healthz"));
+        assert_eq!(probe.loads.load(Ordering::Acquire), 1);
+        eprintln!(
+            "idle_unloaded_ms={} released_kib={:?}",
+            start.elapsed().as_millis(),
+            process_memory()
+        );
+        let reload = Instant::now();
+        assert_eq!(text, finish(connect_local(port, "/v1/audio/stream"), &pcm));
+        assert_eq!(probe.loads.load(Ordering::Acquire), 2);
+        assert!(old.upgrade().is_none());
+        eprintln!(
+            "reload_to_final_ms={} equal_finals=3 loads=2",
+            reload.elapsed().as_millis()
+        );
+        server.stop();
+        assert_eq!(probe.model.lock().unwrap().strong_count(), 0);
+    }
+
+    fn isolated_port() -> u16 {
+        loop {
+            let held = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = held.local_addr().unwrap().port();
+            if !matches!(port, 8766 | 8767 | 9881) {
+                return port;
+            }
+        }
     }
 
     #[test]
@@ -1236,6 +1460,12 @@ mod tests {
             }
             let probe = current.as_ref().unwrap().probe.clone();
             let mut slow = connect_local(port, "/v1/realtime");
+            // Measure the slow writer independently of the one-time cold load.
+            let loading = Instant::now();
+            while probe.loads.load(Ordering::Acquire) == 0 {
+                assert!(loading.elapsed() < Duration::from_secs(60));
+                thread::sleep(Duration::from_millis(10));
+            }
             limit_buffer(&slow, SO_RCVBUF);
             let mut fast = connect_local(port, "/v1/realtime");
             let mut buf = Vec::new();
