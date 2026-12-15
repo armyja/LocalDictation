@@ -1325,6 +1325,22 @@ impl RuntimeProfile {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.term.to_lowercase().cmp(&b.term.to_lowercase()))
         });
+        // Keep uncertain matches selectable. An unseen reading without a
+        // corroborating example must not become a global automatic rewrite.
+        let tied = scored.len() > 1 && scored[0].score - scored[1].score < 0.08;
+        for (i, item) in scored.iter_mut().enumerate() {
+            if item.tier == SuggestionTier::AutoReplace
+                && (i != 0
+                    || tied
+                    || !item.reasons.iter().any(|r| {
+                        r.starts_with("collocation:")
+                            || r.starts_with("example:")
+                            || r.starts_with("exact-alias")
+                    }))
+            {
+                item.tier = SuggestionTier::Suggest;
+            }
+        }
         scored.truncate(5);
         scored
     }
@@ -1493,6 +1509,36 @@ mod tests {
         let path = dir.join("x.lexicon.sqlite3");
         let db = LexiconDb::new(&path);
         (dir, db)
+    }
+
+    #[test]
+    fn one_reading_recalls_unseen_variant_without_rewriting_daily_chinese() {
+        let (_dir, db) = temp_suggest_db("one-shot");
+        db.add_hotword("Redis", "瑞迪斯", "", "", "manual", "", "", "")
+            .unwrap();
+        db.add_hotword("Cindy", "心底", "", "", "manual", "", "", "")
+            .unwrap();
+        let profile = RuntimeProfile::build(suggest_settings(), &db, &[]).unwrap();
+        let text = "今天检查瑞迪思缓存";
+        let out = profile.suggestions_with_scores("瑞迪思", text, 0);
+        assert_eq!(out[0].term, "Redis");
+        assert_eq!(out[0].tier, SuggestionTier::Suggest);
+        let suggestion =
+            crate::correction_protocol::find_post_final_suggestion(text, "", &profile, 0, 24)
+                .unwrap();
+        assert_eq!(suggestion.candidates[0], "Redis");
+        assert_eq!(suggestion.wrong, "瑞迪思");
+        for normal in [
+            "我发自心底感谢你的帮忙",
+            "我们把会场布置好了",
+            "对着麦克风唱了一首歌",
+            "不要更新版本 2",
+        ] {
+            let (actual, applied) =
+                crate::finalize_text(&profile, normal, true, None, None, &[], "");
+            assert!(applied.is_empty());
+            assert_eq!(actual, profile.format(normal, true, None));
+        }
     }
 
     #[test]

@@ -40,7 +40,13 @@ pub fn replace_span_via_control(
     // gate26: EM_REPLACESEL through the target Edit's own message queue, so
     // the replacement no longer depends on which window holds the
     // foreground (the correction bar and any overlay can hold it safely).
-    let before: Vec<u16> = snapshot_bounded(control)?.0;
+    let before = read_document(control)?;
+    if !before
+        .get(start..end)
+        .is_some_and(|slice| slice.iter().copied().eq(expected_selected.encode_utf16()))
+    {
+        return Err("纠错原文已变化，已停止替换".into());
+    }
     win32::set_selection(control, start, end)?;
     let (document, observed_start, observed_end) = snapshot_bounded(control)?;
     let expected_slice: Vec<u16> = expected_selected.encode_utf16().collect();
@@ -93,7 +99,10 @@ pub fn replace_span_via_control(
 }
 
 pub fn read_document(control: isize) -> Result<Vec<u16>, String> {
-    snapshot_bounded(control).map(|(text, _start, _end)| text)
+    let class = win32::window_class(control)?;
+    with_readable_edit_snapshot(&class, win32::window_style(control), || {
+        snapshot_bounded(control).map(|(text, _start, _end)| text)
+    })
 }
 
 pub struct SafeEditTarget {

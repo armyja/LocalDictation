@@ -684,7 +684,7 @@ pub fn disambiguate_context(
 
         let mut filtered_options: Vec<String> = Vec::new();
         let mut pos_hit_options: BTreeSet<String> = BTreeSet::new();
-        let mut auto_winner: Option<String> = None;
+        let mut strong = Vec::new();
         for term in &right_options {
             let sup = sup_map.get(term).copied().unwrap_or(0);
             if sup >= 3 {
@@ -706,12 +706,15 @@ pub fn disambiguate_context(
             if pos_hits >= 1 {
                 pos_hit_options.insert(term.clone());
             }
-            if pos_hits >= 2 && auto_winner.is_none() {
-                auto_winner = Some(term.clone());
+            if pos_hits >= 2 {
+                strong.push(term.clone());
             }
         }
 
-        if let Some(winner) = auto_winner {
+        if strong.len() > 1 {
+            continue;
+        }
+        if let Some(winner) = strong.pop() {
             current = replace_span(&current, start, end, &winner);
             applied.push(AppliedCorrection {
                 wrong,

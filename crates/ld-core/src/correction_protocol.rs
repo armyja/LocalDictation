@@ -59,7 +59,8 @@ pub fn find_post_final_suggestion(
     let learned: std::collections::BTreeMap<String, String> =
         profile.learned_pairs().into_iter().collect();
     let term_refs: Vec<&str> = candidate_terms.iter().map(String::as_str).collect();
-    let index = PhoneticIndex::new(&term_refs, Some(&learned), None);
+    let readings = profile.alias_pairs().into_iter().collect();
+    let index = PhoneticIndex::new(&term_refs, Some(&learned), Some(&readings));
     let hits = index.scan_sentence(text, &term_refs, 0.78, 8);
     let alias_keys: BTreeSet<String> = profile.alias_pairs().into_iter().map(|(k, _)| k).collect();
     let learned_keys: BTreeSet<String> = learned.keys().cloned().collect();
@@ -77,7 +78,19 @@ pub fn find_post_final_suggestion(
         if tail_units > max_tail_units {
             continue;
         }
-        let candidates = profile.suggestions(&wrong, &full_context, now_ns);
+        // A high phonetic score alone never authorizes rewriting a sentence.
+        // Do not keep presenting a vetoed or repeatedly dismissed suggestion.
+        let candidates: Vec<_> = profile
+            .suggestions_with_scores(&wrong, &full_context, now_ns)
+            .into_iter()
+            .filter(|s| {
+                s.tier != crate::runtime_profile::SuggestionTier::Keep
+                    && !s.reasons.iter().any(|reason| {
+                        reason.starts_with("suppressed(") || reason.starts_with("rejected-context:")
+                    })
+            })
+            .map(|s| s.term)
+            .collect();
         if candidates.is_empty() || candidates[0] == wrong {
             continue;
         }
@@ -91,7 +104,7 @@ pub fn find_post_final_suggestion(
         return Some(PostFinalSuggestion {
             wrong: wrong.clone(),
             candidates,
-            idx,
+            idx: idx + (typed.len() - typed.trim_start().len()),
             tail_units,
             tail_suffix: text[idx + wrong.len()..].to_string(),
             typed: text.to_string(),

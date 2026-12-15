@@ -974,15 +974,61 @@ pub(crate) mod app {
                                             let app_id =
                                                 win32::foreground_process_name(focus.active)
                                                     .unwrap_or_default();
-                                            let _ =
-                                                worker_sender.send(WorkerCommand::EditWatchArmed {
-                                                    control: focus.focus,
-                                                    final_text: segment.clone(),
-                                                    raw_text: segment,
-                                                    utterance_id:
-                                                        ld_core::utterance_store::next_uuid_hex(),
-                                                    app_id,
-                                                });
+                                            // Generic injection has no trustworthy document
+                                            // offset. Offer only after exact, native readback.
+                                            let settings = settings_path.clone();
+                                            let sender = worker_sender.clone();
+                                            let expected = live.output_focus;
+                                            let original = if live.delivered_chars == 0 {
+                                                raw_text.clone()
+                                            } else {
+                                                segment.clone()
+                                            };
+                                            thread::spawn(move || {
+                                                if current_output_focus() != expected
+                                                    || !crate::input::read_document(focus.focus)
+                                                        .is_ok_and(|doc| {
+                                                            doc.iter()
+                                                                .copied()
+                                                                .eq(segment.encode_utf16())
+                                                        })
+                                                {
+                                                    return;
+                                                }
+                                                let Ok(profile) = load_runtime_profile(&settings)
+                                                else {
+                                                    return;
+                                                };
+                                                if !profile.learning_enabled()
+                                                    || profile
+                                                        .db()
+                                                        .is_app_history_disabled(&app_id)
+                                                        .unwrap_or(true)
+                                                    || current_output_focus() != expected
+                                                {
+                                                    return;
+                                                }
+                                                if let Some(suggestion)=ld_core::correction_protocol::find_post_final_suggestion(&segment,"",&profile,now_ns_for_bar(),24){
+                                                    let (start,end)=ld_core::correction_protocol::wrong_span_utf16(&segment,&suggestion);
+                                                    if current_output_focus()!=expected{return;}
+                                                    let init=ld_core::correction_protocol::CorrectionInit{
+                                                        wrong:suggestion.wrong.clone(),right:String::new(),candidates:suggestion.candidates,
+                                                        personal_terms:Vec::new(),notice:String::new(),replace_mode:"native".into(),title_prefix:"刚才".into(),
+                                                        hide_expand:true,auto_dismiss_ms:4500,rect:None,has_rect:false
+                                                    };
+                                                    if spawn_correction_session(settings.clone(),init,focus.focus,start,end,suggestion.wrong,None).is_some(){return;}
+                                                }
+                                                let _ =
+                                                    sender.send(WorkerCommand::EditWatchArmed {
+                                                        control: focus.focus,
+                                                        final_text: segment,
+                                                        raw_text: original,
+                                                        utterance_id:
+                                                            ld_core::utterance_store::next_uuid_hex(
+                                                            ),
+                                                        app_id,
+                                                    });
+                                            });
                                         }
                                     }
                                     if worker_sender
@@ -2041,6 +2087,8 @@ pub(crate) mod app {
             note("diag correction bar: spawn failed (stdin)");
             return None;
         };
+        let offered = init.candidates.first().cloned();
+        let owner = win32::window_process_id(control);
         let Ok(payload) = serde_json::to_string(&init) else {
             return None;
         };
@@ -2131,6 +2179,12 @@ pub(crate) mod app {
                                 &expected_wrong,
                             )
                             .map(|_provenance| ()),
+                            None if owner.is_none()
+                                || win32::window_process_id(control) != owner
+                                || wrong != expected_wrong =>
+                            {
+                                Err("纠错目标已变化".into())
+                            }
                             None => crate::input::replace_span_via_control(
                                 control,
                                 start,
@@ -2221,10 +2275,19 @@ pub(crate) mod app {
                         serde_json::json!({"action": "suggest_reply", "candidates": candidates})
                             .to_string()
                     }
-                    CorrectionRequest::Cancel | CorrectionRequest::Expand => serde_json::json!(
-                        {"action": "apply_result", "error": "", "close": true}
-                    )
-                    .to_string(),
+                    CorrectionRequest::Cancel | CorrectionRequest::Expand => {
+                        if matches!(request, CorrectionRequest::Cancel)
+                            && ld_core::settings_write::read_learning_enabled(&settings_path)
+                                .unwrap_or(false)
+                        {
+                            if let Some(term) = &offered {
+                                let _ =
+                                    db.record_candidate_ignore(term, "", "correction-bar", None);
+                            }
+                        }
+                        serde_json::json!({"action":"apply_result","error":"","close":true})
+                            .to_string()
+                    }
                     CorrectionRequest::Unknown => continue,
                 };
                 if writeln!(stdin, "{reply}").is_err() {
