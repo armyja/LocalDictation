@@ -97,11 +97,40 @@ impl ResidentGuard {
     }
 }
 
-pub fn wait_for_exit(pid: u32) -> Result<(), String> {
+pub fn restart_token() -> Result<String, String> {
+    let pid = std::process::id();
+    let created = creation_time(pid).ok_or("无法核验当前进程的启动时间")?;
+    Ok(format!("{pid}@{created}"))
+}
+
+pub fn wait_for_restart(token: &str) -> Result<(), String> {
+    // Accept a PID alone for old launchers. New launchers pin its creation
+    // time so an unrelated process reusing the PID cannot delay handoff.
+    let (pid, created) = match token.split_once('@') {
+        Some((pid, created)) => (
+            pid,
+            Some(created.parse::<u64>().map_err(|_| "无效的启动时间")?),
+        ),
+        None => (token, None),
+    };
+    let pid = pid
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid != 0)
+        .ok_or("无效的进程编号")?;
+    wait_for_exit(pid, created, 15000)
+}
+
+fn wait_for_exit(pid: u32, created: Option<u64>, timeout: u32) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{WaitForSingleObject, PROCESS_SYNCHRONIZE};
     unsafe {
-        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        let access = if created.is_some() {
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+        } else {
+            PROCESS_SYNCHRONIZE
+        };
+        let handle = OpenProcess(access, 0, pid);
         if handle.is_null() {
             return if GetLastError() == ERROR_INVALID_PARAMETER {
                 Ok(())
@@ -109,7 +138,26 @@ pub fn wait_for_exit(pid: u32) -> Result<(), String> {
                 Err("无法等待原实例退出".into())
             };
         }
-        let result = WaitForSingleObject(handle, 15000);
+        if let Some(expected) = created {
+            let mut start = Default::default();
+            if windows_sys::Win32::System::Threading::GetProcessTimes(
+                handle,
+                &mut start,
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+            ) == 0
+            {
+                CloseHandle(handle);
+                return Err("无法核验原进程".into());
+            }
+            if (u64::from(start.dwHighDateTime) << 32 | u64::from(start.dwLowDateTime)) != expected
+            {
+                CloseHandle(handle);
+                return Ok(());
+            }
+        }
+        let result = WaitForSingleObject(handle, timeout);
         CloseHandle(handle);
         if result != WAIT_OBJECT_0 {
             return Err("原实例未及时退出，已取消第二次启动".into());
@@ -797,7 +845,7 @@ fn resident_guard_recovers_when_own_test_child_is_terminated() {
     child.wait().unwrap();
     assert!(ready && blocked);
     assert_eq!(detected, InstanceSelection::Unique(pid));
-    wait_for_exit(pid).unwrap();
+    wait_for_restart(&pid.to_string()).unwrap();
     let _replacement = ResidentGuard::named(&name).unwrap();
     assert!(dir.join(format!("{pid}.lock")).is_file());
     prune_stale(&dir);
@@ -822,5 +870,71 @@ fn stale_pid_even_if_live_is_not_the_same_resident() {
         InstanceSelection::Unique(pid)
     );
     drop(lock);
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn handoff_child_cannot_enter_before_the_matching_owner_exits() {
+    use std::time::{Duration, Instant};
+    const CHILD: &str = "LD_TEST_HANDOFF_CHILD";
+    let wait = |path: &std::path::Path| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !path.is_file() {
+            assert!(Instant::now() < deadline, "handoff marker timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    if let Ok(key) = std::env::var(CHILD) {
+        let dir = std::env::temp_dir().join(&key);
+        let name = format!(r"Local\LD.Handoff.{key}");
+        if std::env::var_os("LD_TEST_SUCCESSOR").is_some() {
+            let token = std::fs::read_to_string(dir.join("owner")).unwrap();
+            let (pid, time) = token.split_once('@').unwrap();
+            let pid = pid.parse().unwrap();
+            assert!(ResidentGuard::named(&name)
+                .err()
+                .unwrap()
+                .contains("已有实例"));
+            assert!(wait_for_exit(pid, Some(time.parse().unwrap()), 50).is_err());
+            wait_for_exit(pid, Some(1), 50).unwrap();
+            std::fs::write(dir.join("waiting"), "1").unwrap();
+            wait_for_restart(&token).unwrap();
+            let _guard = ResidentGuard::named(&name).unwrap();
+            std::fs::write(dir.join("entered"), "1").unwrap();
+        } else {
+            let _guard = ResidentGuard::named(&name).unwrap();
+            std::fs::write(dir.join("owner"), restart_token().unwrap()).unwrap();
+            wait(&dir.join("release"));
+        }
+        return;
+    }
+    assert!(wait_for_restart("0").is_err());
+    assert!(wait_for_restart("123@invalid").is_err());
+    let key = format!("ld-handoff-{}", ld_core::utterance_store::next_uuid_hex());
+    let dir = std::env::temp_dir().join(&key);
+    std::fs::create_dir(&dir).unwrap();
+    let start = |successor: bool| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.arg("handoff_child_cannot_enter_before_the_matching_owner_exits")
+            .stdout(std::process::Stdio::null())
+            .env(CHILD, &key);
+        if successor {
+            cmd.env("LD_TEST_SUCCESSOR", "1");
+        }
+        cmd.spawn().unwrap()
+    };
+    let mut owner = start(false);
+    wait(&dir.join("owner"));
+    let mut successor = start(true);
+    wait(&dir.join("waiting"));
+    assert!(!dir.join("entered").exists());
+    assert!(owner.try_wait().unwrap().is_none() && successor.try_wait().unwrap().is_none());
+    std::fs::write(dir.join("release"), "1").unwrap();
+    assert!(owner.wait().unwrap().success());
+    assert!(successor.wait().unwrap().success());
+    assert!(dir.join("entered").exists());
+    for file in ["owner", "waiting", "release", "entered"] {
+        std::fs::remove_file(dir.join(file)).unwrap();
+    }
     std::fs::remove_dir(dir).unwrap();
 }

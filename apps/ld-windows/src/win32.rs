@@ -518,6 +518,24 @@ impl Drop for NativeWindow {
     }
 }
 
+fn restart_parameters(token: &str, model_dir: &Path) -> String {
+    let path = model_dir.to_string_lossy();
+    // The Windows parser halves backslashes preceding a closing quote.
+    let extra = path.len() - path.trim_end_matches('\\').len();
+    format!(
+        "--wait-for-exit {token} --model-dir \"{path}{}\"",
+        "\\".repeat(extra)
+    )
+}
+
+#[test]
+fn restart_parameters_preserve_spaces_and_trailing_separator() {
+    assert_eq!(
+        restart_parameters("45@26", Path::new(r"models\带 空格\")),
+        r#"--wait-for-exit 45@26 --model-dir "models\带 空格\\""#
+    );
+}
+
 pub fn run_as_administrator(model_dir: &Path) -> Result<(), String> {
     let mut path = [0u16; 32_768];
     let length = unsafe { GetModuleFileNameW(0, path.as_mut_ptr(), path.len() as u32) } as usize;
@@ -526,11 +544,8 @@ pub fn run_as_administrator(model_dir: &Path) -> Result<(), String> {
     }
     path[length] = 0;
     let verb = wide("runas");
-    let params = wide(&format!(
-        "--wait-for-exit {} --model-dir \"{}\"",
-        std::process::id(),
-        model_dir.display().to_string().trim_end_matches('\\')
-    ));
+    let token = ld_windows::control_ipc::restart_token()?;
+    let params = wide(&restart_parameters(&token, model_dir));
     let result =
         unsafe { ShellExecuteW(0, verb.as_ptr(), path.as_ptr(), params.as_ptr(), null(), 1) };
     if result <= 32 {

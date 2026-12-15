@@ -538,11 +538,8 @@ pub(crate) mod app {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--wait-for-exit" => {
-                    let pid = args
-                        .next()
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .ok_or("missing restart pid")?;
-                    ld_windows::control_ipc::wait_for_exit(pid)?;
+                    let token = args.next().ok_or("missing restart pid")?;
+                    ld_windows::control_ipc::wait_for_restart(&token)?;
                 }
                 "--model-dir" => {
                     model_dir = Some(PathBuf::from(
