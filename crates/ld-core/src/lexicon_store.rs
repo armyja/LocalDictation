@@ -1338,6 +1338,60 @@ impl LexiconDb {
         {
             return Err(StoreError("需要完整的 v3 词库备份".into()));
         }
+        // Never treat a missing or unreadable section as an empty table
+        // during replacement. Merge still accepts omitted optional sections.
+        let nonempty = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+        if bundle["corrections"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .any(|(k, v)| k.trim().is_empty() || !nonempty(v))
+        {
+            return Err(StoreError("备份含无效替换规则".into()));
+        }
+        for key in [
+            "ignored_apps",
+            "correction_events",
+            "context_evidence",
+            "candidate_suppression",
+        ] {
+            if !replace && bundle.get(key).is_none() {
+                continue;
+            }
+            let valid = bundle[key].as_array().is_some_and(|rows| {
+                rows.iter().all(|row| match key {
+                    "ignored_apps" => nonempty(row),
+                    "correction_events" => {
+                        nonempty(&row["event_type"])
+                            && row["created_at"].as_i64().is_some_and(|n| n > 0)
+                            && [
+                                "original",
+                                "revised",
+                                "wrong_span",
+                                "right_span",
+                                "app_id",
+                                "source",
+                                "asr_provider",
+                            ]
+                            .iter()
+                            .all(|s| row[*s].is_string())
+                    }
+                    "context_evidence" => {
+                        nonempty(&row["term"])
+                            && nonempty(&row["token"])
+                            && matches!(row["polarity"].as_i64(), Some(1 | -1))
+                            && row["count"].as_i64().is_some_and(|n| n > 0)
+                    }
+                    _ => {
+                        nonempty(&row["term"])
+                            && row["ignore_count"].as_i64().is_some_and(|n| n > 0)
+                    }
+                })
+            });
+            if !valid {
+                return Err(StoreError(format!("词库备份缺失或损坏（{key}）")));
+            }
+        }
         self.import_inner(bundle, replace, true, false)
     }
 
@@ -2643,6 +2697,38 @@ mod tests {
         );
         let _ = std::fs::remove_file(ap);
         let _ = std::fs::remove_file(bp);
+    }
+
+    #[test]
+    fn truncated_or_malformed_portable_backup_cannot_erase_local_tables() {
+        let (db, path) = temp_db("incomplete-backup");
+        db.confirm("错词", "正词", "", "manual", "", "", "")
+            .unwrap();
+        db.record_context_evidence("正词", &["语境".to_string()], 1, "", Some(3))
+            .unwrap();
+        db.record_candidate_ignore("正词", "", "review", Some(4))
+            .unwrap();
+        let original = db.export_bundle().unwrap();
+        for key in [
+            "ignored_apps",
+            "correction_events",
+            "context_evidence",
+            "candidate_suppression",
+            "corrections",
+            "personal_entries",
+        ] {
+            let mut invalid = original.clone();
+            invalid.as_object_mut().unwrap().remove(key);
+            assert!(db.import_portable(&invalid, true).is_err(), "{key}");
+            invalid[key] = if key == "corrections" {
+                json!({"读法":false})
+            } else {
+                json!([null])
+            };
+            assert!(db.import_portable(&invalid, true).is_err(), "{key}");
+            assert_eq!(db.export_bundle().unwrap(), original);
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

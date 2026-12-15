@@ -1,25 +1,33 @@
-//! Cross-language interop: a bundle exported by CPython `lexicon.export_bundle`
-//! must import cleanly through `ld_core::lexicon_store::LexiconDb::import_bundle`
-//! (the format is the compatibility contract; no schema drift).
-//!
-//! Corpus: `/tmp/ld-cross-bundle.json` (generate with the CPython snippet in
-//! the plan doc). Gated by `LD_CROSS_BUNDLE`; skipped when absent.
+//! Exercise the settings import confirmation flow with a Python v3 export.
+//! An explicitly configured corpus must exist. An optional independent
+//! reading in the export must survive even without a replacement rule.
 
 #[test]
 fn python_exported_bundle_imports_into_rust_store() {
-    let path = std::env::var("LD_CROSS_BUNDLE")
-        .unwrap_or_else(|_| "/tmp/ld-cross-bundle.json".to_string());
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        eprintln!("corpus {path} absent; skipped");
+    let Ok(path) = std::env::var("LD_CROSS_BUNDLE") else {
         return;
     };
+    let text = std::fs::read_to_string(&path).expect("read LD_CROSS_BUNDLE");
     let bundle: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
 
     let mut db_path = std::env::temp_dir();
     db_path.push(format!("ld-cross-rust-{}.sqlite3", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
-    let db = ld_core::LexiconDb::new(&db_path);
-    db.import_bundle(&bundle, false).expect("import");
+    let mut app = ld_settings::SettingsApp::open(&db_path);
+    app.begin_import(std::path::Path::new(&path)).unwrap();
+    assert!(app.db.load_corrections().unwrap().is_empty());
+    app.transfer.replace_existing = true;
+    app.confirm_import().expect("portable import");
+    let db = &app.db;
+    let entries = db.list_entries().unwrap();
+    for row in bundle["personal_entries"].as_array().unwrap() {
+        let entry = entries
+            .iter()
+            .find(|e| e.term == row["term"])
+            .expect("entry");
+        assert_eq!(serde_json::json!(entry.aliases), row["aliases"]);
+        assert_eq!(entry.domain, row["domain"]);
+    }
 
     let corrections = db.load_corrections().unwrap();
     assert!(corrections.contains(&("错词".to_string(), "正词".to_string())));
