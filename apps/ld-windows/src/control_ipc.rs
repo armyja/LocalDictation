@@ -763,6 +763,50 @@ fn single_resident_survives_duplicate_attempts_and_releases() {
     assert!(ResidentGuard::named(&name).is_ok());
 }
 #[test]
+fn resident_guard_recovers_when_own_test_child_is_terminated() {
+    const CHILD: &str = "LD_TEST_RESIDENT_CHILD";
+    if let Ok(key) = std::env::var(CHILD) {
+        let _guard = ResidentGuard::named(&format!(r"Local\LD.Guard.{key}")).unwrap();
+        let dir = std::env::temp_dir().join(&key);
+        let _lock = crate::control::InstanceLock::acquire(&dir, std::process::id()).unwrap();
+        std::fs::write(dir.join("ready"), b"1").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        return;
+    }
+    let key = format!("guard-{}", ld_core::utterance_store::next_uuid_hex());
+    let dir = std::env::temp_dir().join(&key);
+    std::fs::create_dir(&dir).unwrap();
+    let name = format!(r"Local\LD.Guard.{key}");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("resident_guard_recovers_when_own_test_child_is_terminated")
+        .env(CHILD, &key)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let start = std::time::Instant::now();
+    while !dir.join("ready").is_file() && start.elapsed() < std::time::Duration::from_secs(15) {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let ready = dir.join("ready").is_file();
+    let blocked = ResidentGuard::named(&name).is_err();
+    let detected = select_resident_instance(&dir);
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert!(ready && blocked);
+    assert_eq!(detected, InstanceSelection::Unique(pid));
+    wait_for_exit(pid).unwrap();
+    let _replacement = ResidentGuard::named(&name).unwrap();
+    assert!(dir.join(format!("{pid}.lock")).is_file());
+    prune_stale(&dir);
+    assert!(!dir.join(format!("{pid}.lock")).exists());
+    std::fs::remove_file(dir.join("ready")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn stale_pid_even_if_live_is_not_the_same_resident() {
     let pid = std::process::id();
     let dir = std::env::temp_dir().join(format!("ld-stale-{pid}"));
