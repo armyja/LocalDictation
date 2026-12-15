@@ -61,6 +61,8 @@ pub(crate) mod app {
         Exit,
         Admin,
         OpenSettings,
+        CorrectionReady(Box<PendingCorrection>),
+        CorrectLast,
         SettingsLaunchFinished(Result<(), String>),
         ExplorerRestart,
         Worker(WorkerEvent),
@@ -97,6 +99,148 @@ pub(crate) mod app {
             session_id: u64,
             message: String,
         },
+    }
+
+    /// Kept in memory only, for at most one edit-watch window. Capturing a
+    /// candidate never activates a window or counts as user confirmation.
+    pub struct PendingCorrection {
+        session: u64,
+        focus: FocusTarget,
+        pid: u32,
+        app: String,
+        deadline: Instant,
+        candidate: ld_core::correction_protocol::PostFinalSuggestion,
+    }
+
+    impl PendingCorrection {
+        fn valid(
+            &self,
+            session: Option<u64>,
+            focus: Option<FocusTarget>,
+            pid: Option<u32>,
+            now: Instant,
+        ) -> bool {
+            now < self.deadline
+                && session == Some(self.session)
+                && focus == Some(self.focus)
+                && pid == Some(self.pid)
+        }
+
+        fn still_current(&self, session: Option<u64>) -> bool {
+            self.valid(
+                session,
+                current_output_focus().map(|f| f.0),
+                win32::window_process_id(self.focus.focus),
+                Instant::now(),
+            )
+        }
+
+        fn open(self, settings: PathBuf) {
+            let session = Some(self.session);
+            let control = self.focus.focus;
+            if !self.still_current(session)
+                || crate::input::is_native_password_edit(control)
+                || !ld_core::settings_write::read_boolean_setting(
+                    &settings,
+                    "correction_shortcut",
+                    false,
+                )
+                .unwrap_or(false)
+                || !ld_core::settings_write::read_learning_enabled(&settings).unwrap_or(false)
+                || LexiconDb::new(ld_core::lexicon_path(&settings))
+                    .is_app_history_disabled(&self.app)
+                    .unwrap_or(true)
+                || !crate::input::read_document(control)
+                    .is_ok_and(|doc| doc.iter().copied().eq(self.candidate.typed.encode_utf16()))
+                || !self.still_current(session)
+            {
+                return;
+            }
+            let candidate = self.candidate;
+            let (start, end) =
+                ld_core::correction_protocol::wrong_span_utf16(&candidate.typed, &candidate);
+            let nearby = candidate.nearby_tokens();
+            let init = ld_core::correction_protocol::CorrectionInit {
+                wrong: candidate.wrong.clone(),
+                right: String::new(),
+                candidates: candidate.candidates,
+                personal_terms: Vec::new(),
+                notice: String::new(),
+                replace_mode: "native".into(),
+                title_prefix: "刚才".into(),
+                hide_expand: true,
+                auto_dismiss_ms: 0,
+                rect: None,
+                has_rect: false,
+            };
+            let _ = spawn_correction_session(
+                settings,
+                init,
+                control,
+                start,
+                end,
+                candidate.wrong,
+                None,
+                self.app,
+                nearby,
+                Some((self.pid, candidate.typed)),
+            );
+        }
+    }
+
+    fn shortcut_candidate(
+        settings: &Path,
+        text: &str,
+        hint: &str,
+        profile: &RuntimeProfile,
+    ) -> Option<ld_core::correction_protocol::PostFinalSuggestion> {
+        if !profile.learning_enabled()
+            || !ld_core::settings_write::read_boolean_setting(
+                settings,
+                "correction_shortcut",
+                false,
+            )
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        ld_core::correction_protocol::find_post_final_suggestion(
+            text,
+            hint,
+            profile,
+            now_ns_for_bar(),
+            24,
+        )
+    }
+
+    fn post_final_actions(
+        session: u64,
+        focus: FocusTarget,
+        pid: u32,
+        segment: String,
+        original: String,
+        app: String,
+        deadline: Instant,
+        candidate: Option<ld_core::correction_protocol::PostFinalSuggestion>,
+    ) -> (WorkerCommand, Option<Box<PendingCorrection>>) {
+        let pending = candidate.map(|candidate| {
+            Box::new(PendingCorrection {
+                session,
+                focus,
+                pid,
+                app: app.clone(),
+                deadline,
+                candidate,
+            })
+        });
+        let watch = WorkerCommand::EditWatchArmed {
+            control: focus.focus,
+            final_text: segment,
+            raw_text: original,
+            utterance_id: ld_core::utterance_store::next_uuid_hex(),
+            app_id: app,
+        };
+        (watch, pending)
     }
 
     enum WorkerCommand {
@@ -722,6 +866,8 @@ pub(crate) mod app {
             ws_server = Some(server);
         }
         let mut last_poll = Instant::now();
+        let mut correction_session = None;
+        let mut pending_correction: Option<Box<PendingCorrection>> = None;
         let mut ready = false;
         let mut model_loading = true;
         let mut machine = HoldHotkeyMachine::new();
@@ -781,7 +927,29 @@ pub(crate) mod app {
                     finish_watch.acknowledge(reply);
                 }
                 match event {
+                    UiEvent::CorrectionReady(pending) => {
+                        if session.is_none() && pending.still_current(correction_session) {
+                            if window.correction_key(true) {
+                                pending_correction = Some(pending);
+                            } else {
+                                note("diag correction shortcut unavailable");
+                            }
+                        }
+                    }
+                    UiEvent::CorrectLast => {
+                        window.correction_key(false);
+                        if let Some(pending) = pending_correction
+                            .take()
+                            .filter(|p| p.still_current(correction_session) && session.is_none())
+                        {
+                            let settings = settings_path.clone();
+                            thread::spawn(move || pending.open(settings));
+                        }
+                    }
                     UiEvent::DesktopLost => {
+                        correction_session = None;
+                        pending_correction = None;
+                        window.correction_key(false);
                         mouse_hook.reset_pressed();
                         let message = release_input(
                             &mut machine,
@@ -798,6 +966,13 @@ pub(crate) mod app {
                         }
                     }
                     UiEvent::Tick => {
+                        if pending_correction
+                            .as_ref()
+                            .is_some_and(|p| !p.still_current(correction_session))
+                        {
+                            pending_correction = None;
+                            window.correction_key(false);
+                        }
                         if let Some(reason) = session.as_ref().and_then(|live| {
                             interruption(
                                 win32::input_desktop_available(),
@@ -1064,6 +1239,11 @@ pub(crate) mod app {
                                             let settings = settings_path.clone();
                                             let sender = worker_sender.clone();
                                             let expected = live.output_focus;
+                                            let ui = ui_sender.clone();
+                                            let deadline = Instant::now()
+                                                + ld_core::edit_watch::EDIT_WATCH_TTL;
+                                            let pid = win32::window_process_id(focus.focus);
+
                                             let original = if live.delivered_chars == 0 {
                                                 raw_text.clone()
                                             } else {
@@ -1071,6 +1251,9 @@ pub(crate) mod app {
                                             };
                                             thread::spawn(move || {
                                                 if current_output_focus() != expected
+                                                    || crate::input::is_native_password_edit(
+                                                        focus.focus,
+                                                    )
                                                     || !crate::input::read_document(focus.focus)
                                                         .is_ok_and(|doc| {
                                                             doc.iter()
@@ -1093,27 +1276,31 @@ pub(crate) mod app {
                                                 {
                                                     return;
                                                 }
-                                                if let Some(suggestion)=ld_core::correction_protocol::find_post_final_suggestion(&segment,&candidate_hint,&profile,now_ns_for_bar(),24){
-                                                    let (start,end)=ld_core::correction_protocol::wrong_span_utf16(&segment,&suggestion);
-                                                    if current_output_focus()!=expected{return;}
-                                                    let nearby=suggestion.nearby_tokens();
-                                                    let init=ld_core::correction_protocol::CorrectionInit{
-                                                        wrong:suggestion.wrong.clone(),right:String::new(),candidates:suggestion.candidates,
-                                                        personal_terms:Vec::new(),notice:String::new(),replace_mode:"native".into(),title_prefix:"刚才".into(),
-                                                        hide_expand:true,auto_dismiss_ms:4500,rect:None,has_rect:false
-                                                    };
-                                                    if spawn_correction_session(settings.clone(),init,focus.focus,start,end,suggestion.wrong,None,app_id.clone(),nearby).is_some(){return;}
+                                                let candidate = shortcut_candidate(
+                                                    &settings,
+                                                    &segment,
+                                                    &candidate_hint,
+                                                    &profile,
+                                                );
+                                                let Some(pid) = pid else {
+                                                    return;
+                                                };
+                                                if Instant::now() >= deadline
+                                                    || current_output_focus() != expected
+                                                    || win32::window_process_id(focus.focus)
+                                                        != Some(pid)
+                                                {
+                                                    return;
                                                 }
-                                                let _ =
-                                                    sender.send(WorkerCommand::EditWatchArmed {
-                                                        control: focus.focus,
-                                                        final_text: segment,
-                                                        raw_text: original,
-                                                        utterance_id:
-                                                            ld_core::utterance_store::next_uuid_hex(
-                                                            ),
-                                                        app_id,
-                                                    });
+                                                let (watch, pending) = post_final_actions(
+                                                    session_id, focus, pid, segment, original,
+                                                    app_id, deadline, candidate,
+                                                );
+                                                let _ = sender.send(watch);
+                                                if let Some(pending) = pending {
+                                                    let _ =
+                                                        ui.send(UiEvent::CorrectionReady(pending));
+                                                }
                                             });
                                         }
                                     }
@@ -1297,6 +1484,9 @@ pub(crate) mod app {
                 note(&format!("diag machine action {}", action_name(action)));
                 match action {
                     Some(HotkeyAction::Start { session_id }) => {
+                        correction_session = Some(session_id);
+                        pending_correction = None;
+                        window.correction_key(false);
                         note(&format!(
                             "diag start gate ready={ready} session={}",
                             session.is_some()
@@ -2039,6 +2229,7 @@ pub(crate) mod app {
             apply_state,
             win32::foreground_process_name(active).unwrap_or_default(),
             suggestion.nearby_tokens(),
+            None,
         )?;
         note(&format!(
             "diag correction bar: offered wrong_len={} candidates={}",
@@ -2354,6 +2545,7 @@ pub(crate) mod app {
         apply_state: Option<crate::input::KeyboardApplyState>,
         app_id: String,
         nearby: Vec<String>,
+        verified_document: Option<(u32, String)>,
     ) -> Option<crate::input::CorrInjectChannel> {
         use std::io::{BufRead, Write};
         use std::process::{Command, Stdio};
@@ -2485,7 +2677,17 @@ pub(crate) mod app {
                             .map(|_provenance| ()),
                             None if owner.is_none()
                                 || win32::window_process_id(control) != owner
-                                || wrong != expected_wrong =>
+                                || wrong != expected_wrong
+                                || verified_document.as_ref().is_some_and(|(pid, text)| {
+                                    owner != Some(*pid)
+                                        || !can_learn()
+                                        || crate::input::is_native_password_edit(control)
+                                        || !crate::input::read_document(control).is_ok_and(
+                                            |document| {
+                                                document.iter().copied().eq(text.encode_utf16())
+                                            },
+                                        )
+                                }) =>
                             {
                                 Err("纠错目标已变化".into())
                             }
@@ -3614,6 +3816,105 @@ pub(crate) mod app {
     mod tests {
         use super::*;
         use std::process::Command;
+
+        #[test]
+        fn silent_learning_keeps_ten_watches_and_only_arms_explicit_shortcuts() {
+            use ld_core::correction_protocol::CORR_FIXTURE_TEXT;
+            let dir = isolated_runtime_dir("silent-learning");
+            let settings = dir.join("settings.toml");
+            std::fs::write(&settings, "learning_enabled = true\n").unwrap();
+            let db = LexiconDb::new(ld_core::lexicon_path(&settings));
+            db.confirm("不然是", "不认识", "", "mygo", "", "", "")
+                .unwrap();
+            let profile = load_runtime_profile(&settings).unwrap();
+            let focus = FocusTarget {
+                active: 1,
+                focus: 2,
+            };
+            let deadline = Instant::now() + ld_core::edit_watch::EDIT_WATCH_TTL;
+            for id in 1..=10 {
+                // This input is confirmed to hit a suggestion when opted in below.
+                let candidate = shortcut_candidate(&settings, CORR_FIXTURE_TEXT, "", &profile);
+                let (action, pending) = post_final_actions(
+                    id,
+                    focus,
+                    3,
+                    CORR_FIXTURE_TEXT.into(),
+                    CORR_FIXTURE_TEXT.into(),
+                    "test-app".into(),
+                    deadline,
+                    candidate,
+                );
+                assert!(pending.is_none());
+                assert!(matches!(
+                    action,
+                    WorkerCommand::EditWatchArmed { control: 2, .. }
+                ));
+            }
+            ld_core::save_boolean_setting(&settings, "correction_shortcut", true).unwrap();
+            let candidate = shortcut_candidate(&settings, CORR_FIXTURE_TEXT, "", &profile).unwrap();
+            assert_eq!(candidate.wrong, "不然是");
+            let (watch, pending) = post_final_actions(
+                11,
+                focus,
+                3,
+                CORR_FIXTURE_TEXT.into(),
+                CORR_FIXTURE_TEXT.into(),
+                "test-app".into(),
+                deadline,
+                Some(candidate),
+            );
+            assert!(matches!(watch, WorkerCommand::EditWatchArmed { .. }));
+            let pending = pending.unwrap();
+            let now = deadline - Duration::from_secs(1);
+            assert!(pending.valid(Some(11), Some(focus), Some(3), now));
+            assert!(!pending.valid(Some(11), Some(focus), Some(3), deadline));
+            assert!(!pending.valid(Some(11), Some(focus), Some(4), now));
+            assert!(!pending.valid(Some(11), None, Some(3), now));
+            assert!(!pending.valid(Some(12), Some(focus), Some(3), now));
+            // Feed controlled observed edits into the same SQLite learning path.
+            for id in 1..=2 {
+                let (watch, _) = post_final_actions(
+                    id,
+                    focus,
+                    3,
+                    "剑客模式给谁".into(),
+                    "剑客模式给谁".into(),
+                    "test-app".into(),
+                    deadline,
+                    None,
+                );
+                let WorkerCommand::EditWatchArmed {
+                    final_text,
+                    raw_text,
+                    utterance_id,
+                    app_id,
+                    ..
+                } = watch
+                else {
+                    panic!("missing watch")
+                };
+                let outcome = load_runtime_profile(&settings)
+                    .unwrap()
+                    .learn_from_post_voice_edit(&ld_core::edit_learning::LearnRequest {
+                        raw_text: &raw_text,
+                        final_text: &final_text,
+                        edited_text: "健客模式 给谁",
+                        utterance_id: &utterance_id,
+                        app_id: &app_id,
+                        source: "windows-edit-watch",
+                    })
+                    .unwrap();
+                assert!(outcome.db_changed);
+                assert_eq!(outcome.promoted.is_some(), id == 2);
+            }
+            assert!(db
+                .list_events(20)
+                .unwrap()
+                .iter()
+                .any(|evt| evt.source == "windows-edit-watch" && evt.event_type == "confirm"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
 
         #[test]
         fn routed_segments_skip_only_already_delivered_characters() {

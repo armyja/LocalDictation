@@ -139,9 +139,22 @@ pub fn run_correction(
     outgoing: Sender<String>,
 ) -> Result<(), cpui::Error> {
     cpui::run(
-        cpui::Options::default(),
+        correction_options(),
         CorrectionApp::new(&init, incoming, outgoing),
     )
+}
+
+fn correction_options() -> cpui::Options {
+    // Opening a suggestion must leave the current typing target active.
+    // Only clicking into the editor explicitly takes keyboard focus.
+    cpui::Options::new("纠正上一句")
+        .focused(false)
+        .always_on_top(true)
+}
+
+#[test]
+fn opening_a_correction_does_not_request_keyboard_focus() {
+    assert!(!correction_options().focused);
 }
 
 #[cfg(test)]

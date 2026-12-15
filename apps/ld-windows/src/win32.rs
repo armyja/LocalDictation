@@ -23,6 +23,11 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
 const WM_QUIT: u32 = 0x0012;
 const WM_COMMAND: u32 = 0x0111;
+const WM_HOTKEY: u32 = 0x0312;
+const CORRECT_ID: i32 = 0x434f;
+const CORRECT_VK: u32 = 0x77; // F8
+const CORRECT_MODS: u32 = 0x0001 | 0x0002; // Alt + Ctrl
+const MOD_NOREPEAT: u32 = 0x4000;
 const WM_TIMER: u32 = 0x0113;
 const WM_APP: u32 = 0x8000;
 const WM_TRAY: u32 = WM_APP + 17;
@@ -220,6 +225,8 @@ unsafe extern "system" {
     fn AppendMenuW(menu: Hmenu, flags: u32, item: usize, text: *const u16) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+    fn RegisterHotKey(hwnd: Hwnd, id: i32, modifiers: u32, key: u32) -> i32;
+    fn UnregisterHotKey(hwnd: Hwnd, id: i32) -> i32;
     #[cfg(test)]
     fn ShowWindow(hwnd: Hwnd, show: i32) -> i32;
     #[cfg(test)]
@@ -313,6 +320,7 @@ pub struct NativeWindow {
     idle_icon: Hicon,
     recording_icon: Hicon,
     listening: bool,
+    correction_key: bool,
 }
 
 impl NativeWindow {
@@ -409,6 +417,7 @@ impl NativeWindow {
             idle_icon,
             recording_icon,
             listening: false,
+            correction_key: false,
         };
         if !this.add_tray_icon() {
             this.close();
@@ -425,6 +434,28 @@ impl NativeWindow {
         } else {
             false
         }
+    }
+
+    /// Only reserve the opt-in shortcut while a verified suggestion exists.
+    pub fn correction_key(&mut self, enabled: bool) -> bool {
+        if self.correction_key != enabled {
+            self.correction_key = if enabled {
+                unsafe {
+                    RegisterHotKey(
+                        self.hwnd,
+                        CORRECT_ID,
+                        CORRECT_MODS | MOD_NOREPEAT,
+                        CORRECT_VK,
+                    ) != 0
+                }
+            } else {
+                unsafe {
+                    UnregisterHotKey(self.hwnd, CORRECT_ID);
+                }
+                false
+            };
+        }
+        self.correction_key
     }
 
     pub fn set_status(&mut self, text: &str, recording: bool) {
@@ -493,6 +524,7 @@ impl NativeWindow {
 
     pub fn close(&mut self) {
         if self.hwnd != 0 {
+            self.correction_key(false);
             unsafe {
                 Shell_NotifyIconW(NIM_DELETE, &self.data);
                 KillTimer(self.hwnd, 1);
@@ -648,6 +680,13 @@ unsafe extern "system" fn window_proc(
                 post_event(UiEvent::Cancel);
                 show_menu(hwnd);
             }
+            return 0;
+        }
+        if message == WM_HOTKEY
+            && w_param == CORRECT_ID as usize
+            && l_param as u32 == ((CORRECT_VK << 16) | CORRECT_MODS)
+        {
+            post_event(UiEvent::CorrectLast);
             return 0;
         }
         if message == WM_COMMAND {

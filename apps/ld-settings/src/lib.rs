@@ -56,6 +56,7 @@ pub struct LexiconState {
     pub abbreviation_letters: String,
     /// Persisted personal-learning choice, which defaults to off.
     pub learning_enabled: bool,
+    correction_shortcut: bool,
     pub learning_status: String,
     reveal_saved: bool,
     saved_group: Option<String>,
@@ -146,6 +147,12 @@ impl SettingsApp {
         };
         app.refresh();
         app.refresh_general();
+        app.lexicon.correction_shortcut = ld_core::settings_write::read_boolean_setting(
+            &settings_path,
+            "correction_shortcut",
+            false,
+        )
+        .unwrap_or(false);
         // Load the saved learning choice.
         match ld_core::read_learning_enabled(&settings_path) {
             Ok(value) => app.lexicon.learning_enabled = value,
@@ -780,6 +787,7 @@ impl SettingsApp {
         let mut query = self.lexicon.query.clone();
         let mut new_term = self.lexicon.new_term.clone();
         let mut learning_enabled = self.lexicon.learning_enabled;
+        let mut shortcut = self.lexicon.correction_shortcut;
         let mut add = false;
         let mut edit = None;
         let mut remove = None;
@@ -790,7 +798,12 @@ impl SettingsApp {
                 "让听写更容易识别姓名、专有词和缩写。要改写已经识别出来的文字，请用「文本替换」。",
             )
             .text_sm();
-            ui.checkbox(&mut learning_enabled, "启用个人学习");
+            ui.checkbox(&mut learning_enabled, "启用个人学习（静默）");
+            if learning_enabled {
+                ui.checkbox(&mut shortcut, "有候选时允许 Ctrl+Alt+F8 纠正上一句");
+                ui.text("定稿后 12 秒内，在原输入框按快捷键查看候选。仅支持能核对原文的输入框。")
+                    .text_sm();
+            }
             ui.text("关闭学习后，手动词条和文本替换仍生效。每组只显示一行，点击编辑查看变体。")
                 .text_sm();
             if !self.lexicon.learning_status.is_empty() {
@@ -886,6 +899,14 @@ impl SettingsApp {
         }
         if learning_enabled != self.lexicon.learning_enabled {
             self.set_learning_enabled(learning_enabled);
+        }
+        if shortcut != self.lexicon.correction_shortcut {
+            if let Some(path) = &self.settings_path {
+                match ld_core::save_boolean_setting(path, "correction_shortcut", shortcut) {
+                    Ok(()) => self.lexicon.correction_shortcut = shortcut,
+                    Err(e) => self.lexicon.learning_status = format!("纠错快捷键保存失败：{e}"),
+                }
+            }
         }
         self.refresh();
     }

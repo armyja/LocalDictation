@@ -30,6 +30,7 @@ pub const BOOLEAN_SETTING_KEYS: &[&str] = &[
     "join_spaced_uppercase",
     "recording_indicator",
     "learning_enabled",
+    "correction_shortcut",
     "live_output",
 ];
 
