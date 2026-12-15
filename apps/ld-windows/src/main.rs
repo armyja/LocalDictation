@@ -85,6 +85,7 @@ pub(crate) mod app {
         OpenedSession {
             session_id: u64,
             hotwords: Vec<String>,
+            prepared: usize,
         },
         Failed {
             session_id: u64,
@@ -228,15 +229,49 @@ pub(crate) mod app {
 
     /// Idle-tick check for the armed watch; pure verdict comes from
     /// `ld_core::edit_watch::watch_action`.
-    fn check_edit_watch(watch: &mut Option<EditWatchRecord>, profile: &RuntimeProfile) {
+    type WatchRead = Receiver<(String, Option<Vec<u16>>)>;
+    fn check_edit_watch(
+        watch: &mut Option<EditWatchRecord>,
+        profile: &RuntimeProfile,
+        pending: &mut Option<WatchRead>,
+    ) {
         let Some(record) = watch.as_ref() else {
             return;
         };
         let expired = Instant::now() >= record.expires;
         let focused =
             crate::input::focused_target().is_some_and(|target| target.focus == record.control);
-        let observed = if focused {
-            crate::input::read_document(record.control).ok()
+        let observed = if focused && !expired {
+            if let Some(reader) = pending {
+                match reader.try_recv() {
+                    Ok((id, result)) => {
+                        *pending = None;
+                        if id != record.utterance_id {
+                            return;
+                        }
+                        result
+                    }
+                    Err(TryRecvError::Empty) => return,
+                    Err(TryRecvError::Disconnected) => {
+                        *pending = None;
+                        None
+                    }
+                }
+            } else {
+                let (tx, rx) = mpsc::channel();
+                let id = record.utterance_id.clone();
+                let control = record.control;
+                *pending = Some(rx);
+                thread::spawn(move || {
+                    let result = crate::input::focused_target()
+                        .filter(|t| {
+                            t.focus == control && !crate::input::is_native_password_edit(control)
+                        })
+                        .and_then(|_| crate::input::read_document(control).ok());
+                    let _ = tx.send((id, result));
+                });
+                return;
+            }
         } else {
             None
         };
@@ -419,7 +454,7 @@ pub(crate) mod app {
         if let Some(seconds) = options.smoke_audio_seconds {
             return capture_smoke(seconds);
         }
-        let _resident=ld_windows::control_ipc::ResidentGuard::acquire()?;
+        let _resident = ld_windows::control_ipc::ResidentGuard::acquire()?;
         let model_dir = resolve_model_dir(options.model_dir)?;
         run_live(model_dir)
     }
@@ -430,8 +465,11 @@ pub(crate) mod app {
         let mut smoke_audio_seconds = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--wait-for-exit"=>{
-                    let pid=args.next().and_then(|s|s.parse::<u32>().ok()).ok_or("missing restart pid")?;
+                "--wait-for-exit" => {
+                    let pid = args
+                        .next()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .ok_or("missing restart pid")?;
                     ld_windows::control_ipc::wait_for_exit(pid)?;
                 }
                 "--model-dir" => {
@@ -562,9 +600,11 @@ pub(crate) mod app {
             let lock =
                 ld_windows::control::InstanceLock::acquire(&instances_dir, std::process::id())
                     .map_err(|error| format!("无法写入实例锁文件：{error}"))?;
-            let (_server,ready) =
+            let (_server, ready) =
                 ld_windows::control_ipc::spawn_control_server(Arc::clone(&control_senders));
-            ready.recv_timeout(Duration::from_secs(2)).map_err(|_|"控制管道不可用，已有实例在运行或权限不足")?;
+            ready
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| "控制管道不可用，已有实例在运行或权限不足")?;
             lock
         };
         #[cfg(not(debug_assertions))]
@@ -581,12 +621,13 @@ pub(crate) mod app {
         let server_model_dir = model_dir.clone();
         // Each generation owns its response queue. Retiring the receiver also
         // fences a late Ready or Finalized from a previously blocked FFI call.
-        let (worker_tx,mut worker_rx)=mpsc::channel();
-        let (mut worker_sender,mut worker_thread)=spawn_recognizer(model_dir,settings_path.clone(),worker_tx);
-        let mut worker_started=Instant::now();
-        let mut finish_started=None;
-        let mut retired:Option<JoinHandle<()>>=None;
-        let mut last_restart=None;
+        let (worker_tx, mut worker_rx) = mpsc::channel();
+        let (mut worker_sender, mut worker_thread) =
+            spawn_recognizer(model_dir, settings_path.clone(), worker_tx);
+        let mut worker_started = Instant::now();
+        let mut finish_started = None;
+        let mut retired: Option<JoinHandle<()>> = None;
+        let mut last_restart = None;
         // Optional built-in WebSocket ASR server (server mode, default off).
         // Runs on its own thread with its own recognizer; toggling it in
         // settings applies at the same idle boundary as hook changes below.
@@ -597,6 +638,7 @@ pub(crate) mod app {
                 voice_settings.server_port,
             ));
         }
+        let mut last_poll = Instant::now();
         let mut ready = false;
         let mut model_loading = true;
         let mut machine = HoldHotkeyMachine::new();
@@ -650,24 +692,44 @@ pub(crate) mod app {
                 );
                 ready = false;
             }
-            while let Ok(event) = ui_receiver.try_recv().or_else(|_|worker_rx.try_recv()) {
+            while let Ok(event) = ui_receiver.try_recv().or_else(|_| worker_rx.try_recv()) {
                 match event {
-                    UiEvent::DesktopLost=>{
+                    UiEvent::DesktopLost => {
                         mouse_hook.reset_pressed();
-                        while hotkey_events.try_recv().is_ok(){}
-                        silence_finish=None;
-                        cancel_session(&mut machine,&mut session,&mut capture,&worker_sender,Some(&mut window),&voice_settings,"桌面已切换，听写已取消");
+                        while hotkey_events.try_recv().is_ok() {}
+                        silence_finish = None;
+                        cancel_session(
+                            &mut machine,
+                            &mut session,
+                            &mut capture,
+                            &worker_sender,
+                            Some(&mut window),
+                            &voice_settings,
+                            "桌面已切换，听写已取消",
+                        );
                         drop(capture.take());
                     }
                     UiEvent::Tick => {
-                        if session.as_ref().is_some_and(|live|
-                            !win32::input_desktop_available() || (!live.finalizing && live.started_at.elapsed()>=Duration::from_secs(30*60))) {
+                        if session.as_ref().is_some_and(|live| {
+                            !win32::input_desktop_available()
+                                || (!live.finalizing
+                                    && live.started_at.elapsed() >= Duration::from_secs(30 * 60))
+                        }) {
                             mouse_hook.reset_pressed();
-                            while hotkey_events.try_recv().is_ok(){}
-                            silence_finish=None;
-                            cancel_session(&mut machine,&mut session,&mut capture,&worker_sender,Some(&mut window),&voice_settings,"桌面不可用或达到 30 分钟上限");
+                            while hotkey_events.try_recv().is_ok() {}
+                            silence_finish = None;
+                            cancel_session(
+                                &mut machine,
+                                &mut session,
+                                &mut capture,
+                                &worker_sender,
+                                Some(&mut window),
+                                &voice_settings,
+                                "桌面不可用或达到 30 分钟上限",
+                            );
                             drop(capture.take());
-                            window.notify("听写已取消","桌面已切换或录音已达 30 分钟，已停止采集。");
+                            window
+                                .notify("听写已取消", "桌面已切换或录音已达 30 分钟，已停止采集。");
                             continue;
                         }
                         if let Some(summary) = mouse_hook.take_mouse_diagnostics() {
@@ -677,13 +739,14 @@ pub(crate) mod app {
                             if let Some(indicator) = live.recording_indicator.as_mut() {
                                 if let Err(error) = indicator.update() {
                                     note_error(&format!("录音提示更新失败：{error}"));
-                                    live.recording_indicator = None;
+                                    // Retry next frame after transient desktop or GDI failures.
                                 }
                             }
                         }
                         // Idle-only settings reload: never interrupt a live
                         // session with a hook restart.
-                        if session.is_none() {
+                        if session.is_none() && last_poll.elapsed() >= Duration::from_millis(750) {
+                            last_poll = Instant::now();
                             reload_voice_settings_if_changed(
                                 &settings_path,
                                 &mut settings_mtime,
@@ -897,10 +960,10 @@ pub(crate) mod app {
                                     // Python only arms it when personal
                                     // learning is on and the text is <= 512
                                     // characters.
-                                    let learn_profile = load_runtime_profile(&settings_path).ok();
-                                    if learn_profile
-                                        .as_ref()
-                                        .is_some_and(|profile| profile.learning_enabled())
+                                    if ld_core::settings_write::read_learning_enabled(
+                                        &settings_path,
+                                    )
+                                    .unwrap_or(false)
                                         && !segment.is_empty()
                                         && segment.chars().count() <= 512
                                     {
@@ -985,36 +1048,51 @@ pub(crate) mod app {
                 }
             }
 
-            if !session.as_ref().is_some_and(|live|live.finalizing){finish_started=None;}
-            if !quit && (ready || model_loading) && worker_failed(
-                worker_thread.is_finished(),
-                model_loading.then(||worker_started.elapsed()),
-                finish_started.map(|t:Instant|t.elapsed()),
-            ){
-                ready=false;
-                model_loading=false;
-                silence_finish=None;
-                cancel_session(&mut machine,&mut session,&mut capture,&worker_sender,Some(&mut window),&voice_settings,"识别线程退出或超时");
+            if !session.as_ref().is_some_and(|live| live.finalizing) {
+                finish_started = None;
+            }
+            if !quit
+                && (ready || model_loading)
+                && worker_failed(
+                    worker_thread.is_finished(),
+                    model_loading.then(|| worker_started.elapsed()),
+                    finish_started.map(|t: Instant| t.elapsed()),
+                )
+            {
+                ready = false;
+                model_loading = false;
+                silence_finish = None;
+                cancel_session(
+                    &mut machine,
+                    &mut session,
+                    &mut capture,
+                    &worker_sender,
+                    Some(&mut window),
+                    &voice_settings,
+                    "识别线程退出或超时",
+                );
                 drop(capture.take());
-                let _=worker_sender.send(WorkerCommand::Shutdown);
+                let _ = worker_sender.send(WorkerCommand::Shutdown);
                 // Bound leaked native resources. A stuck call cannot safely
                 // be killed inside Rust. Do not spawn an unlimited chain.
-                if retired.as_ref().is_some_and(|h|!h.is_finished()) ||
-                   last_restart.is_some_and(|t:Instant|t.elapsed()<Duration::from_secs(5)){
-                    worker_rx=mpsc::channel().1;
-                    window.set_status("识别不可用，请重新启动",false);
-                    window.notify("识别恢复失败","请重新启动应用。");
-                }else{
-                    window.notify("识别异常","已取消本次录音，正在重新加载模型。");
-                    window.set_status("正在重新加载本地 X-ASR",false);
-                    let (tx,rx)=mpsc::channel();
-                    worker_rx=rx;
-                    let (sender,handle)=spawn_recognizer(server_model_dir.clone(),settings_path.clone(),tx);
-                    retired=Some(std::mem::replace(&mut worker_thread,handle));
-                    worker_sender=sender;
-                    worker_started=Instant::now();
-                    last_restart=Some(worker_started);
-                    model_loading=true;
+                if retired.as_ref().is_some_and(|h| !h.is_finished())
+                    || last_restart.is_some_and(|t: Instant| t.elapsed() < Duration::from_secs(5))
+                {
+                    worker_rx = mpsc::channel().1;
+                    window.set_status("识别不可用，请重新启动", false);
+                    window.notify("识别恢复失败", "请重新启动应用。");
+                } else {
+                    window.notify("识别异常", "已取消本次录音，正在重新加载模型。");
+                    window.set_status("正在重新加载本地 X-ASR", false);
+                    let (tx, rx) = mpsc::channel();
+                    worker_rx = rx;
+                    let (sender, handle) =
+                        spawn_recognizer(server_model_dir.clone(), settings_path.clone(), tx);
+                    retired = Some(std::mem::replace(&mut worker_thread, handle));
+                    worker_sender = sender;
+                    worker_started = Instant::now();
+                    last_restart = Some(worker_started);
+                    model_loading = true;
                 }
             }
 
@@ -1159,7 +1237,20 @@ pub(crate) mod app {
                                 audio: packets,
                                 input_rate: format.sample_rate,
                                 channels: format.channels,
-                                context: String::new(),
+                                context: if !template
+                                    && ld_core::settings_write::read_boolean_setting(
+                                        &settings_path,
+                                        "context_hotwords",
+                                        false,
+                                    )
+                                    .unwrap_or(false)
+                                {
+                                    crate::input::SafeEditTarget::open(session_id)
+                                        .and_then(|mut t| t.verified_nearby_context(session_id))
+                                        .unwrap_or_default()
+                                } else {
+                                    String::new()
+                                },
                                 process_name,
                                 template,
                                 pre_roll_frames,
@@ -1227,7 +1318,7 @@ pub(crate) mod app {
                             match request_finish(&mut machine, &worker_sender, session_id) {
                                 Ok(()) => {
                                     if let Some(live) = session.as_mut() {
-                                        finish_started=Some(Instant::now());
+                                        finish_started = Some(Instant::now());
                                         live.finalizing = true;
                                         live.recording_indicator = None;
                                         if live.template {
@@ -1285,11 +1376,13 @@ pub(crate) mod app {
         drop(capture);
         let _ = worker_sender.send(WorkerCommand::Shutdown);
         drop(window);
-        let deadline=Instant::now()+Duration::from_secs(2);
-        while !worker_thread.is_finished() && Instant::now()<deadline{
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !worker_thread.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        if worker_thread.is_finished(){let _=worker_thread.join();}
+        if worker_thread.is_finished() {
+            let _ = worker_thread.join();
+        }
         if let Some(error) = loop_error {
             return Err(error);
         }
@@ -1475,7 +1568,6 @@ pub(crate) mod app {
         if mtime == *settings_mtime {
             return;
         }
-        *settings_mtime = mtime;
         let next = match read_voice_settings(settings_path) {
             Ok(next) => next,
             Err(error) => {
@@ -1484,7 +1576,6 @@ pub(crate) mod app {
             }
         };
         if next.hotkey != current.hotkey || next.snippet_hotkey != current.snippet_hotkey {
-            hook.stop();
             let install = |settings: &VoiceSettings| {
                 DEBUG_LOG.with(|log| {
                     MouseHook::start_bindings(
@@ -1494,27 +1585,19 @@ pub(crate) mod app {
                     )
                 })
             };
-            let result = match install(&next) {
-                Ok(result) => (result, true),
+            // Register first. Keep the previous registration alive on failure.
+            let (new_hook, receiver, control) = match install(&next) {
+                Ok(ok) => ok,
                 Err(error) => {
                     window.notify("听写键切换失败", &error);
-                    match install(current) {
-                        Ok(result) => (result, false),
-                        Err(error) => {
-                            window.notify("无法恢复听写键", &error);
-                            return;
-                        }
-                    }
+                    return;
                 }
             };
-            let ((new_hook, receiver, control), changed) = result;
+            hook.stop();
             *hook = new_hook;
             *events = receiver;
             if let Ok(mut guard) = control_senders.lock() {
                 *guard = Some(control);
-            }
-            if !changed {
-                return;
             }
         }
         // Server mode follows the same idle-apply boundary as the hooks:
@@ -1531,6 +1614,7 @@ pub(crate) mod app {
                 ));
             }
         }
+        *settings_mtime = mtime;
         *current = next;
         window.set_status(&ready_status(current), false);
     }
@@ -2178,6 +2262,22 @@ pub(crate) mod app {
         Ok(())
     }
 
+    fn validate_revision(next: &str, remove: usize) -> Result<(), String> {
+        if next.encode_utf16().take(4097).count() > 4096 {
+            return Err("听写超过 4096 个 UTF-16 单元，请分段输入".into());
+        }
+        if remove > 256 {
+            return Err("需撤回的文字过长，已停止自动退格".into());
+        }
+        Ok(())
+    }
+    #[test]
+    fn generic_writes_limit_utf16_and_backspaces() {
+        assert!(validate_revision(&"😀".repeat(2048), 256).is_ok());
+        assert!(validate_revision(&"😀".repeat(2049), 0).is_err());
+        assert!(validate_revision("short", 257).is_err());
+    }
+
     fn apply_preview(
         live: &mut LiveSession,
         previous: &str,
@@ -2200,6 +2300,7 @@ pub(crate) mod app {
             note("diag live delta skipped: unsafe Unicode suffix revision");
             return Ok(());
         };
+        validate_revision(next, remove)?;
         if remove == 0 && inserted.is_empty() {
             return Ok(());
         }
@@ -2228,34 +2329,48 @@ pub(crate) mod app {
         Ok(())
     }
 
-    fn worker_failed(exited:bool,loading:Option<Duration>,finishing:Option<Duration>)->bool{
-        exited || loading.is_some_and(|d|d>=Duration::from_secs(60))
-            || finishing.is_some_and(|d|d>=Duration::from_secs(10))
+    fn worker_failed(exited: bool, loading: Option<Duration>, finishing: Option<Duration>) -> bool {
+        exited
+            || loading.is_some_and(|d| d >= Duration::from_secs(60))
+            || finishing.is_some_and(|d| d >= Duration::from_secs(10))
     }
 
     #[test]
-    fn panic_or_stalled_finish_retires_queue_and_allows_next_session(){
-        let worker=thread::spawn(||panic!("injected worker failure"));
-        while !worker.is_finished(){thread::yield_now();}
-        assert!(worker_failed(worker.is_finished(),None,None));
+    fn panic_or_stalled_finish_retires_queue_and_allows_next_session() {
+        let worker = thread::spawn(|| panic!("injected worker failure"));
+        while !worker.is_finished() {
+            thread::yield_now();
+        }
+        assert!(worker_failed(worker.is_finished(), None, None));
         assert!(worker.join().is_err());
-        assert!(worker_failed(false,Some(Duration::from_secs(60)),None));
-        assert!(!worker_failed(false,None,Some(Duration::from_millis(9999))));
-        let (old_tx,old_rx)=mpsc::channel();
-        let (resume,blocked)=mpsc::channel();
-        let stuck=thread::spawn(move||{
+        assert!(worker_failed(false, Some(Duration::from_secs(60)), None));
+        assert!(!worker_failed(
+            false,
+            None,
+            Some(Duration::from_millis(9999))
+        ));
+        let (old_tx, old_rx) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        let stuck = thread::spawn(move || {
             blocked.recv().unwrap();
             old_tx.send(UiEvent::Worker(WorkerEvent::Ready)).is_err()
         });
-        let mut machine=HoldHotkeyMachine::new();
+        let mut machine = HoldHotkeyMachine::new();
         machine.handle(HotkeyEvent::TriggerDown);
         machine.handle(HotkeyEvent::TriggerUp);
-        assert!(worker_failed(stuck.is_finished(),None,Some(Duration::from_secs(10))));
+        assert!(worker_failed(
+            stuck.is_finished(),
+            None,
+            Some(Duration::from_secs(10))
+        ));
         machine.handle(HotkeyEvent::Cancel);
         drop(old_rx);
         resume.send(()).unwrap();
         assert!(stuck.join().unwrap());
-        assert!(matches!(machine.handle(HotkeyEvent::TriggerDown),Some(HotkeyAction::Start{session_id:2})));
+        assert!(matches!(
+            machine.handle(HotkeyEvent::TriggerDown),
+            Some(HotkeyAction::Start { session_id: 2 })
+        ));
     }
 
     fn spawn_recognizer(
@@ -2277,15 +2392,52 @@ pub(crate) mod app {
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| "n/a".into());
-            let engine = match XasrEngine::new(&EngineConfig {
+            if profile.learning_enabled() {
+                let db = profile.db();
+                if let Err(error) = db.prune_stale_auto_hotwords(30, None) {
+                    note_error(&format!("diag hotword maintenance failed: {error}"));
+                }
+                if let Err(error) = db.demote_stale_rules(180, None) {
+                    note_error(&format!("diag rule maintenance failed: {error}"));
+                }
+            }
+            let vocab = if model_dir.join("bpe.model").is_file() {
+                let result = (|| -> Result<PathBuf, String> {
+                    let bytes =
+                        std::fs::read(model_dir.join("bpe.model")).map_err(|e| e.to_string())?;
+                    let contents =
+                        ld_core::bpe_vocab::generate(&bytes).map_err(|e| e.to_string())?;
+                    let file = std::env::temp_dir().join(format!(
+                        "ld-{}.vocab",
+                        ld_core::utterance_store::next_uuid_hex()
+                    ));
+                    std::fs::write(&file, contents).map_err(|e| e.to_string())?;
+                    Ok(file)
+                })();
+                match result {
+                    Ok(file) => Some(file),
+                    Err(e) => {
+                        let _ = ui.send(UiEvent::Worker(WorkerEvent::StartupFailed(e)));
+                        return;
+                    }
+                }
+            } else {
+                note_error("diag bpe.model missing; hotword decoder unavailable");
+                None
+            };
+            let result = XasrEngine::new(&EngineConfig {
                 model_dir,
                 threads: DEFAULT_THREADS,
                 hotwords_score: profile
                     .engine_key()
                     .map(|score| score as f32)
                     .unwrap_or(DEFAULT_HOTWORD_SCORE),
-                bpe_vocab: None,
-            }) {
+                bpe_vocab: vocab.clone(),
+            });
+            if let Some(path) = vocab {
+                let _ = std::fs::remove_file(path);
+            }
+            let engine = match result {
                 Ok(engine) => engine,
                 Err(error) => {
                     let _ = ui.send(UiEvent::Worker(WorkerEvent::StartupFailed(
@@ -2318,6 +2470,7 @@ pub(crate) mod app {
         let mut active: Option<ActiveDecode<'_>> = None;
         let mut deferred_command: Option<WorkerCommand> = None;
         let mut edit_watch: Option<EditWatchRecord> = None;
+        let mut pending_read = None;
         let mut rolling_context = RollingContext::new();
         let mut pending_final_acceptance = None;
         loop {
@@ -2328,7 +2481,7 @@ pub(crate) mod app {
                 };
                 let command = match command {
                     Err(RecvTimeoutError::Timeout) => {
-                        check_edit_watch(&mut edit_watch, &profile);
+                        check_edit_watch(&mut edit_watch, &profile, &mut pending_read);
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => Err(mpsc::RecvError),
@@ -2347,9 +2500,8 @@ pub(crate) mod app {
                         pre_roll_frames,
                     }) => match MonoResampler::new(input_rate) {
                         Ok(resampler) if channels > 0 => {
-                            if template {
-                                edit_watch = None;
-                            } else {
+                            edit_watch = None;
+                            if !template {
                                 match load_runtime_profile(settings_path) {
                                     Ok(next) => profile = next,
                                     Err(error) => {
@@ -2367,17 +2519,19 @@ pub(crate) mod app {
                                 profile.session_terms_for_app(&context, &process_name)
                             };
                             let dictation = Dictation::new(engine.open(&hotwords));
+
                             #[cfg(test)]
                             let _ = ui.send(UiEvent::Worker(WorkerEvent::OpenedSession {
                                 session_id,
                                 hotwords: hotwords.clone(),
+                                prepared: dictation.hotword_count(),
                             }));
                             note(&format!(
                                 "diag worker session start: queue_capacity={} input_rate={} channels={} hotwords={} model_dir_name={}",
                                 audio::AUDIO_QUEUE_CAPACITY,
                                 input_rate,
                                 channels,
-                                hotwords.len(),
+                                dictation.hotword_count(),
                                 model_dir_name,
                             ));
                             let capture = if cfg!(debug_assertions) {
@@ -3142,7 +3296,9 @@ hotword_score = 2.25
                         Ok(UiEvent::Worker(WorkerEvent::OpenedSession {
                             session_id,
                             hotwords,
+                            prepared,
                         })) if session_id == 77 => {
+                            assert!(prepared > 0, "configured hotwords must reach decoder");
                             opened_hotwords = Some(hotwords);
                         }
                         Ok(UiEvent::Worker(WorkerEvent::Partial {

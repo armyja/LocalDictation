@@ -89,16 +89,35 @@ fn element_identity_of(element: &IUIAutomationElement, window: isize) -> Option<
 /// gate46: COM initialization for whichever thread runs a UIA query. The
 /// arm-time capture failed on a thread whose apartment was never initialized
 /// (gate45: `saved=false` while the apply-time thread, which initializes COM
-/// inside the staged probe, saw the Document fine). `CoInitializeEx` is
-/// idempotent: S_FALSE when already initialized, and an MTA thread stays MTA.
-fn ensure_com() -> i32 {
-    unsafe {
-        windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-        )
-        .0
+/// inside the staged probe, saw the Document fine). Balance every successful
+/// initialization on its own thread. Existing host apartments stay untouched.
+struct Apartment(i32);
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
     }
+}
+thread_local! {
+    static APARTMENT:Apartment=Apartment(unsafe{
+        windows::Win32::System::Com::CoInitializeEx(None,windows::Win32::System::Com::COINIT_MULTITHREADED).0
+    });
+}
+fn ensure_com() -> i32 {
+    APARTMENT.with(|apt| apt.0)
+}
+fn automation() -> windows::core::Result<IUIAutomation> {
+    ensure_com();
+    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+}
+
+// A truncated prefix must never be used as an entire document for anchors.
+fn bounded_text(range: &IUIAutomationTextRange) -> Option<windows::core::BSTR> {
+    let text = unsafe { range.GetText(4097).ok()? };
+    (text.len() <= 4096).then_some(text)
 }
 
 /// gate46: capture the element identity at arm time, bound through the
@@ -108,22 +127,21 @@ fn ensure_com() -> i32 {
 /// element. Records every stage as numbers/booleans in one diagnostic line.
 pub fn capture_element_identity(window: isize, focus_hwnd: isize) -> ElementCapture {
     let init_hr = ensure_com();
-    let automation: IUIAutomation =
-        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() } {
-            Some(automation) => automation,
-            None => {
-                return ElementCapture {
-                    identity: None,
-                    stage: "create_failed",
-                    init_hr,
-                    element_hr: 0,
-                    native_match: false,
-                    root_match: false,
-                    control_type: -1,
-                    runtime: false,
-                }
+    let automation: IUIAutomation = match automation().ok() {
+        Some(automation) => automation,
+        None => {
+            return ElementCapture {
+                identity: None,
+                stage: "create_failed",
+                init_hr,
+                element_hr: 0,
+                native_match: false,
+                root_match: false,
+                control_type: -1,
+                runtime: false,
             }
-        };
+        }
+    };
     let element: Result<IUIAutomationElement, _> = unsafe {
         automation.ElementFromHandle(windows::Win32::Foundation::HWND(focus_hwnd as *mut _))
     };
@@ -247,11 +265,10 @@ pub fn candidate_identities_raw(window: isize) -> Vec<ElementIdentity> {
 
 fn candidate_identities_inner(window: isize) -> Vec<ElementIdentity> {
     let mut identities = Vec::new();
-    let automation: IUIAutomation =
-        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() } {
-            Some(automation) => automation,
-            None => return identities,
-        };
+    let automation: IUIAutomation = match automation().ok() {
+        Some(automation) => automation,
+        None => return identities,
+    };
     let top = match unsafe {
         automation
             .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
@@ -380,11 +397,10 @@ pub fn focused_identity(window: isize) -> FocusedIdentity {
         automation_id: None,
     };
     ensure_com();
-    let automation: IUIAutomation =
-        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() } {
-            Some(automation) => automation,
-            None => return identity,
-        };
+    let automation: IUIAutomation = match automation().ok() {
+        Some(automation) => automation,
+        None => return identity,
+    };
     identity.probe.com_ok = true;
     let focused: IUIAutomationElement = match unsafe { automation.GetFocusedElement().ok() } {
         Some(focused) => focused,
@@ -527,10 +543,10 @@ pub fn focused_automation_id(window: isize) -> Option<String> {
 pub fn element_document_text(element: &IUIAutomationElement) -> Option<String> {
     if let Some(pattern) = pattern_of(element) {
         let document = unsafe { pattern.DocumentRange().ok()? };
-        let text = unsafe { document.GetText(-1).ok()? };
+        let text = bounded_text(&document)?;
         return Some(text.to_string());
     }
-    element_value(element)
+    element_value(element).filter(|s| s.encode_utf16().count() <= 4096)
 }
 
 /// gate43: pattern availability on one resolved element, for the route
@@ -568,11 +584,10 @@ pub fn resolve_saved_element(window: isize, runtime: &[i32]) -> ResolveOutcome {
         distinct: 0,
         compare_conflicts: 0,
     };
-    let automation: IUIAutomation =
-        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() } {
-            Some(automation) => automation,
-            None => return empty,
-        };
+    let automation: IUIAutomation = match automation().ok() {
+        Some(automation) => automation,
+        None => return empty,
+    };
     let top: IUIAutomationElement = match unsafe {
         automation
             .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
@@ -708,7 +723,7 @@ fn select_span_on_pattern(
         Some(document) => document,
         None => return (None, SpanSelectDiag::default()),
     };
-    let document_text = match unsafe { document.GetText(-1).ok() } {
+    let document_text = match bounded_text(&document) {
         Some(text) => text,
         None => return (None, SpanSelectDiag::default()),
     };
@@ -754,7 +769,7 @@ fn select_span_on_pattern(
             return None;
         }
         let range = unsafe { selection.GetElement(0).ok()? };
-        let text = unsafe { range.GetText(-1).ok()? };
+        let text = bounded_text(&range)?;
         Some(text.to_string())
     })();
     (selected, diag)
@@ -789,18 +804,17 @@ pub struct TreeProbe {
 }
 
 pub fn tree_probe(window: isize) -> TreeProbe {
-    let automation: IUIAutomation =
-        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() } {
-            Some(automation) => automation,
-            None => {
-                return TreeProbe {
-                    focused_present: false,
-                    focused: None,
-                    top: None,
-                    edit: None,
-                }
+    let automation: IUIAutomation = match automation().ok() {
+        Some(automation) => automation,
+        None => {
+            return TreeProbe {
+                focused_present: false,
+                focused: None,
+                top: None,
+                edit: None,
             }
-        };
+        }
+    };
     let describe = |element: &IUIAutomationElement| {
         let control = unsafe { element.CurrentControlType().ok() }
             .map(|id| id.0)
@@ -975,8 +989,7 @@ pub struct FocusedDocumentObservation {
 
 fn focused_element_attributed(window: isize) -> Option<IUIAutomationElement> {
     ensure_com();
-    let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+    let automation: IUIAutomation = automation().ok()?;
     let focused: IUIAutomationElement = unsafe { automation.GetFocusedElement().ok()? };
     let handle_root_match = {
         let handle = unsafe { focused.CurrentNativeWindowHandle().ok() };
@@ -1057,7 +1070,7 @@ fn document_observation(focused: &IUIAutomationElement) -> Option<FocusedDocumen
                 }
                 if let Ok(range) = unsafe { selection.GetElement(0) } {
                     if text.is_none() {
-                        text = unsafe { range.GetText(-1) }.ok().map(|t| t.to_string());
+                        text = bounded_text(&range).map(|t| t.to_string());
                     }
                     position = selection_offsets(&pattern, &range, &document);
                 }
@@ -1096,10 +1109,7 @@ fn selection_offsets(
             )
             .ok()?
     };
-    let end = unsafe { to_end.GetText(-1).ok()? }
-        .to_string()
-        .chars()
-        .count();
+    let end = bounded_text(&to_end)?.to_string().chars().count();
     let to_start = unsafe { document_range.Clone().ok()? };
     unsafe {
         to_start
@@ -1110,10 +1120,7 @@ fn selection_offsets(
             )
             .ok()?
     };
-    let suffix = unsafe { to_start.GetText(-1).ok()? }
-        .to_string()
-        .chars()
-        .count();
+    let suffix = bounded_text(&to_start)?.to_string().chars().count();
     let start = document.chars().count().checked_sub(suffix)?;
     if start > end {
         return None;
@@ -1122,8 +1129,7 @@ fn selection_offsets(
 }
 
 fn focused_element_pinned(window: isize) -> Option<IUIAutomationElement> {
-    let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+    let automation: IUIAutomation = automation().ok()?;
     let element: IUIAutomationElement = unsafe { automation.GetFocusedElement().ok()? };
     let handle = unsafe { element.CurrentNativeWindowHandle().ok()? };
     // gate44: a child edit control reports its own HWND, not the top-level
@@ -1142,14 +1148,8 @@ fn focused_element_pinned(window: isize) -> Option<IUIAutomationElement> {
 /// document text is recorded.
 pub fn staged_probe(window: isize) -> String {
     let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-    let init = unsafe {
-        windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-        )
-    };
-    let create =
-        unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) };
+    let init = ensure_com();
+    let create = automation();
     let create_code: i32 = match &create {
         Ok(_) => 0,
         Err(error) => error.code().0,
@@ -1213,7 +1213,7 @@ pub fn staged_probe(window: isize) -> String {
     format!(
         "diag uia staged probe: thread={} init_hr={} create_hr={} element_hr={} element_control={} focused_hr={} focused_root_match={}",
         thread,
-        init.0,
+        init,
         create_code,
         element_code,
         element_control,
@@ -1233,8 +1233,7 @@ fn pattern_of(element: &IUIAutomationElement) -> Option<IUIAutomationTextPattern
 /// gate42 audit: the window route - the top-level element's TextPattern, or
 /// the first Edit control descendant within depth 3.
 fn window_route_pattern(window: isize) -> Option<IUIAutomationTextPattern> {
-    let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+    let automation: IUIAutomation = automation().ok()?;
     let element: IUIAutomationElement = unsafe {
         automation
             .ElementFromHandle(windows::Win32::Foundation::HWND(window as *mut _))
@@ -1257,7 +1256,7 @@ fn window_route_pattern(window: isize) -> Option<IUIAutomationTextPattern> {
 pub fn document_text_via_window(window: isize) -> Option<String> {
     let pattern = window_route_pattern(window)?;
     let document = unsafe { pattern.DocumentRange().ok()? };
-    let text = unsafe { document.GetText(-1).ok()? };
+    let text = bounded_text(&document)?;
     Some(text.to_string())
 }
 
@@ -1293,7 +1292,7 @@ fn pattern_document(element: &IUIAutomationElement) -> Option<String> {
             .ok()?
     };
     let document = unsafe { pattern.DocumentRange().ok()? };
-    let text = unsafe { document.GetText(-1).ok()? };
+    let text = bounded_text(&document)?;
     Some(text.to_string())
 }
 
@@ -1341,8 +1340,7 @@ pub struct TextPatternObservation {
 /// Bounded selection/caret read; `None` when TextPattern is absent or any
 /// call fails (the plan layer treats that as "no span mechanism").
 pub fn observe_text_pattern() -> Option<TextPatternObservation> {
-    let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+    let automation: IUIAutomation = automation().ok()?;
     let element: IUIAutomationElement = unsafe { automation.GetFocusedElement().ok()? };
     let pattern: IUIAutomationTextPattern = unsafe {
         element
@@ -1356,7 +1354,7 @@ pub fn observe_text_pattern() -> Option<TextPatternObservation> {
             return None;
         }
         let range = unsafe { ranges.GetElement(0).ok()? };
-        let text = unsafe { range.GetText(-1).ok()? };
+        let text = bounded_text(&range)?;
         Some(text.to_string())
     });
     let caret_active = unsafe {
@@ -1380,11 +1378,10 @@ pub fn observe_text_pattern() -> Option<TextPatternObservation> {
 /// Returns false when no range can be selected; the caller then refuses the
 /// span replacement loudly instead of writing blind.
 pub fn select_first_range() -> bool {
-    let automation: IUIAutomation =
-        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() } {
-            Some(value) => value,
-            None => return false,
-        };
+    let automation: IUIAutomation = match automation().ok() {
+        Some(value) => value,
+        None => return false,
+    };
     let element: IUIAutomationElement = match unsafe { automation.GetFocusedElement().ok() } {
         Some(value) => value,
         None => return false,
@@ -1415,8 +1412,7 @@ pub fn select_first_range() -> bool {
 
 /// Best-effort observation of the focused element. Any failure yields `None`.
 pub fn observe_focused() -> Option<UiaObservation> {
-    let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+    let automation: IUIAutomation = automation().ok()?;
     let element: IUIAutomationElement = unsafe { automation.GetFocusedElement().ok()? };
     let control_type = unsafe { element.CurrentControlType().ok()?.0 };
     let is_password = unsafe { element.CurrentIsPassword().ok()?.as_bool() };

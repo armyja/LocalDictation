@@ -190,11 +190,23 @@ impl LexiconDb {
                 &self.path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
             )?;
-            ensure_schema(&connection)?;
+            configure_connection(&connection, true)?;
+            let version = connection
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key='schema_version'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok();
+            if version.as_deref() != Some(&SCHEMA_VERSION.to_string()) {
+                ensure_schema(&connection)?;
+            }
             Ok(connection)
         } else {
-            Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(StoreError::from)
+            let connection =
+                Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            configure_connection(&connection, false)?;
+            Ok(connection)
         }
     }
 
@@ -1762,6 +1774,13 @@ fn has_table(database: &Connection, name: &str) -> Result<bool, StoreError> {
 }
 
 /// `lexicon._ensure_schema` (verbatim DDL, SCHEMA_VERSION = 3).
+fn configure_connection(db: &Connection, write: bool) -> Result<(), StoreError> {
+    db.busy_timeout(std::time::Duration::from_secs(3))?;
+    if write {
+        db.pragma_update(None, "journal_mode", "WAL")?;
+    }
+    Ok(())
+}
 fn ensure_schema(database: &Connection) -> Result<(), StoreError> {
     database.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_meta (
@@ -1990,6 +2009,34 @@ mod tests {
         (LexiconDb::new(&path), path)
     }
 
+    #[test]
+    fn wal_reader_does_not_block_a_concurrent_writer() {
+        let (db, dir) = temp_db("wal");
+        let writer = db.connect(true).unwrap();
+        let reader = db.connect(false).unwrap();
+        reader
+            .execute_batch("BEGIN;SELECT * FROM corrections;")
+            .unwrap();
+        assert_eq!(
+            reader
+                .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        assert_eq!(
+            writer
+                .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3000
+        );
+        writer
+            .execute("INSERT INTO corrections VALUES ('a','b',1)", [])
+            .unwrap();
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        drop(writer);
+        let _ = std::fs::remove_file(dir);
+    }
     #[test]
     fn schema_creation_and_version() {
         let (db, path) = temp_db("schema");

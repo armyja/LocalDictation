@@ -365,14 +365,15 @@ pub fn extract_context_tokens(text: &str, start: usize, end: usize, window: usiz
 }
 
 /// Alias map value, mirroring `str | tuple/list` in the Python API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AliasValue<'a> {
     Text(&'a str),
     Terms(&'a [&'a str]),
+    Owned(Vec<String>),
 }
 
 /// `phonetic._alias_tuple`: strip, drop empties.
-pub(crate) fn alias_terms<'a>(value: AliasValue<'a>) -> Vec<&'a str> {
+pub(crate) fn alias_terms<'a>(value: &'a AliasValue<'_>) -> Vec<&'a str> {
     match value {
         AliasValue::Text(v) => {
             let v = v.trim();
@@ -382,6 +383,11 @@ pub(crate) fn alias_terms<'a>(value: AliasValue<'a>) -> Vec<&'a str> {
                 vec![v]
             }
         }
+        AliasValue::Owned(values) => values
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect(),
         AliasValue::Terms(values) => values
             .iter()
             .map(|t| t.trim())
@@ -421,7 +427,7 @@ pub fn recall_homophone_candidates(
     let spans = segment_tokens(text);
     let mut alias_readings: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
     for (alias, value) in alias_map {
-        let clean_terms: Vec<String> = alias_terms(*value)
+        let clean_terms: Vec<String> = alias_terms(value)
             .into_iter()
             .filter(|t| !t.is_empty() && *t != alias)
             .map(String::from)

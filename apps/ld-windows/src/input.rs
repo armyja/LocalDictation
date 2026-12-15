@@ -964,6 +964,7 @@ impl KeyboardTarget {
         // SendInput queues events. Chromium can answer UIA before all queued
         // characters reach the field, so bound the readback without reinjecting.
         let deadline = Instant::now() + std::time::Duration::from_millis(300);
+        let mut remaining = 3;
         loop {
             self.check_guard(session_id)?;
             let (_, observed) = focused_omnibox(window)
@@ -975,7 +976,8 @@ impl KeyboardTarget {
                 crate::app::note("diag omnibox write verified");
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            remaining -= 1;
+            if remaining == 0 || Instant::now() >= deadline {
                 crate::app::note(&format!(
                     "diag omnibox readback mismatch: expected_chars={} observed_chars={} document_matches={} expected_selection={:?} observed_selection={:?}",
                     context.expected_document.chars().count(),

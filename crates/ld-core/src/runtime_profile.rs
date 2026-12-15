@@ -24,9 +24,7 @@
 //! * No invented fuzzy correction: corrections are applied exactly as
 //!   Python's compiled alternation does (longest-first, ASCII edge
 //!   lookarounds, space-padded alias whitespace tolerance).
-//! * `AliasValue<'static>` in the [`Profile`] maps is built at construction
-//!   time with `Box::leak`; profiles are built on config reload (rare), so
-//!   the leak is bounded.
+//! * Runtime aliases are owned and dropped with each session profile.
 //!
 //! Known divergences (P2 backlog): `casefold` ≈ `to_lowercase`; Python `\w`
 //! ≈ `is_alphanumeric() || '_'`; Python dict insertion order ≈ Vec order
@@ -488,7 +486,7 @@ pub struct RuntimeProfile {
     learned_hotwords: Vec<String>,
     personal_terms: Vec<String>,
     uses_hotwords: bool,
-    // finalize::Profile payloads (built once; AliasValue<'static> via leak).
+    // finalize::Profile payloads (own the terms for this profile).
     alias_map: BTreeMap<String, AliasValue<'static>>,
     evidence_map: BTreeMap<String, TermEvidence>,
     suppressed_map: BTreeMap<String, i64>,
@@ -597,14 +595,7 @@ impl RuntimeProfile {
         }
         let mut alias_map: BTreeMap<String, AliasValue<'static>> = BTreeMap::new();
         for (alias, terms) in &contextual {
-            let leaked: &'static [&'static str] = Box::leak(
-                terms
-                    .iter()
-                    .map(|t| Box::leak(t.clone().into_boxed_str()) as &'static str)
-                    .collect::<Vec<&'static str>>()
-                    .into_boxed_slice(),
-            );
-            alias_map.insert(alias.clone(), AliasValue::Terms(leaked));
+            alias_map.insert(alias.clone(), AliasValue::Owned(terms.clone()));
         }
 
         // context evidence + suppression.

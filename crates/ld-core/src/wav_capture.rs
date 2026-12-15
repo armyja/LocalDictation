@@ -52,6 +52,25 @@ pub struct WavCapture {
 impl WavCapture {
     /// Create a new capture file; an existing file is refused, never replaced.
     pub fn create(path: &Path) -> Result<Self, String> {
+        // Capture paths are caller-selected; never delete unrelated recordings.
+        // Stop adding files once the debug directory reaches its budget.
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let count = std::fs::read_dir(dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .filter(|e| {
+                e.path()
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("wav"))
+            })
+            .take(64)
+            .count();
+        if count >= 64 {
+            return Err("调试目录已有 64 个 WAV 文件，请先归档或更换目录".into());
+        }
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)

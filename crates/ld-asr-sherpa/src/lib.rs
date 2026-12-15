@@ -232,7 +232,7 @@ impl XasrEngine {
         XasrSession {
             recognizer: &self.recognizer,
             stream,
-            segments: Vec::new(),
+            committed: String::new(),
             fed_samples: 0,
             hotword_count,
         }
@@ -330,7 +330,7 @@ fn path_string(path: &Path) -> String {
 pub struct XasrSession<'a> {
     recognizer: &'a OnlineRecognizer,
     stream: sherpa_onnx::OnlineStream,
-    segments: Vec<String>,
+    committed: String,
     fed_samples: usize,
     hotword_count: usize,
 }
@@ -348,8 +348,10 @@ impl<'a> XasrSession<'a> {
             .unwrap_or_default()
     }
 
-    fn combine(&self, text: &str) -> String {
-        combine_segments(&self.segments, text)
+    fn combine(&self, text: &str) -> Result<String, AsrError> {
+        let mut preview = self.committed.clone();
+        append_segment(&mut preview, text)?;
+        Ok(preview)
     }
 }
 
@@ -368,12 +370,12 @@ impl RecognizerStream for XasrSession<'_> {
                 audio_time_s: self.fed_samples as f64 / SAMPLE_RATE as f64,
                 text: text.clone(),
             });
-            self.segments.push(text);
+            append_segment(&mut self.committed, &text)?;
             self.recognizer.reset(&self.stream);
             text = String::new();
         }
         Ok(StreamUpdate {
-            preview: self.combine(&text),
+            preview: self.combine(&text)?,
             endpoint,
         })
     }
@@ -385,12 +387,36 @@ impl RecognizerStream for XasrSession<'_> {
             .accept_waveform(SAMPLE_RATE, &vec![0.0f32; FINAL_SILENCE_SAMPLES]);
         self.stream.input_finished();
         let text = self.decode();
-        Ok(self.combine(&text))
+        self.combine(&text)
     }
 
     fn hotword_count(&self) -> usize {
         self.hotword_count
     }
+}
+
+fn append_segment(out: &mut String, part: &str) -> Result<(), AsrError> {
+    let space = out.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        && part
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric);
+    if out.len() + part.len() + usize::from(space) > 64 * 1024 {
+        return Err(AsrError::Backend("会话已达文本上限，请分段听写".into()));
+    }
+    if space {
+        out.push(' ');
+    }
+    out.push_str(part);
+    Ok(())
+}
+#[test]
+fn endpoint_accumulator_is_bounded_without_partial_writes() {
+    let mut out = "A".repeat(65534);
+    append_segment(&mut out, "B").unwrap();
+    assert!(out.ends_with("A B"));
+    assert!(append_segment(&mut out, "中").is_err());
+    assert_eq!(out.len(), 65536);
 }
 
 /// Join committed segments with the trailing text, inserting a space at

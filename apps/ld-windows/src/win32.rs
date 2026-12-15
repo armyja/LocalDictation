@@ -357,7 +357,9 @@ impl NativeWindow {
         if hwnd == 0 {
             return Err(last_error("CreateWindowExW"));
         }
-        unsafe {windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(hwnd as _,0);}
+        unsafe {
+            windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(hwnd as _, 0);
+        }
         APP_HWND.store(hwnd, Ordering::Release);
         let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
         TASKBAR_CREATED.store(taskbar_created, Ordering::Release);
@@ -516,7 +518,7 @@ impl Drop for NativeWindow {
     }
 }
 
-pub fn run_as_administrator(model_dir:&Path) -> Result<(), String> {
+pub fn run_as_administrator(model_dir: &Path) -> Result<(), String> {
     let mut path = [0u16; 32_768];
     let length = unsafe { GetModuleFileNameW(0, path.as_mut_ptr(), path.len() as u32) } as usize;
     if length == 0 || length >= path.len() {
@@ -524,8 +526,13 @@ pub fn run_as_administrator(model_dir:&Path) -> Result<(), String> {
     }
     path[length] = 0;
     let verb = wide("runas");
-    let params=wide(&format!("--wait-for-exit {} --model-dir \"{}\"",std::process::id(),model_dir.display().to_string().trim_end_matches('\\')));
-    let result = unsafe { ShellExecuteW(0, verb.as_ptr(), path.as_ptr(), params.as_ptr(), null(), 1) };
+    let params = wide(&format!(
+        "--wait-for-exit {} --model-dir \"{}\"",
+        std::process::id(),
+        model_dir.display().to_string().trim_end_matches('\\')
+    ));
+    let result =
+        unsafe { ShellExecuteW(0, verb.as_ptr(), path.as_ptr(), params.as_ptr(), null(), 1) };
     if result <= 32 {
         Err("Windows 无法启动管理员版本；请在 UAC 提示中确认或检查系统策略".into())
     } else {
@@ -610,7 +617,7 @@ unsafe extern "system" fn window_proc(
 ) -> Lresult {
     unsafe {
         // WM_WTSSESSION_CHANGE: console / remote disconnect, session lock.
-        if message == 0x02B1 && matches!(w_param,2|4|7){
+        if message == 0x02B1 && matches!(w_param, 2 | 4 | 7) {
             post_event(UiEvent::DesktopLost);
             return 0;
         }
@@ -1482,15 +1489,17 @@ mod settings_launch_tests {
 
 // A UAC desktop switch does not generate a WTS lock event. Query access
 // only; never switch desktops or try to read input from the secure desktop.
-pub fn input_desktop_available()->bool{
-    #[link(name="user32")]
+pub fn input_desktop_available() -> bool {
+    #[link(name = "user32")]
     extern "system" {
-        fn OpenInputDesktop(flags:u32,inherit:i32,access:u32)->isize;
-        fn CloseDesktop(desktop:isize)->i32;
+        fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> isize;
+        fn CloseDesktop(desktop: isize) -> i32;
     }
     unsafe {
-        let desktop=OpenInputDesktop(0,0,1); // DESKTOP_READOBJECTS
-        if desktop==0{return false;}
+        let desktop = OpenInputDesktop(0, 0, 1); // DESKTOP_READOBJECTS
+        if desktop == 0 {
+            return false;
+        }
         CloseDesktop(desktop);
         true
     }

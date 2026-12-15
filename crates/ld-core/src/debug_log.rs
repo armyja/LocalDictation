@@ -197,18 +197,25 @@ impl DebugLog {
                 eprint!("{line}");
             }
             Mode::File { path, mut size } => {
-                if size + line.len() as u64 > inner.cap {
-                    if let Some(file) = inner.file.as_mut() {
-                        let _ = file.flush();
-                    }
+                if line.len() as u64 > inner.cap {
+                    inner.mode = Mode::File { path, size };
+                    return;
+                }
+                if size.saturating_add(line.len() as u64) > inner.cap {
+                    drop(inner.file.take());
                     let sibling = rotated_path(&path);
                     let _ = std::fs::remove_file(&sibling);
-                    if std::fs::rename(&path, &sibling).is_ok() {
-                        if let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) {
-                            inner.file = Some(file);
-                            size = 0;
-                        }
+                    if std::fs::rename(&path, &sibling).is_err() {
+                        inner.mode = Mode::Stderr;
+                        eprint!("{line}");
+                        return;
                     }
+                    inner.file = OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .open(&path)
+                        .ok();
+                    size = 0;
                 }
                 match inner.file.as_mut() {
                     Some(file) => {
@@ -358,4 +365,17 @@ mod tests {
         assert!(!log.stderr_fallback());
         log.log("INFO", "ignored");
     }
+}
+
+#[test]
+fn rotation_failure_cannot_append_past_cap() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let log = DebugLog::open_in(&dir, "bounded.log", 100);
+    std::fs::create_dir(dir.join("bounded.1.log")).unwrap();
+    for _ in 0..5 {
+        log.log("INFO", "a medium sized line");
+    }
+    assert!(log.stderr_fallback());
+    assert!(std::fs::metadata(dir.join("bounded.log")).unwrap().len() <= 100);
+    std::fs::remove_dir_all(dir).unwrap();
 }

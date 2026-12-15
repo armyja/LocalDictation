@@ -573,7 +573,7 @@ pub fn collect_contextual_candidates(
         if NEGATION_GUARD.contains(&alias.as_str()) || has_digit(alias) {
             continue;
         }
-        let value = contextual_aliases[alias];
+        let value = &contextual_aliases[alias];
         let terms: Vec<String> = alias_terms(value)
             .into_iter()
             .map(|t| t.trim().to_string())

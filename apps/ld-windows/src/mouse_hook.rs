@@ -167,10 +167,10 @@ impl HookState {
     ) -> Route {
         // A secure desktop may consume releases. Reset on this hook thread
         // before classifying the first subsequent event, never from the UI.
-        if self.anomalies.reset.swap(false,Ordering::AcqRel){
-            for slot in self.bindings.iter_mut().flatten(){
-                slot.key_held=false;
-                slot.mouse_owner=None;
+        if self.anomalies.reset.swap(false, Ordering::AcqRel) {
+            for slot in self.bindings.iter_mut().flatten() {
+                slot.key_held = false;
+                slot.mouse_owner = None;
             }
         }
         let Some((index, slot)) = self
@@ -567,8 +567,8 @@ impl MouseHook {
 
     /// The thread id the hook runs on (informational; mirrors the
     /// hook-thread bookkeeping in `win32.py`).
-    pub fn reset_pressed(&self){
-        self.anomalies.reset.store(true,Ordering::Release);
+    pub fn reset_pressed(&self) {
+        self.anomalies.reset.store(true, Ordering::Release);
     }
 
     pub fn thread_id(&self) -> u32 {
@@ -687,15 +687,18 @@ mod tests {
         }
 
         #[test]
-        fn desktop_switch_forgets_missing_mouse_and_keyboard_releases(){
-            let (mut hook, rx)=setup([Some(Mouse5),Some(FunctionKey(9))]);
-            let vk=FunctionKey(9).vk_code().unwrap();
-            for _ in 0..2{
-                assert!(hook.dispatch(true,DOWN,X2,||false));
-                assert!(hook.dispatch(false,WM_KEYDOWN,vk,||false));
-                hook.anomalies.reset.store(true,Ordering::Release);
+        fn desktop_switch_forgets_missing_mouse_and_keyboard_releases() {
+            let (mut hook, rx) = setup([Some(Mouse5), Some(FunctionKey(9))]);
+            let vk = FunctionKey(9).vk_code().unwrap();
+            for _ in 0..2 {
+                assert!(hook.dispatch(true, DOWN, X2, || false));
+                assert!(hook.dispatch(false, WM_KEYDOWN, vk, || false));
+                hook.anomalies.reset.store(true, Ordering::Release);
             }
-            assert_eq!(rx.try_iter().collect::<Vec<_>>(),[TriggerDown,TemplateDown,TriggerDown,TemplateDown]);
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                [TriggerDown, TemplateDown, TriggerDown, TemplateDown]
+            );
         }
 
         #[test]
