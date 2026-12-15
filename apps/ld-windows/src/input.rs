@@ -241,7 +241,7 @@ impl SafeEditTarget {
     /// focus, document and caret checks. An initial selection is replaced on
     /// the first write; later writes replace only this session's preview.
     pub fn replace_own_text(&mut self, session_id: u64, replacement: &str) -> Result<(), String> {
-        self.replace_text(session_id, replacement, false)
+        self.replace_text(session_id, replacement, false, &|| Ok(()))
     }
 
     fn replace_text(
@@ -249,6 +249,7 @@ impl SafeEditTarget {
         session_id: u64,
         replacement: &str,
         template: bool,
+        permit: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         if !self.matches(session_id)? {
             return Err("输入焦点、文字或光标已变化，已停止上屏".into());
@@ -325,6 +326,7 @@ impl SafeEditTarget {
         let next: Vec<u16> = replacement.encode_utf16().collect();
         let expected_after = self.expected_document(&next);
         let expected_caret = self.prefix_len + next.len();
+        permit()?;
         let write = if template {
             win32::replace_selection_em_replace(self.target.focus, &next)
         } else {
@@ -760,7 +762,7 @@ impl KeyboardTarget {
             return Ok(());
         }
         if let Some(mut context) = self.omnibox.take() {
-            let result = self.replace_omnibox(session_id, &mut context, replacement);
+            let result = self.replace_omnibox(session_id, &mut context, replacement, &|| Ok(()));
             self.omnibox = Some(context);
             return result;
         }
@@ -812,7 +814,7 @@ impl KeyboardTarget {
             ld_core::text_commit_plan::CommitPlan::TextPatternSpan => !first_write,
             _ => false,
         };
-        self.write_with_delete(session_id, replacement, delete)
+        self.write_with_delete(session_id, replacement, delete, &|| Ok(()))
     }
 
     fn check_first_write_context(&self, session_id: u64) -> Result<(), String> {
@@ -919,6 +921,7 @@ impl KeyboardTarget {
         session_id: u64,
         context: &mut OmniboxContext,
         replacement: &str,
+        permit: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         use crate::uia_metadata::{focused_omnibox, select_span_on_element};
 
@@ -946,6 +949,7 @@ impl KeyboardTarget {
         } else if !old_tail.is_empty() {
             let start = context.prefix.encode_utf16().count() + retained.encode_utf16().count();
             let end = start + old_tail.encode_utf16().count();
+            permit()?;
             let (selected, _) = select_span_on_element(&element, start, end);
             let verified = selected.as_deref() == Some(old_tail)
                 && focused_omnibox(window).is_some_and(|(_, current)| {
@@ -965,7 +969,7 @@ impl KeyboardTarget {
             false
         };
 
-        self.write_with_delete(session_id, &replacement[shared..], delete)?;
+        self.write_with_delete(session_id, &replacement[shared..], delete, permit)?;
         context.expected_document = format!("{}{}{}", context.prefix, replacement, context.suffix);
         let caret = edit_start + replacement.chars().count();
         context.expected_selection = (caret, caret);
@@ -1050,9 +1054,11 @@ impl KeyboardTarget {
         session_id: u64,
         replacement: &str,
         delete: bool,
+        permit: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         self.check_guard(session_id)?;
         let next: Vec<u16> = replacement.encode_utf16().collect();
+        permit()?;
         self.confirm_keyboard_write(win32::send_unicode_replacement(delete, &next))?;
         self.written = next;
         Ok(())
@@ -1760,7 +1766,12 @@ impl EditTarget {
 
     /// A template inserts its body once, preserving newlines and bypassing
     /// transcript formatting and live-preview revision.
-    pub fn insert_template(&mut self, session_id: u64, body: &str) -> Result<(), String> {
+    pub fn insert_template(
+        &mut self,
+        session_id: u64,
+        body: &str,
+        permit: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
         let body = body.replace("\r\n", "\n").replace('\r', "\n");
         if body
             .chars()
@@ -1772,13 +1783,13 @@ impl EditTarget {
             return Err("检测到组合键，已停止插入模板".into());
         }
         match self {
-            Self::Native(target) => target.replace_text(session_id, &body, true),
+            Self::Native(target) => target.replace_text(session_id, &body, true, permit),
             Self::Keyboard(target) => {
                 if let Some(mut context) = target.omnibox.take() {
-                    return target.replace_omnibox(session_id, &mut context, &body);
+                    return target.replace_omnibox(session_id, &mut context, &body, permit);
                 }
                 target.check_first_write_context(session_id)?;
-                target.write_with_delete(session_id, &body, false)
+                target.write_with_delete(session_id, &body, false, permit)
             }
         }
     }

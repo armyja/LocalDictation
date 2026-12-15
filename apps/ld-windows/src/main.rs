@@ -10,6 +10,8 @@ mod recording_indicator;
 #[cfg(windows)]
 mod silence_stop;
 #[cfg(windows)]
+mod template_job;
+#[cfg(windows)]
 mod uia_metadata;
 #[cfg(windows)]
 mod win32;
@@ -129,6 +131,7 @@ pub(crate) mod app {
     }
 
     struct LiveSession {
+        template_job: Option<Result<crate::template_job::TemplateJob, String>>,
         session_id: u64,
         target: Option<EditTarget>,
         delivered_chars: usize,
@@ -169,7 +172,7 @@ pub(crate) mod app {
         }
     }
 
-    fn current_output_focus() -> Option<(FocusTarget, u64)> {
+    pub(crate) fn current_output_focus() -> Option<(FocusTarget, u64)> {
         let active = win32::foreground_window();
         if active == 0 {
             return None;
@@ -723,6 +726,7 @@ pub(crate) mod app {
         let mut capture: Option<Router> = None;
         let mut settings_launcher: Option<mpsc::SyncSender<()>> = None;
         let mut settings_launch_gate = SettingsLaunchGate::default();
+        let templates = crate::template_job::TemplateLane::default();
         let mut silence_finish = None;
         let mut quit = false;
         let mut loop_error = None;
@@ -986,29 +990,25 @@ pub(crate) mod app {
                                 live.session_id == session_id && live.finalizing
                             });
                             if matches_current {
-                                if session.as_ref().is_some_and(|live| live.template) {
-                                    let result =
-                                        voice_settings.match_template(&raw_text).map(|body| {
-                                            session
-                                                .as_mut()
-                                                .expect("session checked above")
-                                                .target
-                                                .as_mut()
-                                                .ok_or("没有可写入的输入框".to_string())
-                                                .and_then(|target| {
-                                                    target.insert_template(session_id, body)
-                                                })
-                                        });
+                                if let Some(live) = session.as_mut().filter(|live| live.template) {
+                                    if let Some(body) = voice_settings.match_template(&raw_text) {
+                                        match live.template_job.as_mut() {
+                                            Some(Ok(job)) => {
+                                                job.submit(body);
+                                                continue;
+                                            }
+                                            Some(Err(error)) => {
+                                                window.notify("未能插入语音模板", error)
+                                            }
+                                            None => window
+                                                .notify("未能插入语音模板", "没有可写入的输入框"),
+                                        };
+                                        window.set_status("未能插入语音模板", false);
+                                    } else {
+                                        window.set_status("没匹配到模板口令", false);
+                                    }
                                     machine.handle(HotkeyEvent::Finalized { session_id });
                                     session = None;
-                                    match result {
-                                        Some(Ok(())) => window.set_status("已插入模板", false),
-                                        None => window.set_status("没匹配到模板口令", false),
-                                        Some(Err(error)) => {
-                                            window.set_status("未能插入语音模板", false);
-                                            window.notify("未能插入语音模板", &error);
-                                        }
-                                    }
                                     continue;
                                 }
                                 let live = session.as_mut().expect("session checked above");
@@ -1166,6 +1166,20 @@ pub(crate) mod app {
                 }
             }
 
+            if let Some((session_id, result)) = session.as_mut().and_then(|live| {
+                let job = live.template_job.as_mut()?.as_mut().ok()?;
+                job.poll().map(|result| (live.session_id, result))
+            }) {
+                machine.handle(HotkeyEvent::Finalized { session_id });
+                session = None;
+                match result {
+                    Ok(()) => window.set_status("已插入模板", false),
+                    Err(error) => {
+                        window.set_status("未能插入语音模板", false);
+                        window.notify("未能插入语音模板", &error);
+                    }
+                }
+            }
             if !quit
                 && (ready || model_loading)
                 && worker_failed(
@@ -1382,6 +1396,7 @@ pub(crate) mod app {
                         session = Some(LiveSession {
                             session_id,
                             target: None,
+                            template_job: None,
                             delivered_chars: 0,
                             latest_text: String::new(),
                             output_focus: None,
@@ -1428,7 +1443,7 @@ pub(crate) mod app {
                                         live.finalizing = true;
                                         live.recording_indicator = None;
                                         if live.template {
-                                            live.target = EditTarget::open(session_id).ok();
+                                            live.template_job = Some(templates.arm(session_id));
                                         }
                                     }
                                     window.set_status("正在定稿", false);
@@ -1664,6 +1679,7 @@ pub(crate) mod app {
         LiveSession {
             session_id,
             target: None,
+            template_job: None,
             delivered_chars: 0,
             latest_text: String::new(),
             output_focus: None,
@@ -2200,6 +2216,7 @@ pub(crate) mod app {
             recording_indicator: None,
             session_id: *corr_counter,
             target: Some(target),
+            template_job: None,
             delivered_chars: 0,
             latest_text: String::new(),
             output_focus: None,
@@ -3477,6 +3494,7 @@ pub(crate) mod app {
             let mut live = LiveSession {
                 session_id: 1,
                 target: None,
+                template_job: None,
                 delivered_chars: 0,
                 latest_text: "第一段 第二段".into(),
                 output_focus: Some((target, 7)),
