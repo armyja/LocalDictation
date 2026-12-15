@@ -579,8 +579,14 @@ pub(crate) mod app {
             },
         ));
         let server_model_dir = model_dir.clone();
-        let (worker_sender, worker_thread) =
-            spawn_recognizer(model_dir, settings_path.clone(), ui_sender.clone());
+        // Each generation owns its response queue. Retiring the receiver also
+        // fences a late Ready or Finalized from a previously blocked FFI call.
+        let (worker_tx,mut worker_rx)=mpsc::channel();
+        let (mut worker_sender,mut worker_thread)=spawn_recognizer(model_dir,settings_path.clone(),worker_tx);
+        let mut worker_started=Instant::now();
+        let mut finish_started=None;
+        let mut retired:Option<JoinHandle<()>>=None;
+        let mut last_restart=None;
         // Optional built-in WebSocket ASR server (server mode, default off).
         // Runs on its own thread with its own recognizer; toggling it in
         // settings applies at the same idle boundary as hook changes below.
@@ -644,7 +650,7 @@ pub(crate) mod app {
                 );
                 ready = false;
             }
-            while let Ok(event) = ui_receiver.try_recv() {
+            while let Ok(event) = ui_receiver.try_recv().or_else(|_|worker_rx.try_recv()) {
                 match event {
                     UiEvent::DesktopLost=>{
                         mouse_hook.reset_pressed();
@@ -979,6 +985,39 @@ pub(crate) mod app {
                 }
             }
 
+            if !session.as_ref().is_some_and(|live|live.finalizing){finish_started=None;}
+            if !quit && (ready || model_loading) && worker_failed(
+                worker_thread.is_finished(),
+                model_loading.then(||worker_started.elapsed()),
+                finish_started.map(|t:Instant|t.elapsed()),
+            ){
+                ready=false;
+                model_loading=false;
+                silence_finish=None;
+                cancel_session(&mut machine,&mut session,&mut capture,&worker_sender,Some(&mut window),&voice_settings,"识别线程退出或超时");
+                drop(capture.take());
+                let _=worker_sender.send(WorkerCommand::Shutdown);
+                // Bound leaked native resources. A stuck call cannot safely
+                // be killed inside Rust. Do not spawn an unlimited chain.
+                if retired.as_ref().is_some_and(|h|!h.is_finished()) ||
+                   last_restart.is_some_and(|t:Instant|t.elapsed()<Duration::from_secs(5)){
+                    worker_rx=mpsc::channel().1;
+                    window.set_status("识别不可用，请重新启动",false);
+                    window.notify("识别恢复失败","请重新启动应用。");
+                }else{
+                    window.notify("识别异常","已取消本次录音，正在重新加载模型。");
+                    window.set_status("正在重新加载本地 X-ASR",false);
+                    let (tx,rx)=mpsc::channel();
+                    worker_rx=rx;
+                    let (sender,handle)=spawn_recognizer(server_model_dir.clone(),settings_path.clone(),tx);
+                    retired=Some(std::mem::replace(&mut worker_thread,handle));
+                    worker_sender=sender;
+                    worker_started=Instant::now();
+                    last_restart=Some(worker_started);
+                    model_loading=true;
+                }
+            }
+
             // gate63: corr_session_counter and pending_fixture_apply are
             // owned outside this per-round iteration (see declaration by
             // `session` above) so fixture registrations survive across
@@ -1188,6 +1227,7 @@ pub(crate) mod app {
                             match request_finish(&mut machine, &worker_sender, session_id) {
                                 Ok(()) => {
                                     if let Some(live) = session.as_mut() {
+                                        finish_started=Some(Instant::now());
                                         live.finalizing = true;
                                         live.recording_indicator = None;
                                         if live.template {
@@ -1245,9 +1285,11 @@ pub(crate) mod app {
         drop(capture);
         let _ = worker_sender.send(WorkerCommand::Shutdown);
         drop(window);
-        worker_thread
-            .join()
-            .map_err(|_| "ASR thread stopped unexpectedly".to_string())?;
+        let deadline=Instant::now()+Duration::from_secs(2);
+        while !worker_thread.is_finished() && Instant::now()<deadline{
+            thread::sleep(Duration::from_millis(10));
+        }
+        if worker_thread.is_finished(){let _=worker_thread.join();}
         if let Some(error) = loop_error {
             return Err(error);
         }
@@ -2184,6 +2226,36 @@ pub(crate) mod app {
         win32::send_unicode_backspaces_then(remove, &text)?;
         live.written = normalized;
         Ok(())
+    }
+
+    fn worker_failed(exited:bool,loading:Option<Duration>,finishing:Option<Duration>)->bool{
+        exited || loading.is_some_and(|d|d>=Duration::from_secs(60))
+            || finishing.is_some_and(|d|d>=Duration::from_secs(10))
+    }
+
+    #[test]
+    fn panic_or_stalled_finish_retires_queue_and_allows_next_session(){
+        let worker=thread::spawn(||panic!("injected worker failure"));
+        while !worker.is_finished(){thread::yield_now();}
+        assert!(worker_failed(worker.is_finished(),None,None));
+        assert!(worker.join().is_err());
+        assert!(worker_failed(false,Some(Duration::from_secs(60)),None));
+        assert!(!worker_failed(false,None,Some(Duration::from_millis(9999))));
+        let (old_tx,old_rx)=mpsc::channel();
+        let (resume,blocked)=mpsc::channel();
+        let stuck=thread::spawn(move||{
+            blocked.recv().unwrap();
+            old_tx.send(UiEvent::Worker(WorkerEvent::Ready)).is_err()
+        });
+        let mut machine=HoldHotkeyMachine::new();
+        machine.handle(HotkeyEvent::TriggerDown);
+        machine.handle(HotkeyEvent::TriggerUp);
+        assert!(worker_failed(stuck.is_finished(),None,Some(Duration::from_secs(10))));
+        machine.handle(HotkeyEvent::Cancel);
+        drop(old_rx);
+        resume.send(()).unwrap();
+        assert!(stuck.join().unwrap());
+        assert!(matches!(machine.handle(HotkeyEvent::TriggerDown),Some(HotkeyAction::Start{session_id:2})));
     }
 
     fn spawn_recognizer(
