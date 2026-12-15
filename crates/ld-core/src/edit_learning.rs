@@ -1049,8 +1049,8 @@ impl RuntimeProfile {
                     req.source,
                     "undo",
                     true,
-                    req.final_text,
-                    req.edited_text,
+                    &wrong,
+                    &right,
                 )
                 .map_err(|error| error.to_string())?;
             if removed {
@@ -1104,8 +1104,8 @@ impl RuntimeProfile {
             req.app_id,
             req.source,
             "",
-            req.final_text,
-            req.edited_text,
+            &wrong,
+            &right,
         )
         .map_err(|error| error)?;
         outcome.learned = Some((wrong.clone(), right.clone()));
@@ -1121,8 +1121,8 @@ impl RuntimeProfile {
                     req.utterance_id,
                     req.app_id,
                     req.source,
-                    req.final_text,
-                    req.edited_text,
+                    &wrong,
+                    &right,
                 )
                 .map_err(|error| error.to_string())?;
             if count >= 2 {
@@ -1132,8 +1132,8 @@ impl RuntimeProfile {
                     req.app_id,
                     req.source,
                     "",
-                    req.final_text,
-                    req.edited_text,
+                    &wrong,
+                    &right,
                 )
                 .map_err(|error| error)?;
                 outcome.promoted = Some((wrong, right));

@@ -437,6 +437,7 @@ pub struct RuntimeSettings {
     /// "off" | "arabic" | "math".
     pub number_style: String,
     pub final_punctuation: bool,
+    pub remove_fillers: bool,
     pub context_hotwords: bool,
     pub context_terms: Vec<String>,
     pub hotwords: Vec<String>,
@@ -454,6 +455,7 @@ impl Default for RuntimeSettings {
             literal_replacements: BTreeMap::new(),
             number_style: "math".to_string(),
             final_punctuation: true,
+            remove_fillers: false,
             context_hotwords: false,
             context_terms: Vec::new(),
             hotwords: Vec::new(),
@@ -917,10 +919,35 @@ impl RuntimeProfile {
             );
         }
         text = crate::literal_rules::spoken_separators(&text);
+        // Only remove isolated, punctuation-delimited utterance fillers.
+        // "那个文件" and "就是说服他" remain ordinary speech.
+        if is_final && self.settings.remove_fillers {
+            text = remove_isolated_fillers(&text);
+        }
         if self.settings.final_punctuation {
             text = normalize_cjk_punctuation(&text, is_final);
         }
         text
+    }
+}
+
+fn remove_isolated_fillers(text: &str) -> String {
+    let mut result = String::new();
+    for part in text.split_inclusive(['，', ',']) {
+        if part.ends_with(['，', ','])
+            && matches!(
+                part.trim_end_matches(['，', ',']).trim(),
+                "呃" | "嗯" | "那个" | "就是说"
+            )
+        {
+            continue;
+        }
+        result.push_str(part);
+    }
+    if result.trim().is_empty() {
+        text.into()
+    } else {
+        result
     }
 }
 
@@ -974,6 +1001,7 @@ fn last_index(haystack: &[char], needle: &str) -> usize {
 #[derive(Debug, Default, Clone)]
 pub struct RollingContext {
     items: Vec<String>,
+    timestamps: Vec<std::time::Instant>,
 }
 
 impl RollingContext {
@@ -988,16 +1016,23 @@ impl RollingContext {
             return;
         }
         self.items.push(formatted.to_string());
+        self.timestamps.push(std::time::Instant::now());
         if self.items.len() > 5 {
             self.items.remove(0);
+            self.timestamps.remove(0);
         }
     }
 
     pub fn as_slice(&self) -> &[String] {
-        &self.items
+        let now = std::time::Instant::now();
+        let first = self.timestamps.partition_point(|t| {
+            now.saturating_duration_since(*t) >= std::time::Duration::from_secs(300)
+        });
+        &self.items[first..]
     }
 
     pub fn clear(&mut self) {
+        self.timestamps.clear();
         self.items.clear();
     }
 }
@@ -1455,6 +1490,26 @@ mod tests {
             normalize_cjk_punctuation("hello 世界", true),
             "hello 世界。"
         );
+    }
+
+    #[test]
+    fn context_expires_per_sentence_and_filler_cleanup_is_conservative() {
+        let mut ctx = RollingContext::new();
+        ctx.push_final("old");
+        ctx.timestamps[0] -= std::time::Duration::from_secs(301);
+        ctx.push_final("new");
+        assert_eq!(ctx.as_slice(), ["new"]);
+        ctx.clear();
+        assert!(ctx.as_slice().is_empty());
+        assert_eq!(
+            remove_isolated_fillers("呃，打开，那个，文件"),
+            "打开，文件"
+        );
+        assert_eq!(
+            remove_isolated_fillers("那个文件，就是说服他"),
+            "那个文件，就是说服他"
+        );
+        assert_eq!(remove_isolated_fillers("呃，"), "呃，");
     }
 
     #[test]

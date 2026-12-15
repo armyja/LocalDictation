@@ -49,6 +49,7 @@ fn settings_from(value: &Value) -> RuntimeSettings {
             .collect(),
         letter_hotwords: value["letter_hotwords"].as_bool().unwrap(),
         learning_enabled: value["learning_enabled"].as_bool().unwrap(),
+        remove_fillers:false,
         hotword_score: value["hotword_score"].as_f64().unwrap(),
     }
 }

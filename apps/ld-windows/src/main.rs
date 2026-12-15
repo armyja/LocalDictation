@@ -231,6 +231,7 @@ pub(crate) mod app {
     /// `ld_core::edit_watch::watch_action`.
     type WatchRead = Receiver<(String, Option<Vec<u16>>)>;
     fn check_edit_watch(
+        settings_path: &Path,
         watch: &mut Option<EditWatchRecord>,
         profile: &RuntimeProfile,
         pending: &mut Option<WatchRead>,
@@ -297,7 +298,13 @@ pub(crate) mod app {
         let final_text = String::from_utf16_lossy(&record.final_text);
         let edited_text =
             String::from_utf16_lossy(&observed.unwrap_or_else(|| record.final_text.clone()));
-        if !profile.learning_enabled() {
+        if !profile.learning_enabled()
+            || !ld_core::settings_write::read_learning_enabled(settings_path).unwrap_or(false)
+            || profile
+                .db()
+                .is_app_history_disabled(&record.app_id)
+                .unwrap_or(true)
+        {
             note("diag edit watch learn skipped: learning disabled");
             return;
         }
@@ -310,15 +317,77 @@ pub(crate) mod app {
             source: "windows-edit-watch",
         };
         match profile.learn_from_post_voice_edit(&request) {
-            Ok(outcome) => note(&format!(
-                "diag edit watch learn: db_changed={} undone={} learned={} promoted={}",
-                outcome.db_changed,
-                outcome.undone.is_some(),
-                outcome.learned.is_some(),
-                outcome.promoted.is_some(),
-            )),
+            Ok(outcome) => {
+                if ld_core::settings_write::read_boolean_setting(
+                    settings_path,
+                    "save_eval_cases",
+                    false,
+                )
+                .unwrap_or(false)
+                {
+                    if let Err(e) = append_eval_case(settings_path, &outcome) {
+                        note_error(&format!("diag eval case write failed: {e}"));
+                    }
+                }
+                note(&format!(
+                    "diag edit watch learn: db_changed={} undone={} learned={} promoted={}",
+                    outcome.db_changed,
+                    outcome.undone.is_some(),
+                    outcome.learned.is_some(),
+                    outcome.promoted.is_some(),
+                ));
+            }
             Err(error) => note_error(&format!("diag edit watch learn error: {error}")),
         }
+    }
+
+    // Local opt-in word pairs only. Exclude digits, addresses, paths,
+    // sentences and application/window identity.
+    fn append_eval_case(
+        settings: &Path,
+        outcome: &ld_core::edit_learning::LearnOutcome,
+    ) -> std::io::Result<()> {
+        use std::io::Write;
+        let (kind, wrong, right) = if let Some((wrong, _)) = &outcome.undone {
+            ("auto_undo", wrong, wrong)
+        } else if let Some((wrong, right)) = &outcome.learned {
+            ("post_voice_edit", wrong, right)
+        } else {
+            return Ok(());
+        };
+        if [wrong, right].iter().any(|word| {
+            !(2..=24).contains(&word.chars().count()) || !word.chars().all(char::is_alphabetic)
+        }) {
+            return Ok(());
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(settings.with_file_name("eval_cases.jsonl"))?;
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({"kind":kind,"raw_text":wrong,"edited_text":right})
+        )
+    }
+
+    #[test]
+    fn eval_records_only_safe_word_pairs() {
+        let dir = std::env::temp_dir().join(ld_core::utterance_store::next_uuid_hex());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let mut outcome = ld_core::edit_learning::LearnOutcome::default();
+        outcome.learned = Some(("secret-123".into(), "other".into()));
+        append_eval_case(&path, &outcome).unwrap();
+        assert!(!dir.join("eval_cases.jsonl").exists());
+        outcome.learned = Some(("瑞迪斯".into(), "Redis".into()));
+        append_eval_case(&path, &outcome).unwrap();
+        let text = std::fs::read_to_string(dir.join("eval_cases.jsonl")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["edited_text"],
+            "Redis"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[derive(Default)]
@@ -2544,7 +2613,12 @@ pub(crate) mod app {
                 };
                 let command = match command {
                     Err(RecvTimeoutError::Timeout) => {
-                        check_edit_watch(&mut edit_watch, &profile, &mut pending_read);
+                        check_edit_watch(
+                            settings_path,
+                            &mut edit_watch,
+                            &profile,
+                            &mut pending_read,
+                        );
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => Err(mpsc::RecvError),

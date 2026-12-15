@@ -634,6 +634,9 @@ impl LexiconDb {
                 ],
             )?;
         }
+        if event_type == "edit_observe" {
+            return observation_count(&database, wrong_span, right_span);
+        }
         let (count, choices): (i64, i64) = database.query_row(
             "SELECT COUNT(DISTINCT asr_provider), COUNT(DISTINCT right_span)
              FROM correction_events
@@ -1255,9 +1258,75 @@ impl LexiconDb {
         }))
     }
 
+    /// A cursor belongs to one source database and one recipient. Only
+    /// word-level rule events travel, never whole utterances or audio.
+    pub fn export_rule_delta(&self, after: i64, limit: usize) -> Result<Value, StoreError> {
+        if after < 0 || !(1..=512).contains(&limit) || !self.exists() {
+            return Err(StoreError(
+                "需要已有词库、非负游标和 1 到 512 条的分页大小".into(),
+            ));
+        }
+        let database = self.connect(false)?;
+        let mut query = database.prepare(
+            "SELECT id,event_type,wrong_span,right_span,created_at,asr_provider,app_id,source
+             FROM correction_events e WHERE id>? AND event_type IN
+             ('edit_observe','confirm','undo','forget','demote','remove_alias')
+             AND wrong_span<>'' AND right_span<>'' AND NOT EXISTS
+             (SELECT 1 FROM ignored_apps i WHERE i.app_id=e.app_id)
+             ORDER BY id LIMIT ?",
+        )?;
+        let mut rows = query.query(params![after, limit as i64])?;
+        let mut events = Vec::new();
+        let mut next = after;
+        while let Some(row) = rows.next()? {
+            next = row.get::<_, i64>(0)?;
+            events.push(json!({"event_type":row.get::<_,String>(1)?,
+                "wrong_span":row.get::<_,String>(2)?, "right_span":row.get::<_,String>(3)?,
+                "created_at":row.get::<_,i64>(4)?, "asr_provider":row.get::<_,String>(5)?,
+                "app_id":row.get::<_,String>(6)?, "source":row.get::<_,String>(7)?}));
+        }
+        Ok(json!({"format":"ld-rule-events-v1","after":after,"next":next,"events":events}))
+    }
+
+    /// A delta must never be used as a replacement snapshot.
+    pub fn merge_rule_delta(&self, delta: &Value) -> Result<(), StoreError> {
+        let events = delta["events"]
+            .as_array()
+            .filter(|rows| rows.len() <= 512 && delta["format"] == "ld-rule-events-v1")
+            .ok_or_else(|| StoreError("无效的增量文件".into()))?;
+        let mut normalized = Vec::with_capacity(events.len());
+        for event in events {
+            if !matches!(
+                event["event_type"].as_str(),
+                Some("edit_observe" | "confirm" | "undo" | "forget" | "demote" | "remove_alias")
+            ) || event["created_at"].as_i64().unwrap_or(0) <= 0
+                || ["wrong_span", "right_span"].iter().any(|k| {
+                    event[*k]
+                        .as_str()
+                        .is_none_or(|s| s.is_empty() || s.len() > 4096)
+                })
+                || ["asr_provider", "app_id", "source"]
+                    .iter()
+                    .any(|k| event[*k].as_str().is_none_or(|s| s.len() > 1024))
+            {
+                return Err(StoreError("无效的词级事件".into()));
+            }
+            normalized.push(json!({"event_type":event["event_type"],"wrong_span":event["wrong_span"],
+                "right_span":event["right_span"],"original":event["wrong_span"],"revised":event["right_span"],
+                "created_at":event["created_at"],"asr_provider":event["asr_provider"],
+                "app_id":event["app_id"],"source":event["source"]}));
+        }
+        self.import_inner(
+            &json!({"correction_events":normalized,"personal_entries":[]}),
+            false,
+            true,
+            true,
+        )
+    }
+
     /// `import_bundle`.
     pub fn import_bundle(&self, bundle: &Value, replace: bool) -> Result<(), StoreError> {
-        self.import_inner(bundle, replace, false)
+        self.import_inner(bundle, replace, false, false)
     }
 
     /// Windows portable import also restores standalone vocabulary. Retain the
@@ -1269,7 +1338,7 @@ impl LexiconDb {
         {
             return Err(StoreError("需要完整的 v3 词库备份".into()));
         }
-        self.import_inner(bundle, replace, true)
+        self.import_inner(bundle, replace, true, false)
     }
 
     fn import_inner(
@@ -1277,6 +1346,7 @@ impl LexiconDb {
         bundle: &Value,
         replace: bool,
         portable: bool,
+        delta: bool,
     ) -> Result<(), StoreError> {
         if !bundle.is_object() {
             return Err(StoreError("Bundle must be a JSON object".to_string()));
@@ -1293,6 +1363,11 @@ impl LexiconDb {
             database.execute("DELETE FROM candidate_suppression", params![])?;
         }
         let now = time_ns();
+        let mut confirmed = std::collections::BTreeSet::new();
+        let mut observations = std::collections::BTreeSet::new();
+        if portable {
+            database.execute_batch("CREATE INDEX IF NOT EXISTS idx_ld_event_pair ON correction_events(event_type,wrong_span,right_span,created_at)")?;
+        }
         if let Some(ignored) = bundle.get("ignored_apps").and_then(Value::as_array) {
             for app_id in ignored {
                 if let Some(app_id) = app_id.as_str() {
@@ -1312,6 +1387,40 @@ impl LexiconDb {
                     Some(event) => event,
                     None => continue,
                 };
+                if portable {
+                    let kind = py_str(event.get("event_type"), "confirm");
+                    let wrong = py_str(event.get("wrong_span"), "");
+                    let right = py_str(event.get("right_span"), "");
+                    let app = py_str(event.get("app_id"), "");
+                    if is_app_ignored(&database, &app)? {
+                        continue;
+                    }
+                    let stamp = py_int(event.get("created_at"));
+                    let key = py_str(event.get("asr_provider"), "");
+                    if stamp <= 0 {
+                        return Err(StoreError("事件缺少时间戳".into()));
+                    }
+                    // IDs are local SQLite rowids. Use the originating event
+                    // fields, which survive forwarding through a third peer.
+                    let seen:bool=database.query_row("SELECT EXISTS(SELECT 1 FROM correction_events
+                        WHERE event_type=? AND wrong_span=? AND right_span=? AND created_at=? AND asr_provider=? AND app_id=? AND source=?
+                        AND (event_type IN ('edit_observe','confirm','undo','forget','demote','remove_alias')
+                          OR (original=? AND revised=? AND audio_ms=? AND decode_ms=?)))",
+                        params![kind,wrong,right,stamp,key,app,py_str(event.get("source"),"import"),
+                            py_str(event.get("original"),""),py_str(event.get("revised"),""),
+                            py_int(event.get("audio_ms")),py_int(event.get("decode_ms"))],|r|r.get(0))?;
+                    if seen {
+                        continue;
+                    }
+                    if delta && kind == "confirm" {
+                        confirmed.insert((stamp, wrong.clone(), right.clone()));
+                    }
+                    if kind == "edit_observe"
+                        && crate::edit_learning::is_safe_auto_promote_pair(&wrong, &right)
+                    {
+                        observations.insert((wrong, right));
+                    }
+                }
                 database.execute(
                     "INSERT INTO correction_events (
                         event_type, original, revised, wrong_span, right_span,
@@ -1453,6 +1562,77 @@ impl LexiconDb {
                             last_ignored_at = MAX(candidate_suppression.last_ignored_at, excluded.last_ignored_at)",
                         params![term, count, ts],
                     )?;
+                }
+            }
+        }
+        if portable && !replace {
+            for (stamp, wrong, right) in confirmed {
+                // Equal timestamps use a deterministic tie-break. The veto
+                // below wins a tie with a confirmation on either device.
+                let changed = database.execute(
+                    "INSERT INTO corrections VALUES(?,?,?)
+                     ON CONFLICT(original) DO UPDATE SET replacement=excluded.replacement,
+                     confirmed_at=excluded.confirmed_at WHERE excluded.confirmed_at>confirmed_at OR
+                     (excluded.confirmed_at=confirmed_at AND excluded.replacement>replacement)",
+                    params![wrong, right, stamp],
+                )?;
+                if changed > 0
+                    && !database.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM personal_entries
+                        WHERE term=? AND disabled<>0)",
+                        [&right],
+                        |row| row.get::<_, bool>(0),
+                    )?
+                {
+                    upsert_entry(&database, &right, &wrong, "sync", "", Some(stamp))?;
+                }
+            }
+            // A local or incoming undo vetoes replay of an old snapshot.
+            database.execute("DELETE FROM corrections WHERE EXISTS(
+                SELECT 1 FROM correction_events e WHERE e.event_type IN ('undo','forget','demote')
+                AND e.wrong_span=corrections.original AND e.right_span=corrections.replacement
+                AND NOT EXISTS (SELECT 1 FROM correction_events c WHERE c.event_type='confirm'
+                AND c.wrong_span=e.wrong_span AND c.right_span=e.right_span AND c.created_at>e.created_at))",[])?;
+            let mut removed=database.prepare("SELECT DISTINCT wrong_span,right_span FROM correction_events e
+                WHERE event_type IN ('undo','remove_alias') AND NOT EXISTS(
+                SELECT 1 FROM correction_events c WHERE c.event_type IN ('confirm','hotword')
+                AND c.wrong_span=e.wrong_span AND c.right_span=e.right_span AND c.created_at>e.created_at)")?;
+            let removed = removed
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (alias, term) in removed {
+                drop_alias(&database, &term, &alias)?;
+            }
+            for (wrong, right) in observations {
+                if observation_count(&database, &wrong, &right)? >= 2 {
+                    let reading = crate::phonetic::han_pinyin(&wrong);
+                    let mut query=database.prepare("SELECT DISTINCT wrong_span FROM correction_events WHERE event_type='edit_observe' AND right_span=?")?;
+                    let variants = query
+                        .query_map([&right], |row| row.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for wrong in variants {
+                        if !crate::edit_learning::is_safe_auto_promote_pair(&wrong, &right)
+                            || crate::phonetic::han_pinyin(&wrong) != reading
+                        {
+                            continue;
+                        }
+                        let inserted = database.execute(
+                            "INSERT OR IGNORE INTO corrections VALUES (?,?,?)",
+                            params![wrong, right, now],
+                        )?;
+                        if inserted > 0 {
+                            upsert_entry(
+                                &database,
+                                &right,
+                                &wrong,
+                                "merged-observations",
+                                "",
+                                Some(now),
+                            )?;
+                        }
+                    }
                 }
             }
         }
@@ -1858,7 +2038,37 @@ fn has_table(database: &Connection, name: &str) -> Result<bool, StoreError> {
     Ok(found.is_some())
 }
 
-/// `lexicon._ensure_schema` (verbatim DDL, SCHEMA_VERSION = 3).
+/// Count distinct utterances, grouping only complete, identical readings.
+/// A conflicting target or a rejected spelling cannot lend support.
+fn observation_count(db: &Connection, wrong: &str, right: &str) -> Result<i64, StoreError> {
+    let reading = crate::phonetic::han_pinyin(wrong);
+    let can_group = reading.len() >= 2
+        && reading.len() == wrong.chars().count()
+        && wrong
+            .chars()
+            .all(|c| crate::phonetic::table_reading(c).is_some());
+    let mut query=db.prepare("SELECT wrong_span,right_span,asr_provider,event_type FROM correction_events
+        WHERE event_type IN ('edit_observe','undo','forget','demote') AND length(wrong_span)=length(?)")?;
+    let mut rows = query.query([wrong])?;
+    let mut keys = std::collections::BTreeSet::<String>::new();
+    while let Some(row) = rows.next()? {
+        let variant: String = row.get(0)?;
+        if variant != wrong && (!can_group || crate::phonetic::han_pinyin(&variant) != reading) {
+            continue;
+        }
+        let target: String = row.get(1)?;
+        let kind: String = row.get(3)?;
+        if kind != "edit_observe" || target != right {
+            return Ok(0);
+        }
+        let key: String = row.get(2)?;
+        if !key.is_empty() {
+            keys.insert(key);
+        }
+    }
+    Ok(keys.len() as i64)
+}
+
 fn configure_connection(db: &Connection, write: bool) -> Result<(), StoreError> {
     db.busy_timeout(std::time::Duration::from_secs(3))?;
     if write {
@@ -2308,6 +2518,131 @@ mod tests {
         let stats = db.personal_stats().unwrap();
         assert!(stats.event_counts.values().sum::<i64>() >= 4);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn delta_pages_converge_on_undo_without_forwarding_full_text() {
+        let (a, ap) = temp_db("delta-a");
+        let (b, bp) = temp_db("delta-b");
+        a.confirm(
+            "声卡",
+            "声卡A",
+            "",
+            "manual",
+            "",
+            "private sentence",
+            "private revision",
+        )
+        .unwrap();
+        a.confirm("星球", "星球X", "", "manual", "", "", "")
+            .unwrap();
+        let first = a.export_rule_delta(0, 1).unwrap();
+        assert!(!first.to_string().contains("private"));
+        let cursor = first["next"].as_i64().unwrap();
+        let second = a.export_rule_delta(cursor, 1).unwrap();
+        assert!(a
+            .export_rule_delta(second["next"].as_i64().unwrap(), 1)
+            .unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(b.import_portable(&first, true).is_err());
+        b.merge_rule_delta(&second).unwrap();
+        b.merge_rule_delta(&first).unwrap();
+        b.merge_rule_delta(&first).unwrap();
+        assert_eq!(b.load_corrections().unwrap().len(), 2);
+        assert_eq!(b.list_events(99).unwrap().len(), 2);
+        b.forget("声卡", Some("声卡A"), "", "manual", "undo", true, "", "")
+            .unwrap();
+        let back = b.export_rule_delta(0, 512).unwrap();
+        a.merge_rule_delta(&back).unwrap();
+        let events = a.list_events(99).unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events.iter().filter(|e| e.event_type == "confirm").count(),
+            2
+        );
+        assert_eq!(events.iter().filter(|e| e.event_type == "undo").count(), 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.event_type == "remove_alias")
+                .count(),
+            1
+        );
+        assert_eq!(a.load_corrections().unwrap(), b.load_corrections().unwrap());
+        let (c, cp) = temp_db("delta-c");
+        let undo = b.export_rule_delta(2, 1).unwrap();
+        c.merge_rule_delta(&undo).unwrap();
+        c.merge_rule_delta(&first).unwrap();
+        assert!(c.load_corrections().unwrap().is_empty());
+        assert!(a.export_rule_delta(-1, 1).is_err());
+        let mut invalid = first.clone();
+        invalid["events"][0]["event_type"] = json!("delete_all");
+        assert!(a.merge_rule_delta(&invalid).is_err());
+        for path in [ap, bp, cp] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn two_devices_merge_variant_observations_once_and_preserve_undo() {
+        let (a, ap) = temp_db("sync-a");
+        let (b, bp) = temp_db("sync-b");
+        let target = "健客模式";
+        assert_eq!(
+            a.observe_edit_pair("剑客模式", target, "u1", "", "edit-watch", "", "")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            b.observe_edit_pair("见客模式", target, "u2", "", "edit-watch", "", "")
+                .unwrap(),
+            1
+        );
+        let incoming = b.export_bundle().unwrap();
+        a.import_portable(&incoming, false).unwrap();
+        a.import_portable(&incoming, false).unwrap();
+        assert_eq!(a.list_events(99).unwrap().len(), 2);
+        assert!(a
+            .load_corrections()
+            .unwrap()
+            .contains(&("见客模式".into(), target.into())));
+        assert!(a
+            .load_corrections()
+            .unwrap()
+            .contains(&("剑客模式".into(), target.into())));
+        assert_eq!(
+            a.observe_edit_pair("剑客模式", target, "u2", "", "edit-watch", "", "")
+                .unwrap(),
+            2
+        );
+        a.confirm("心底", "Cindy", "", "manual", "", "", "")
+            .unwrap();
+        let old = a.export_bundle().unwrap();
+        b.import_portable(&old, false).unwrap();
+        b.forget("心底", Some("Cindy"), "", "manual", "undo", true, "", "")
+            .unwrap();
+        let undo = b.export_bundle().unwrap();
+        a.import_portable(&undo, false).unwrap();
+        a.import_portable(&old, false).unwrap();
+        assert!(!a
+            .load_corrections()
+            .unwrap()
+            .iter()
+            .any(|(s, _)| s == "心底"));
+        assert!(!a
+            .list_entries()
+            .unwrap()
+            .iter()
+            .any(|e| e.term == "Cindy" && e.aliases.iter().any(|a| a == "心底")));
+        assert_eq!(
+            a.observe_edit_pair("见客模式", "其他目标", "u3", "", "edit-watch", "", "")
+                .unwrap(),
+            0
+        );
+        let _ = std::fs::remove_file(ap);
+        let _ = std::fs::remove_file(bp);
     }
 
     #[test]

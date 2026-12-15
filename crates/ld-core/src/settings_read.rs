@@ -108,6 +108,7 @@ pub fn read_runtime_settings(
         "join_spaced_uppercase",
         settings.join_spaced_uppercase,
     )?;
+    settings.remove_fillers = toml_bool(&document, "remove_fillers", false)?;
     settings.number_style = toml_string(&document, "number_style", &settings.number_style)?;
     settings.final_punctuation =
         toml_bool(&document, "final_punctuation", settings.final_punctuation)?;

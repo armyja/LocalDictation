@@ -245,8 +245,134 @@ fn emit_replay_event(
     }
 }
 
+/// Compare two local text profiles on the same reviewed cases. No network,
+/// model inference or output of user text is involved.
+fn eval_cases(path: &Path, before: &Path, after: &Path) -> Result<Value, String> {
+    use std::io::BufRead;
+    let old = ld_core::settings_read::load_runtime_profile(before)?;
+    let new = ld_core::settings_read::load_runtime_profile(after)?;
+    let mut samples = [Vec::new(), Vec::new()];
+    let (mut fixed, mut regressed, mut negative, mut false_replacements, mut top5) =
+        (0, 0, 0, 0, 0);
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    for (i, line) in io::BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let case: Value =
+            serde_json::from_str(&line).map_err(|e| format!("case {}: {e}", i + 1))?;
+        let raw = case["raw_text"].as_str().ok_or("missing raw_text")?;
+        let expected = case["edited_text"].as_str().ok_or("missing edited_text")?;
+        let mut correct = [false; 2];
+        for (idx, profile) in [&old, &new].into_iter().enumerate() {
+            let start = Instant::now();
+            let (output, _) = ld_core::finalize_text(profile, raw, true, None, None, &[], "");
+            samples[idx].push(start.elapsed().as_micros() as u64);
+            correct[idx] = output.trim_end_matches('。') == expected.trim_end_matches('。');
+        }
+        if !correct[0] && correct[1] {
+            fixed += 1;
+        }
+        if correct[0] && !correct[1] {
+            regressed += 1;
+        }
+        if raw == expected {
+            negative += 1;
+            if !correct[1] {
+                false_replacements += 1;
+            }
+        } else if new
+            .suggestions(raw, "", 0)
+            .iter()
+            .take(5)
+            .any(|t| t == expected)
+        {
+            top5 += 1;
+        }
+    }
+    let n = samples[0].len();
+    if n == 0 {
+        return Err("no cases".into());
+    }
+    let [before_us, after_us] = samples.map(|mut v| {
+        v.sort_unstable();
+        v[(n * 95).div_ceil(100) - 1]
+    });
+    Ok(
+        json!({"cases":n,"fixed":fixed,"regressed":regressed,"negatives":negative,
+        "false_replacements":false_replacements,"candidate_top5":top5,
+        "p95_before_us":before_us,"p95_after_us":after_us,"p95_delta_us":after_us as i64-before_us as i64}),
+    )
+}
+
+#[test]
+fn eval_compares_two_profiles_without_echoing_words() {
+    let root = std::env::temp_dir().join(ld_core::utterance_store::next_uuid_hex());
+    fs::create_dir(&root).unwrap();
+    let cases = root.join("eval.jsonl");
+    let old = root.join("old.toml");
+    let new = root.join("new.toml");
+    fs::write(&old, "").unwrap();
+    fs::write(&new, "[corrections]\n\"瑞迪斯\"=\"Redis\"\n").unwrap();
+    fs::write(&cases,"{\"raw_text\":\"瑞迪斯\",\"edited_text\":\"Redis\"}\n{\"raw_text\":\"心底\",\"edited_text\":\"心底\"}\n").unwrap();
+    let report = eval_cases(&cases, &old, &new).unwrap();
+    assert_eq!(report["fixed"], 1);
+    assert_eq!(report["false_replacements"], 0);
+    assert!(!report.to_string().contains("Redis"));
+    fs::remove_dir_all(&root).unwrap();
+}
+
 fn run() -> Result<u8, String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    match argv.first().map(String::as_str) {
+        Some("--export-rule-delta") => {
+            if argv.len() != 4 {
+                return Err(
+                    "usage: ld-replay --export-rule-delta lexicon.db after new-file.json".into(),
+                );
+            }
+            let after = argv[2].parse::<i64>().map_err(|_| "invalid cursor")?;
+            let page = ld_core::LexiconDb::new(&argv[1])
+                .export_rule_delta(after, 512)
+                .map_err(|e| e.to_string())?;
+            let mut file = File::create_new(&argv[3]).map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut file, &page).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                json!({"next":page["next"],"count":page["events"].as_array().unwrap().len()})
+            );
+            return Ok(0);
+        }
+        Some("--merge-rule-delta") => {
+            if argv.len() != 3 {
+                return Err("usage: ld-replay --merge-rule-delta lexicon.db file.json".into());
+            }
+            let file = File::open(&argv[2]).map_err(|e| e.to_string())?;
+            if file.metadata().map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
+                return Err("delta exceeds 16 MiB".into());
+            }
+            let page: Value = serde_json::from_reader(file).map_err(|e| e.to_string())?;
+            ld_core::LexiconDb::new(&argv[1])
+                .merge_rule_delta(&page)
+                .map_err(|e| e.to_string())?;
+            return Ok(0);
+        }
+        _ => {}
+    }
+    if argv.first().is_some_and(|v| v == "--eval-cases") {
+        if argv.len() != 4 {
+            return Err("usage: ld-replay --eval-cases cases.jsonl before.toml after.toml".into());
+        }
+        let report = eval_cases(
+            Path::new(&argv[1]),
+            Path::new(&argv[2]),
+            Path::new(&argv[3]),
+        )?;
+        println!("{report}");
+        return Ok(u8::from(report["regressed"].as_u64().unwrap_or(1) > 0));
+    }
     let args = parse_args(&argv)?;
 
     // LineWriter (not BufWriter) so a broken pipe or full disk surfaces as

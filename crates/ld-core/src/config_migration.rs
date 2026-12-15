@@ -49,6 +49,10 @@ hotkey = "MOUSE5"
 recording_indicator = true
 server_enabled = false
 server_port = 8766
+# 仅在定稿时去掉独立成句、带逗号的填充词。
+remove_fillers = false
+# 仅保存本地词对用于离线回放。词对仍可能包含个人名称。
+save_eval_cases = false
 # 录音提示图标的不透明度，范围 0.30–1.00；默认 0.70（即 30% 透明）。
 recording_indicator_opacity = 0.70
 # hold：按住说话、松开结束；toggle：按一下开始、再按一下结束。
