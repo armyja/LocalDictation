@@ -418,6 +418,7 @@ pub(crate) mod app {
         if let Some(seconds) = options.smoke_audio_seconds {
             return capture_smoke(seconds);
         }
+        let _resident=ld_windows::control_ipc::ResidentGuard::acquire()?;
         let model_dir = resolve_model_dir(options.model_dir)?;
         run_live(model_dir)
     }
@@ -428,6 +429,10 @@ pub(crate) mod app {
         let mut smoke_audio_seconds = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--wait-for-exit"=>{
+                    let pid=args.next().and_then(|s|s.parse::<u32>().ok()).ok_or("missing restart pid")?;
+                    ld_windows::control_ipc::wait_for_exit(pid)?;
+                }
                 "--model-dir" => {
                     model_dir = Some(PathBuf::from(
                         args.next().ok_or("--model-dir requires a path")?,
@@ -552,11 +557,13 @@ pub(crate) mod app {
             let instances_dir = ld_windows::control::instances_dir_from(
                 settings_path.parent().unwrap_or(std::path::Path::new(".")),
             );
+            ld_windows::control_ipc::prune_stale(&instances_dir);
             let lock =
                 ld_windows::control::InstanceLock::acquire(&instances_dir, std::process::id())
                     .map_err(|error| format!("无法写入实例锁文件：{error}"))?;
-            let _server =
+            let (_server,ready) =
                 ld_windows::control_ipc::spawn_control_server(Arc::clone(&control_senders));
+            ready.recv_timeout(Duration::from_secs(2)).map_err(|_|"控制管道不可用，已有实例在运行或权限不足")?;
             lock
         };
         #[cfg(not(debug_assertions))]
@@ -728,7 +735,7 @@ pub(crate) mod app {
                             &voice_settings,
                             "",
                         );
-                        match win32::run_as_administrator() {
+                        match win32::run_as_administrator(&server_model_dir) {
                             Ok(()) => {
                                 quit = true;
                                 window.quit_message_loop();

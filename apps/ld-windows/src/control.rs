@@ -242,7 +242,11 @@ impl InstanceLock {
     pub fn acquire(instances_dir: &Path, pid: u32) -> std::io::Result<Self> {
         std::fs::create_dir_all(instances_dir)?;
         let path = instances_dir.join(format!("{pid}.lock"));
-        std::fs::write(&path, format!("{pid}\n"))?;
+        #[cfg(windows)]
+        let start = crate::control_ipc::creation_time(pid).unwrap_or_default();
+        #[cfg(not(windows))]
+        let start = 0;
+        std::fs::write(&path, format!("{pid} {start}\n"))?;
         Ok(Self { path })
     }
 

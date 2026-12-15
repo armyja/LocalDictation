@@ -56,17 +56,111 @@ fn wide(text: &str) -> Vec<u16> {
         .collect()
 }
 
-/// Live-process check via the process exit code (259 = STILL_ACTIVE).
-pub fn pid_is_live(pid: u32) -> bool {
+/// Existence of this session-local kernel object guards both builds, before
+/// hooks, capture, the tray or debug IPC start. The OS closes it on a crash.
+pub struct ResidentGuard(windows_sys::Win32::Foundation::HANDLE);
+impl Drop for ResidentGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+impl ResidentGuard {
+    pub fn acquire() -> Result<Self, String> {
+        Self::named(r"Local\LocalDictation.Resident.v1")
+    }
+
+    fn named(name: &str) -> Result<Self, String> {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS};
+        let name = wide(name);
+        unsafe {
+            let handle = windows_sys::Win32::System::Threading::CreateMutexW(
+                std::ptr::null(),
+                0,
+                name.as_ptr(),
+            );
+            let error = GetLastError();
+            if handle.is_null() {
+                return Err(if error == ERROR_ACCESS_DENIED {
+                    "已有实例在运行或无权访问实例锁".into()
+                } else {
+                    format!("创建实例锁失败 ({error})")
+                });
+            }
+            let guard = Self(handle);
+            if error == ERROR_ALREADY_EXISTS {
+                return Err("已有实例在运行".into());
+            }
+            Ok(guard)
+        }
+    }
+}
+
+pub fn wait_for_exit(pid: u32) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return if GetLastError() == ERROR_INVALID_PARAMETER {
+                Ok(())
+            } else {
+                Err("无法等待原实例退出".into())
+            };
+        }
+        let result = WaitForSingleObject(handle, 15000);
+        CloseHandle(handle);
+        if result != WAIT_OBJECT_0 {
+            return Err("原实例未及时退出，已取消第二次启动".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn creation_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            return false;
+            return None;
         }
-        let mut code = 0u32;
-        let ok = GetExitCodeProcess(handle, &mut code);
+        let mut start = Default::default();
+        let mut code = 0;
+        let ok = GetProcessTimes(
+            handle,
+            &mut start,
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+        ) != 0
+            && GetExitCodeProcess(handle, &mut code) != 0
+            && code == STILL_ACTIVE;
         CloseHandle(handle);
-        ok != 0 && code == STILL_ACTIVE
+        ok.then_some((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
+    }
+}
+
+fn matches_instance(dir: &std::path::Path, pid: u32) -> bool {
+    let file = dir.join(format!("{pid}.lock"));
+    let Some(start) = creation_time(pid) else {
+        return false;
+    };
+    std::fs::read_to_string(file).is_ok_and(|s| s.trim() == format!("{pid} {start}"))
+}
+
+/// Only called after acquiring the resident guard, never by a probing client.
+pub fn prune_stale(dir: &std::path::Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for pid in parse_lock_pids(
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned()),
+        ) {
+            if !matches_instance(dir, pid) {
+                let _ = std::fs::remove_file(dir.join(format!("{pid}.lock")));
+            }
+        }
     }
 }
 
@@ -80,7 +174,7 @@ pub fn select_resident_instance(instances_dir: &std::path::Path) -> InstanceSele
         ),
         Err(_) => Vec::new(),
     };
-    select_instance(pid_is_live, &pids)
+    select_instance(|pid| matches_instance(instances_dir, pid), &pids)
 }
 
 fn connect_pipe_over(pipe_name: &str) -> Option<isize> {
@@ -314,7 +408,7 @@ pub fn spawn_control_server_over(
             // its connection discarded, losing the command with no reply
             // (gate19b stop round-trip failure). The handle simply returns to
             // the listening state after `DisconnectNamedPipe`.
-            let pipe = loop {
+            let pipe = {
                 let name = wide(&pipe_name);
                 let pipe = unsafe {
                     CreateNamedPipeW(
@@ -328,10 +422,10 @@ pub fn spawn_control_server_over(
                         std::ptr::null(),
                     )
                 };
-                if pipe != INVALID_HANDLE_VALUE {
-                    break pipe;
+                if pipe == INVALID_HANDLE_VALUE {
+                    return;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                pipe
             };
             let _ = ready_tx.send(());
             loop {
@@ -657,4 +751,32 @@ mod tests {
         assert_eq!(code, 0, "late-server round trip failed: {message}");
         assert!(matches!(rx.recv(), Ok(HotkeyEvent::TriggerDown)));
     }
+}
+
+#[test]
+fn single_resident_survives_duplicate_attempts_and_releases() {
+    let name = format!(r"Local\LD.Test.{}", std::process::id());
+    let first = ResidentGuard::named(&name).unwrap();
+    assert!(ResidentGuard::named(&name).is_err());
+    assert!(ResidentGuard::named(&name).is_err());
+    drop(first);
+    assert!(ResidentGuard::named(&name).is_ok());
+}
+#[test]
+fn stale_pid_even_if_live_is_not_the_same_resident() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("ld-stale-{pid}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{pid}.lock"));
+    std::fs::write(&file, format!("{pid} 1")).unwrap();
+    assert_eq!(select_resident_instance(&dir), InstanceSelection::None);
+    prune_stale(&dir);
+    assert!(!file.exists());
+    let lock = crate::control::InstanceLock::acquire(&dir, pid).unwrap();
+    assert_eq!(
+        select_resident_instance(&dir),
+        InstanceSelection::Unique(pid)
+    );
+    drop(lock);
+    std::fs::remove_dir(dir).unwrap();
 }

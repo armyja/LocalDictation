@@ -515,7 +515,7 @@ impl Drop for NativeWindow {
     }
 }
 
-pub fn run_as_administrator() -> Result<(), String> {
+pub fn run_as_administrator(model_dir:&Path) -> Result<(), String> {
     let mut path = [0u16; 32_768];
     let length = unsafe { GetModuleFileNameW(0, path.as_mut_ptr(), path.len() as u32) } as usize;
     if length == 0 || length >= path.len() {
@@ -523,7 +523,8 @@ pub fn run_as_administrator() -> Result<(), String> {
     }
     path[length] = 0;
     let verb = wide("runas");
-    let result = unsafe { ShellExecuteW(0, verb.as_ptr(), path.as_ptr(), null(), null(), 1) };
+    let params=wide(&format!("--wait-for-exit {} --model-dir \"{}\"",std::process::id(),model_dir.display().to_string().trim_end_matches('\\')));
+    let result = unsafe { ShellExecuteW(0, verb.as_ptr(), path.as_ptr(), params.as_ptr(), null(), 1) };
     if result <= 32 {
         Err("Windows 无法启动管理员版本；请在 UAC 提示中确认或检查系统策略".into())
     } else {
