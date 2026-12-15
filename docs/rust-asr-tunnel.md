@@ -1,0 +1,32 @@
+# 升级到仅回环监听的 Rust ASR
+
+Rust 内置服务只绑定 IPv4 回环。以前直接访问服务器局域网地址或 Tailscale 地址的客户端，升级前请先规划访问方式。仅替换程序不会启用 SSH，不会修改防火墙，不会自动安装服务。直接发送 Bearer 头也不会打开远程端口。能访问同一台电脑回环接口的进程仍可以使用服务。
+
+## 本机
+
+本机实时客户端继续使用 `ws://127.0.0.1:8766/v1/realtime`。端口跟随设置页。支持 PCM16 的 JSON / Base64 实时会话。Windows 常驻听写本身使用本地模型，无需启动隧道。
+
+## 另一台 Windows 客户端
+
+前提是服务器已允许该账户通过 SSH 做本地转发，客户端已有可用公钥身份和经核验的主机密钥记录。脚本使用系统 OpenSSH，跳过继承的 SSH 配置，要求已知主机和非交互式公钥登录。不会自动接受新密钥，不使用密码，不转发认证代理。需要自定义跳板、非默认身份或其他策略时，请继续用管理员已配置的隧道，确认两端的 ASR 监听地址均为 127.0.0.1。
+
+脚本的 Address 接受 192.168.0.0/16 或 100.64.0.0/10 中的 IPv4 地址。请在**客户端**用实际地址和登录名替换下方变量。第一条只让 OpenSSH 展示配置，第二条才发起连接，需保持终端运行。退出时按 Ctrl+C。
+
+```powershell
+.\scripts\windows\ld-asr-tunnel.ps1 -Address $ServerAddress -Login $Account
+.\scripts\windows\ld-asr-tunnel.ps1 -Address $ServerAddress -Login $Account -Connect
+```
+
+默认从客户端 127.0.0.1 的 18766 端口转发至服务器 127.0.0.1 的 8766 端口。可显式指定 LocalPort、AsrPort 和 SshPort。连接建立后客户端使用 `http://127.0.0.1:18766/healthz` 检查健康状态，实时地址为 `ws://127.0.0.1:18766/v1/realtime`。端口转发建立成功并不能保证远端模型已经就绪。服务更换端口时须同步更新 AsrPort 并重连。
+
+## 手机与协议边界
+
+已有手机 SSH 客户端能够建立相同的**本地转发**时，把仓库 CyIME Lua 语音插件的服务器基址设为 `http://127.0.0.1:18766`。隧道必须运行在使用此地址的客户端设备上。手机无法访问另一台 Windows 客户端的本机回环。手机宿主若不支持保持隧道，请继续使用已有受保护网关。
+
+Rust 支持该插件的健康检查，以及 `/v1/audio/stream` 上的 16 kHz 单声道 PCM16LE 二进制音频、partial、finish、final 和 cancel。两种协议共用识别模型，每连接独立流。这里仅提供声学转写，不包含 Python 网关的纠错、历史、个性化热词模式或 HTTP 文件转写。加密和远端身份核验由 SSH 提供，内置服务本身没有 TLS 或令牌校验。不要将本机转发地址改成通配地址。
+
+## 如何复核
+
+运行 `scripts/windows/test-asr-tunnel.ps1` 验证 OpenSSH 展开的配置和地址限制。该检查不登录远端。在带模型及运行库的隔离环境单独运行 `slow_reader_times_out_while_other_streams_and_rebind_releases_model`，检查慢读超时、并行真语音、两种协议的同一录音结果、端口切换与停机内存。仍需用实际设备确认 SSH 权限、隧道存活和输入法宿主行为。
+
+[OpenSSH 客户端参数](https://man.openbsd.org/ssh.1) 和 [SSH 配置项](https://man.openbsd.org/ssh_config.5) 说明本地转发及主机密钥检查选项。

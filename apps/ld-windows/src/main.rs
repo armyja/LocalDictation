@@ -1718,17 +1718,7 @@ pub(crate) mod app {
         // Server mode follows the same idle-apply boundary as the hooks:
         // start/stop/rebind the WebSocket server only between sessions.
         let desired_port = next.server_enabled.then_some(next.server_port);
-        if ws_server.as_ref().map(|server| server.port()) != desired_port {
-            if let Some(mut server) = ws_server.take() {
-                server.stop();
-            }
-            if let Some(port) = desired_port {
-                *ws_server = Some(crate::ws_server::spawn(
-                    server_model_dir.to_path_buf(),
-                    port,
-                ));
-            }
-        }
+        crate::ws_server::reconfigure(ws_server, server_model_dir, desired_port);
         *settings_mtime = mtime;
         *current = next;
         window.set_status(&ready_status(current), false);

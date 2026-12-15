@@ -27,6 +27,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_ProcessStatus"] }
+
 [[bin]]
 name = "ld-windows"
 path = "src/main.rs"

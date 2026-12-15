@@ -393,7 +393,7 @@ impl SettingsApp {
                                     }
                                 }
                             });
-                        ui.text("服务器仅监听本机。连接地址为 ws://127.0.0.1:<端口>/v1/realtime，不在局域网开放。")
+                        ui.text("服务器仅监听本机。连接地址为 ws://127.0.0.1:<端口>/v1/realtime，不在局域网开放。跨机请在客户端启用 SSH 本地转发，见 docs/rust-asr-tunnel.md。")
                             .text_sm();
                         ui.text("发送（JSON 文本帧）：session.update 设置采样率；input_audio_buffer.append 发音频，audio 字段是 base64 的 PCM16 小端裸音频，可多帧连发；input_audio_buffer.commit 表示一句说完；session.finish 结束。")
                             .text_sm();
@@ -403,7 +403,7 @@ impl SettingsApp {
                             .text_sm();
                         ui.text("另有网页小接口：GET /health、GET /v1/models（模型 localdictation-x-asr-480ms）。")
                             .text_sm();
-                        ui.text("注意：默认端口 8766 与 Python 版相同，同一时刻只能开一个；端口被占用时服务器启动失败，原因会写入诊断日志。")
+                        ui.text("注意：默认端口 8766 与 Python 版相同，同一时刻只能开一个；端口被占用时每 5 秒重试，原因会写入诊断日志。")
                             .text_sm();
                     });
                 });

@@ -4,7 +4,7 @@
 //! existing clients (e.g. the Cindy custom-realtime-asr provider) can use
 //! this Rust server instead of the Python one without changes:
 //!
-//! * `GET /health` → `{"ok": true, "model": MODEL_ID}`
+//! * `GET /health` or `GET /healthz` → `{"ok": true, "model": MODEL_ID}`
 //! * `GET /v1/models` (or `/models`) → OpenAI-style model list
 //! * `ws://<host>:<port>/v1/realtime` → WebSocket upgrade (any path with an
 //!   `Upgrade: websocket` header is accepted, like the Python bridge).
@@ -20,6 +20,8 @@
 //!   supported rate is resampled to 16 kHz. Loopback only. Each connection
 //!   has a separate stream on the shared, thread-safe recognizer. No socket
 //!   operation can monopolize recognition.
+//! * /v1/audio/stream accepts 16 kHz mono PCM16LE binary messages and
+//!   the CyIME finish/cancel controls. No full transcript or audio is logged.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -47,7 +49,19 @@ const MAX_FRAME_PAYLOAD: u64 = 2 * 1024 * 1024;
 const MAX_CLIENTS: usize = 8;
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 
+const WRITE_BUDGET: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+#[derive(Default)]
+struct Probe {
+    model: std::sync::Mutex<std::sync::Weak<XasrEngine>>,
+    blocked: AtomicBool,
+    timeout_ms: std::sync::atomic::AtomicU64,
+}
+
 pub struct WsServerHandle {
+    #[cfg(test)]
+    probe: Arc<Probe>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     port: u16,
@@ -83,15 +97,48 @@ impl Drop for WsServerHandle {
 pub fn spawn(model_dir: PathBuf, port: u16) -> WsServerHandle {
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&shutdown);
-    let thread = thread::spawn(move || run_server(model_dir, port, flag));
+    #[cfg(test)]
+    let probe = Arc::new(Probe::default());
+    #[cfg(test)]
+    let monitor = probe.clone();
+    let thread = thread::spawn(move || {
+        run_server(
+            model_dir,
+            port,
+            flag,
+            #[cfg(test)]
+            monitor,
+        )
+    });
     WsServerHandle {
+        #[cfg(test)]
+        probe,
         shutdown,
         thread: Some(thread),
         port,
     }
 }
 
-fn run_server(model_dir: PathBuf, port: u16, shutdown: Arc<AtomicBool>) {
+/// One ownership boundary for settings changes. Drop the old listener
+/// and finish its connection drain before loading a replacement model.
+pub fn reconfigure(
+    current: &mut Option<WsServerHandle>,
+    model_dir: &std::path::Path,
+    desired: Option<u16>,
+) {
+    if current.as_ref().map(WsServerHandle::port) == desired {
+        return;
+    }
+    drop(current.take());
+    *current = desired.map(|port| spawn(model_dir.to_path_buf(), port));
+}
+
+fn run_server(
+    model_dir: PathBuf,
+    port: u16,
+    shutdown: Arc<AtomicBool>,
+    #[cfg(test)] probe: Arc<Probe>,
+) {
     let engine = match XasrEngine::new(&EngineConfig {
         model_dir,
         threads: DEFAULT_THREADS,
@@ -123,6 +170,11 @@ fn run_server(model_dir: PathBuf, port: u16, shutdown: Arc<AtomicBool>) {
             }
         }
     };
+    #[cfg(test)]
+    assert_eq!(
+        listener.local_addr().unwrap().ip(),
+        std::net::Ipv4Addr::LOCALHOST
+    );
     if listener.set_nonblocking(true).is_err() {
         return;
     }
@@ -130,6 +182,10 @@ fn run_server(model_dir: PathBuf, port: u16, shutdown: Arc<AtomicBool>) {
         "diag ws server listening port={port} model={MODEL_ID}"
     ));
     let engine = Arc::new(engine);
+    #[cfg(test)]
+    {
+        *probe.model.lock().unwrap() = Arc::downgrade(&engine);
+    }
     let mut clients: Vec<(TcpStream, JoinHandle<()>)> = Vec::new();
     while !shutdown.load(Ordering::Relaxed) {
         // Close the control duplicate even if no new client ever connects.
@@ -144,7 +200,17 @@ fn run_server(model_dir: PathBuf, port: u16, shutdown: Arc<AtomicBool>) {
                 };
                 let engine = Arc::clone(&engine);
                 let stop = shutdown.clone();
-                let job = thread::spawn(move || handle_connection(stream, engine, stop));
+                #[cfg(test)]
+                let monitor = probe.clone();
+                let job = thread::spawn(move || {
+                    handle_connection(
+                        stream,
+                        engine,
+                        stop,
+                        #[cfg(test)]
+                        monitor,
+                    )
+                });
                 clients.push((control, job));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -160,7 +226,7 @@ fn run_server(model_dir: PathBuf, port: u16, shutdown: Arc<AtomicBool>) {
     for (control, _) in &clients {
         let _ = control.shutdown(std::net::Shutdown::Both);
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + WRITE_BUDGET + Duration::from_secs(1);
     while clients.iter().any(|(_, job)| !job.is_finished()) && std::time::Instant::now() < deadline
     {
         thread::sleep(Duration::from_millis(10));
@@ -237,24 +303,24 @@ impl BufferedSocket {
         }
     }
 
-    fn read_frame(&mut self, partial: &mut Option<Vec<u8>>) -> Option<(u8, Vec<u8>)> {
+    fn read_frame(&mut self, partial: &mut Option<(u8, Vec<u8>)>) -> Option<(u8, Vec<u8>)> {
         loop {
             if let Some((opcode, payload, consumed)) = decode_frame(&self.buf) {
                 let fin = self.buf[0] & 0x80 != 0;
                 self.buf.drain(..consumed);
                 match opcode {
                     0 => {
-                        let data = partial.as_mut()?;
+                        let (_, data) = partial.as_mut()?;
                         if data.len() + payload.len() > MAX_FRAME_PAYLOAD as usize {
                             return None;
                         }
                         data.extend(payload);
                         if fin {
-                            return Some((1, partial.take()?));
+                            return partial.take();
                         }
                     }
-                    1 if partial.is_none() && !fin => *partial = Some(payload),
-                    1 if partial.is_none() => return Some((1, payload)),
+                    1 | 2 if partial.is_none() && !fin => *partial = Some((opcode, payload)),
+                    1 | 2 if partial.is_none() => return Some((opcode, payload)),
                     8..=10 if fin && payload.len() <= 125 => return Some((opcode, payload)),
                     _ => return None,
                 }
@@ -281,7 +347,7 @@ enum Route {
 
 fn classify_route(path: &str, headers: &HashMap<String, String>) -> Route {
     match path {
-        "/health" => Route::Health,
+        "/health" | "/healthz" => Route::Health,
         "/v1/models" | "/models" => Route::Models,
         _ => {
             let upgrade = headers.get("upgrade").map(|v| v.to_ascii_lowercase());
@@ -363,7 +429,73 @@ fn decode_frame(buf: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
     Some((opcode, payload, idx + len))
 }
 
-fn write_http_json(writer: &mut TcpStream, code: u16, reason: &str, obj: &Value) {
+// SO_SNDTIMEO applies to one send, not an entire response. Bound the
+// total elapsed time even when a reader frees a few bytes at a time.
+struct Replies {
+    stream: TcpStream,
+    stop: Arc<AtomicBool>,
+    #[cfg(test)]
+    probe: Arc<Probe>,
+}
+
+impl Replies {
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        #[cfg(test)]
+        if bytes.len() >= 256 * 1024 {
+            tests::limit_buffer(
+                &self.stream,
+                windows_sys::Win32::Networking::WinSock::SO_SNDBUF,
+            );
+            self.probe.blocked.store(true, Ordering::Release);
+        }
+        let start = std::time::Instant::now();
+        let mut pending = bytes;
+        let result = (|| {
+            while !pending.is_empty() {
+                if self.stop.load(Ordering::Acquire) {
+                    return Err(Error::from(ErrorKind::Interrupted));
+                }
+                let remaining = WRITE_BUDGET.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Err(Error::from(ErrorKind::TimedOut));
+                }
+                self.stream.set_write_timeout(Some(remaining))?;
+                // Cap each send as well. Winsock can enqueue an entire
+                // oversized first write even with a very small send buffer.
+                match self.stream.write(&pending[..pending.len().min(16 * 1024)]) {
+                    Ok(0) => return Err(Error::from(ErrorKind::WriteZero)),
+                    Ok(n) => pending = &pending[n..],
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        })();
+        #[cfg(test)]
+        if bytes.len() >= 256 * 1024 {
+            eprintln!(
+                "large_response bytes={} remaining={} elapsed_ms={} result={:?}",
+                bytes.len(),
+                pending.len(),
+                start.elapsed().as_millis(),
+                result
+            );
+            if result
+                .as_ref()
+                .is_err_and(|e| matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock))
+            {
+                self.probe
+                    .timeout_ms
+                    .store(start.elapsed().as_millis() as u64, Ordering::Release);
+            }
+            self.probe.blocked.store(false, Ordering::Release);
+        }
+        result
+    }
+}
+
+fn write_http_json(writer: &mut Replies, code: u16, reason: &str, obj: &Value) {
     let body = obj.to_string();
     let head = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -373,7 +505,7 @@ fn write_http_json(writer: &mut TcpStream, code: u16, reason: &str, obj: &Value)
     let _ = writer.write_all(body.as_bytes());
 }
 
-fn send_json(writer: &mut TcpStream, obj: &Value) -> bool {
+fn send_json(writer: &mut Replies, obj: &Value) -> bool {
     writer
         .write_all(&encode_frame(0x1, obj.to_string().as_bytes()))
         .is_ok()
@@ -412,7 +544,7 @@ fn commit_session<'a>(
     item_id: &mut Option<String>,
     item_seq: &mut u64,
     last_partial: &mut String,
-    writer: &mut TcpStream,
+    writer: &mut Replies,
 ) -> bool {
     if session.is_none() {
         *session = Some(engine.open(&[]));
@@ -447,7 +579,12 @@ fn commit_session<'a>(
     true
 }
 
-fn handle_connection(stream: TcpStream, engine: Arc<XasrEngine>, shutdown: Arc<AtomicBool>) {
+fn handle_connection(
+    stream: TcpStream,
+    engine: Arc<XasrEngine>,
+    shutdown: Arc<AtomicBool>,
+    #[cfg(test)] probe: Arc<Probe>,
+) {
     if stream
         .set_read_timeout(Some(Duration::from_millis(200)))
         .is_err()
@@ -462,9 +599,14 @@ fn handle_connection(stream: TcpStream, engine: Arc<XasrEngine>, shutdown: Arc<A
         buf: Vec::new(),
         shutdown,
     };
-    let mut writer = match socket.stream.try_clone() {
-        Ok(w) => w,
-        Err(_) => return,
+    let Ok(stream) = socket.stream.try_clone() else {
+        return;
+    };
+    let mut writer = Replies {
+        stream,
+        stop: socket.shutdown.clone(),
+        #[cfg(test)]
+        probe,
     };
     let Some((request_line, headers)) = socket.read_head() else {
         return;
@@ -513,7 +655,12 @@ fn handle_connection(stream: TcpStream, engine: Arc<XasrEngine>, shutdown: Arc<A
             }
         }
     }
-    note(&format!("diag ws client connect path={path}"));
+    let binary_pcm = path == "/v1/audio/stream";
+    note(if binary_pcm {
+        "diag ws client stream"
+    } else {
+        "diag ws client realtime"
+    });
     let mut partial = None;
     let mut session: Option<XasrSession<'_>> = None;
     let mut resampler: Option<MonoResampler> = None;
@@ -534,6 +681,57 @@ fn handle_connection(stream: TcpStream, engine: Arc<XasrEngine>, shutdown: Arc<A
                 if writer.write_all(&encode_frame(0xA, &payload)).is_err() {
                     break;
                 }
+            }
+            0x2 if binary_pcm => {
+                if payload.is_empty() {
+                    continue;
+                }
+                if !payload.len().is_multiple_of(2) {
+                    send_json(
+                        &mut writer,
+                        &json!({"type":"error","message":"expected PCM16LE"}),
+                    );
+                    break;
+                }
+                let samples = payload
+                    .chunks_exact(2)
+                    .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                    .collect::<Vec<_>>();
+                let sess = session.get_or_insert_with(|| engine.open(&[]));
+                let Ok(update) = sess.feed(&samples) else {
+                    send_json(
+                        &mut writer,
+                        &json!({"type":"error","message":"audio processing failed"}),
+                    );
+                    break;
+                };
+                if !update.preview.is_empty() && update.preview != last_partial {
+                    last_partial = update.preview;
+                    if !send_json(&mut writer, &json!({"type":"partial","text":last_partial})) {
+                        break;
+                    }
+                }
+            }
+            0x1 if binary_pcm => {
+                let msg = serde_json::from_slice::<Value>(&payload).unwrap_or_default();
+                match msg["type"].as_str() {
+                    Some("finish") => {
+                        let result = session.get_or_insert_with(|| engine.open(&[])).finish();
+                        let reply = match result {
+                            Ok(text) => json!({"type":"final","text":text}),
+                            Err(_) => json!({"type":"error","message":"transcription failed"}),
+                        };
+                        send_json(&mut writer, &reply);
+                    }
+                    Some("cancel") => {}
+                    _ => {
+                        send_json(
+                            &mut writer,
+                            &json!({"type":"error","message":"expected finish or cancel"}),
+                        );
+                    }
+                }
+                break;
             }
             0x1 => {
                 let Ok(msg) = serde_json::from_slice::<Value>(&payload) else {
@@ -747,6 +945,268 @@ mod tests {
         assert_eq!(parse_rate(&json!({})), Some(NATIVE_RATE));
     }
 
+    fn client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mask = [9u8, 8, 7, 6];
+        let mut frame = vec![0x80 | opcode];
+        let len = payload.len();
+        if len < 126 {
+            frame.push(0x80 | len as u8);
+        } else if len < 65_536 {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        frame
+    }
+
+    fn read_json_msg(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Value> {
+        loop {
+            if let Some((_, payload, consumed)) = decode_frame(buf) {
+                buf.drain(..consumed);
+                return serde_json::from_slice(&payload).ok();
+            }
+            let mut chunk = [0u8; 16 * 1024];
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    }
+
+    pub(super) fn limit_buffer(socket: &TcpStream, opt: i32) {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, SOL_SOCKET};
+        let size = 4096i32;
+        assert_eq!(
+            unsafe {
+                setsockopt(
+                    socket.as_raw_socket() as _,
+                    SOL_SOCKET,
+                    opt,
+                    (&size as *const i32).cast(),
+                    4,
+                )
+            },
+            0
+        );
+    }
+
+    fn process_memory() -> (usize, usize) {
+        use windows_sys::Win32::System::{
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+            Threading::GetCurrentProcess,
+        };
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+        counters.cb = std::mem::size_of_val(&counters) as u32;
+        assert_ne!(
+            unsafe {
+                K32GetProcessMemoryInfo(
+                    GetCurrentProcess(),
+                    (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                    counters.cb,
+                )
+            },
+            0
+        );
+        (counters.WorkingSetSize / 1024, counters.PrivateUsage / 1024)
+    }
+
+    fn connect_local(port: u16, path: &str) -> TcpStream {
+        let start = std::time::Instant::now();
+        let mut peer = loop {
+            match TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)) {
+                Ok(s) => break s,
+                Err(_) if start.elapsed() < Duration::from_secs(60) => {
+                    thread::sleep(Duration::from_millis(100))
+                }
+                Err(err) => panic!("listener never became ready: {err}"),
+            }
+        };
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        if path == "/healthz" {
+            peer.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut body = String::new();
+            peer.read_to_string(&mut body).unwrap();
+            assert!(body.starts_with("HTTP/1.1 200 "));
+            assert_eq!(
+                serde_json::from_str::<Value>(body.split_once("\r\n\r\n").unwrap().1).unwrap()
+                    ["ok"],
+                true
+            );
+            return peer;
+        }
+        write!(peer,"GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0u8; 1];
+            peer.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101 "));
+        peer
+    }
+
+    #[test]
+    #[ignore = "run in isolation with LD_WS_TEST_MODEL_DIR for process memory"]
+    fn slow_reader_times_out_while_other_streams_and_rebind_releases_model() {
+        use std::time::Instant;
+        use windows_sys::Win32::Networking::WinSock::SO_RCVBUF;
+        let dir = PathBuf::from(std::env::var("LD_WS_TEST_MODEL_DIR").unwrap());
+        let baseline = XasrEngine::new(&EngineConfig {
+            model_dir: dir.clone(),
+            threads: DEFAULT_THREADS,
+            hotwords_score: DEFAULT_HOTWORD_SCORE,
+            bpe_vocab: None,
+        })
+        .unwrap();
+        let audio = ld_core::load_wav(&dir.join("test_wavs").join("0.wav")).unwrap();
+        let mut local = baseline.open(&[]);
+        local.feed(&audio.samples).unwrap();
+        assert!(!local.finish().unwrap().is_empty());
+        drop(local);
+        let before = process_memory();
+        eprintln!("single_model ws_kib={} private_kib={}", before.0, before.1);
+        let mut current = None;
+        let mut previous: Option<(u16, Arc<Probe>, TcpStream)> = None;
+        let mut used = Vec::new();
+        for round in 1..=3 {
+            let port = loop {
+                let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+                let port = listener.local_addr().unwrap().port();
+                assert!(listener.local_addr().unwrap().ip().is_loopback());
+                if !used.contains(&port) && !matches!(port, 8766 | 8767 | 9881) {
+                    break port;
+                }
+            };
+            used.push(port);
+            let start = Instant::now();
+            reconfigure(&mut current, &dir, Some(port));
+            if let Some((old, proof, _connected)) = previous.take() {
+                assert!(proof.model.lock().unwrap().upgrade().is_none());
+                assert!(TcpStream::connect_timeout(
+                    &([127, 0, 0, 1], old).into(),
+                    Duration::from_millis(100)
+                )
+                .is_err());
+                eprintln!(
+                    "drain round={} old_model_refs=0 stop_and_rebind_ms={}",
+                    round - 1,
+                    start.elapsed().as_millis()
+                );
+            }
+            let probe = current.as_ref().unwrap().probe.clone();
+            let mut slow = connect_local(port, "/v1/realtime");
+            limit_buffer(&slow, SO_RCVBUF);
+            let mut fast = connect_local(port, "/v1/realtime");
+            let mut buf = Vec::new();
+            // Legitimate session.updated response larger than both TCP buffers.
+            // Do not read the reply. Observe the actual write timeout, not idle expiry.
+            let update = json!({"type":"session.update","session":{"audio":{"input":{"transcription":{"model":"x".repeat(512*1024)}}}}});
+            slow.write_all(&client_frame(1, update.to_string().as_bytes()))
+                .unwrap();
+            let started = Instant::now();
+            while !probe.blocked.load(Ordering::Acquire) {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "large reply was not blocked"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(120));
+            assert!(probe.blocked.load(Ordering::Acquire));
+            let now = Instant::now();
+            fast.write_all(&client_frame(1, br#"{"type":"session.update"}"#))
+                .unwrap();
+            assert_eq!(
+                read_json_msg(&mut fast, &mut buf).unwrap()["type"],
+                "session.updated"
+            );
+            let pcm = audio
+                .samples
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect::<Vec<_>>();
+            let append = json!({"type":"input_audio_buffer.append","audio":BASE64.encode(&pcm)});
+            fast.write_all(&client_frame(1, append.to_string().as_bytes()))
+                .unwrap();
+            fast.write_all(&client_frame(1, br#"{"type":"input_audio_buffer.commit"}"#))
+                .unwrap();
+            let text = loop {
+                let response = read_json_msg(&mut fast, &mut buf).unwrap();
+                assert_ne!(response["type"], "error");
+                if response["type"] == "conversation.item.input_audio_transcription.completed" {
+                    break response["transcript"].as_str().unwrap().to_string();
+                }
+            };
+            let elapsed = now.elapsed();
+            assert!(!text.trim().is_empty());
+            eprintln!(
+                "fast round={round} elapsed_ms={} blocked={}",
+                elapsed.as_millis(),
+                probe.blocked.load(Ordering::Acquire)
+            );
+            assert!(elapsed < WRITE_BUDGET && probe.blocked.load(Ordering::Acquire));
+            while probe.blocked.load(Ordering::Acquire) {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(20));
+            }
+            let timeout = probe.timeout_ms.load(Ordering::Acquire);
+            assert!(
+                (1500..=3500).contains(&timeout),
+                "unexpected timeout {timeout}"
+            );
+            drop(slow);
+            drop(connect_local(port, "/healthz"));
+            let mut mobile =
+                connect_local(port, "/v1/audio/stream?app_id=cyime-android&language=zh");
+            let mut fragment = client_frame(2, &pcm[..31]);
+            fragment[0] &= 0x7f;
+            mobile.write_all(&fragment).unwrap();
+            mobile.write_all(&client_frame(0, &pcm[31..])).unwrap();
+            mobile
+                .write_all(&client_frame(1, br#"{"type":"finish"}"#))
+                .unwrap();
+            let mut replies = Vec::new();
+            loop {
+                let response = read_json_msg(&mut mobile, &mut replies).unwrap();
+                if response["type"] == "partial" {
+                    continue;
+                }
+                assert_eq!(response["type"], "final");
+                assert_eq!(response["text"], text);
+                break;
+            }
+            let memory = process_memory();
+            eprintln!("active round={round} timeout_ms={timeout} ws_kib={} private_kib={} equal_protocol_text=true",memory.0,memory.1);
+            previous = Some((port, probe, fast));
+        }
+        let (old, proof, _connected) = previous.unwrap();
+        reconfigure(&mut current, &dir, None);
+        assert!(proof.model.lock().unwrap().upgrade().is_none());
+        assert!(TcpStream::connect_timeout(
+            &([127, 0, 0, 1], old).into(),
+            Duration::from_millis(100)
+        )
+        .is_err());
+        let after = process_memory();
+        eprintln!(
+            "stopped old_model_refs=0 ws_kib={} private_kib={}",
+            after.0, after.1
+        );
+        // Allow allocator noise, but fail if another model-sized working
+        // set or private allocation remains. Never trim the OS working set.
+        assert!(after.0 < before.0 + 64 * 1024 && after.1 < before.1 + 64 * 1024);
+        std::hint::black_box(&baseline);
+    }
+
     /// Live protocol smoke test: real model + real socket on a scratch port.
     /// Ignored by default (needs the sherpa DLLs next to the test binary and
     /// a model dir; override with LD_WS_TEST_MODEL_DIR).
@@ -755,38 +1215,6 @@ mod tests {
     fn live_server_speaks_protocol_and_commits() {
         use std::io::{Read as _, Write as _};
         use std::net::{SocketAddr, TcpStream};
-
-        fn client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
-            let mask = [9u8, 8, 7, 6];
-            let mut frame = vec![0x80 | opcode];
-            let len = payload.len();
-            if len < 126 {
-                frame.push(0x80 | len as u8);
-            } else if len < 65_536 {
-                frame.push(0x80 | 126);
-                frame.extend_from_slice(&(len as u16).to_be_bytes());
-            } else {
-                frame.push(0x80 | 127);
-                frame.extend_from_slice(&(len as u64).to_be_bytes());
-            }
-            frame.extend_from_slice(&mask);
-            frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-            frame
-        }
-
-        fn read_json_msg(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Value> {
-            loop {
-                if let Some((_, payload, consumed)) = decode_frame(buf) {
-                    buf.drain(..consumed);
-                    return serde_json::from_slice(&payload).ok();
-                }
-                let mut chunk = [0u8; 16 * 1024];
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => return None,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                }
-            }
-        }
 
         let model_dir = std::env::var("LD_WS_TEST_MODEL_DIR").unwrap();
         let port = TcpListener::bind(("127.0.0.1", 0))
