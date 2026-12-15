@@ -572,6 +572,7 @@ impl SettingsApp {
     /// Read + parse a bundle and stage it for confirmation (no DB write yet).
     pub fn begin_import(&mut self, path: &Path) -> Result<(), StoreError> {
         self.transfer.replace_existing = false;
+        self.transfer.pending=None;
         let text = std::fs::read_to_string(path)
             .map_err(|err| StoreError(format!("导入文件读取失败：{}（{err}）", path.display())))?;
         let bundle: serde_json::Value = serde_json::from_str(&text)
@@ -615,7 +616,7 @@ impl SettingsApp {
             return Ok(());
         };
         let replace = self.transfer.replace_existing;
-        self.db.import_bundle(&pending.bundle, replace)?;
+        self.db.import_portable(&pending.bundle, replace)?;
         self.transfer.replace_existing = false;
         self.transfer.import_status = if replace {
             format!(
@@ -1009,7 +1010,7 @@ impl SettingsApp {
             if let Some(summary) = &pending_summary {
                 ui.card().children(|ui| {
                     ui.column().gap(6).children(|ui| {
-                        ui.text("导入摘要（schema_version {}）：", );
+                        ui.text(format_args!("导入摘要（schema_version {}）",summary.schema_version));
                         ui.text(format_args!(
                             "文件包含：纠正 {} 条、词条 {} 个、事件 {} 条、忽略应用 {} 个、语境证据 {} 条、候选抑制 {} 个。",
                             summary.corrections,
@@ -1483,12 +1484,9 @@ mod tests {
             .into_iter()
             .map(|entry| entry.term)
             .collect();
-        // Python contract: import_bundle rebuilds entries only through the
-        // imported corrections (upsert of the replacement term). A standalone
-        // hotword entry without a correction rule does NOT survive the
-        // export->import round trip (faithful port, not a divergence).
+        // The portable Windows path preserves entries without replacement rules.
         assert!(terms.contains(&"正词".to_string()));
-        assert!(!terms.contains(&"热词条".to_string()));
+        assert!(terms.contains(&"热词条".to_string()));
         let scores = target.db.context_scores(None).unwrap();
         assert_eq!(scores["正词"].pos.get("语境"), Some(&1));
         assert_eq!(

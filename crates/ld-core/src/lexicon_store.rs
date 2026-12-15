@@ -1257,10 +1257,33 @@ impl LexiconDb {
 
     /// `import_bundle`.
     pub fn import_bundle(&self, bundle: &Value, replace: bool) -> Result<(), StoreError> {
+        self.import_inner(bundle, replace, false)
+    }
+
+    /// Windows portable import also restores standalone vocabulary. Retain the
+    /// old API above for clients replaying the Python v3 compatibility corpus.
+    pub fn import_portable(&self, bundle: &Value, replace: bool) -> Result<(), StoreError> {
+        if bundle["schema_version"].as_i64() != Some(SCHEMA_VERSION)
+            || !bundle["corrections"].is_object()
+            || !bundle["personal_entries"].is_array()
+        {
+            return Err(StoreError("需要完整的 v3 词库备份".into()));
+        }
+        self.import_inner(bundle, replace, true)
+    }
+
+    fn import_inner(
+        &self,
+        bundle: &Value,
+        replace: bool,
+        portable: bool,
+    ) -> Result<(), StoreError> {
         if !bundle.is_object() {
             return Err(StoreError("Bundle must be a JSON object".to_string()));
         }
-        let database = self.connect(true)?;
+        let mut connection = self.connect(true)?;
+        let database =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if replace {
             database.execute("DELETE FROM corrections", params![])?;
             database.execute("DELETE FROM personal_entries", params![])?;
@@ -1310,6 +1333,52 @@ impl LexiconDb {
                 )?;
             }
         }
+        if portable {
+            for entry in bundle["personal_entries"].as_array().unwrap() {
+                let term = entry["term"]
+                    .as_str()
+                    .filter(|term| !term.trim().is_empty())
+                    .ok_or_else(|| StoreError("词库包含空词条".into()))?;
+                let aliases = entry["aliases"]
+                    .as_array()
+                    .ok_or_else(|| StoreError("词条读法格式无效".into()))?;
+                let mut combined = Vec::new();
+                for value in aliases {
+                    let alias = value
+                        .as_str()
+                        .ok_or_else(|| StoreError("词条读法必须是文字".into()))?
+                        .to_owned();
+                    if !combined.contains(&alias) {
+                        combined.push(alias);
+                    }
+                }
+                let existing = database.query_row(
+                    "SELECT aliases_json FROM personal_entries WHERE term=?",
+                    [term],
+                    |r| r.get::<_, String>(0),
+                );
+                match existing {
+                    Ok(old) => {
+                        for alias in parse_aliases(&old) {
+                            if !combined.contains(&alias) {
+                                combined.push(alias);
+                            }
+                        }
+                    }
+                    Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                database.execute("INSERT INTO personal_entries(term,aliases_json,domain,source,frequency,last_used_at,created_at,disabled)
+                    VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(term) DO UPDATE SET
+                    aliases_json=excluded.aliases_json,frequency=MAX(frequency,excluded.frequency),
+                    last_used_at=MAX(last_used_at,excluded.last_used_at),disabled=MAX(disabled,excluded.disabled),
+                    domain=CASE WHEN domain='' THEN excluded.domain ELSE domain END",
+                    params![term,py_json_dumps_str_list(&combined),entry["domain"].as_str().unwrap_or(""),
+                    entry["source"].as_str().unwrap_or("import"),entry["frequency"].as_i64().unwrap_or(1).max(1),
+                    entry["last_used_at"].as_i64().unwrap_or(now),entry["created_at"].as_i64().unwrap_or(now),
+                    entry["disabled"].as_i64().unwrap_or(0).clamp(0,1)])?;
+            }
+        }
         if let Some(corrections) = bundle.get("corrections").and_then(Value::as_object) {
             for (original, replacement) in corrections {
                 if let Some(replacement) = replacement.as_str() {
@@ -1320,7 +1389,22 @@ impl LexiconDb {
                                 replacement = excluded.replacement, confirmed_at = excluded.confirmed_at",
                             params![original, replacement, now],
                         )?;
-                        upsert_entry(&database, replacement, original, "import", "", Some(now))?;
+                        if !portable
+                            || !database.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM personal_entries WHERE term=?)",
+                                [replacement],
+                                |r| r.get::<_, bool>(0),
+                            )?
+                        {
+                            upsert_entry(
+                                &database,
+                                replacement,
+                                original,
+                                "import",
+                                "",
+                                Some(now),
+                            )?;
+                        }
                     }
                 }
             }
@@ -1372,6 +1456,7 @@ impl LexiconDb {
                 }
             }
         }
+        database.commit()?;
         Ok(())
     }
 
@@ -2223,6 +2308,24 @@ mod tests {
         let stats = db.personal_stats().unwrap();
         assert!(stats.event_counts.values().sum::<i64>() >= 4);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn portable_import_preserves_readings_and_rolls_back_invalid_replace() {
+        let (db, path) = temp_db("portable");
+        db.add_hotword("Redis", "瑞迪斯", "技术", "", "manual", "", "", "")
+            .unwrap();
+        let mut bundle = db.export_bundle().unwrap();
+        db.import_portable(&bundle, true).unwrap();
+        db.import_portable(&bundle, false).unwrap();
+        let entry = db.list_entries().unwrap().pop().unwrap();
+        assert_eq!(entry.aliases, ["瑞迪斯"]);
+        assert_eq!(entry.domain, "技术");
+        assert_eq!(entry.frequency, 1);
+        bundle["personal_entries"][0]["aliases"] = json!([42]);
+        assert!(db.import_portable(&bundle, true).is_err());
+        assert_eq!(db.list_entries().unwrap()[0].term, "Redis");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
