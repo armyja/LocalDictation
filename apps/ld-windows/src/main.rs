@@ -65,6 +65,9 @@ pub(crate) mod app {
     }
 
     pub enum WorkerEvent {
+        Cancelled {
+            session_id: u64,
+        },
         Ready,
         StartupFailed(String),
         Partial {
@@ -694,9 +697,8 @@ pub(crate) mod app {
         let (mut worker_sender, mut worker_thread) =
             spawn_recognizer(model_dir, settings_path.clone(), worker_tx);
         let mut worker_started = Instant::now();
-        let mut finish_started = None;
-        let mut retired: Option<JoinHandle<()>> = None;
-        let mut last_restart = None;
+        let mut finish_watch = FinishWatch::default();
+        let mut recovery = WorkerRecovery::default();
         // Optional built-in WebSocket ASR server (server mode, default off).
         // Runs on its own thread with its own recognizer; toggling it in
         // settings applies at the same idle boundary as hook changes below.
@@ -762,6 +764,9 @@ pub(crate) mod app {
                 ready = false;
             }
             while let Ok(event) = ui_receiver.try_recv().or_else(|_| worker_rx.try_recv()) {
+                if let UiEvent::Worker(ref reply) = event {
+                    finish_watch.acknowledge(reply);
+                }
                 match event {
                     UiEvent::DesktopLost => {
                         mouse_hook.reset_pressed();
@@ -940,11 +945,12 @@ pub(crate) mod app {
                         }
                     }
                     UiEvent::Worker(worker_event) => match worker_event {
+                        WorkerEvent::Cancelled { .. } => {}
                         WorkerEvent::Ready => {
                             ready = true;
                             model_loading = false;
                             note("diag ready true");
-                            window.set_status(&ready_status(&voice_settings), false);
+                            worker_ready(&voice_settings).show(&mut window);
                         }
                         WorkerEvent::StartupFailed(error) => {
                             ready = false;
@@ -1163,15 +1169,12 @@ pub(crate) mod app {
                 }
             }
 
-            if !session.as_ref().is_some_and(|live| live.finalizing) {
-                finish_started = None;
-            }
             if !quit
                 && (ready || model_loading)
                 && worker_failed(
                     worker_thread.is_finished(),
                     model_loading.then(|| worker_started.elapsed()),
-                    finish_started.map(|t: Instant| t.elapsed()),
+                    finish_watch.elapsed(),
                 )
             {
                 ready = false;
@@ -1187,28 +1190,19 @@ pub(crate) mod app {
                     "识别线程退出或超时",
                 );
                 drop(capture.take());
-                let _ = worker_sender.send(WorkerCommand::Shutdown);
-                // Bound leaked native resources. A stuck call cannot safely
-                // be killed inside Rust. Do not spawn an unlimited chain.
-                if retired.as_ref().is_some_and(|h| !h.is_finished())
-                    || last_restart.is_some_and(|t: Instant| t.elapsed() < Duration::from_secs(5))
-                {
-                    worker_rx = mpsc::channel().1;
-                    window.set_status("识别不可用，请重新启动", false);
-                    window.notify("识别恢复失败", "请重新启动应用。");
-                } else {
-                    window.notify("识别异常", "已取消本次录音，正在重新加载模型。");
-                    window.set_status("正在重新加载本地 X-ASR", false);
-                    let (tx, rx) = mpsc::channel();
-                    worker_rx = rx;
-                    let (sender, handle) =
-                        spawn_recognizer(server_model_dir.clone(), settings_path.clone(), tx);
-                    retired = Some(std::mem::replace(&mut worker_thread, handle));
-                    worker_sender = sender;
+                finish_watch = FinishWatch::default();
+                machine.reset_pressed();
+                let notice = recovery.replace(
+                    &mut worker_sender,
+                    &mut worker_rx,
+                    &mut worker_thread,
+                    |tx| spawn_recognizer(server_model_dir.clone(), settings_path.clone(), tx),
+                );
+                if notice.0 {
                     worker_started = Instant::now();
-                    last_restart = Some(worker_started);
                     model_loading = true;
                 }
+                notice.1.show(&mut window);
             }
 
             // gate63: corr_session_counter and pending_fixture_apply are
@@ -1433,7 +1427,7 @@ pub(crate) mod app {
                             match request_finish(&mut machine, &worker_sender, session_id) {
                                 Ok(()) => {
                                     if let Some(live) = session.as_mut() {
-                                        finish_started = Some(Instant::now());
+                                        finish_watch.start(session_id);
                                         live.finalizing = true;
                                         live.recording_indicator = None;
                                         if live.template {
@@ -2593,6 +2587,202 @@ pub(crate) mod app {
         Ok(())
     }
 
+    // A local cancel cannot prove that the recognizer left native finish().
+    // Keep the oldest outstanding deadline until its worker replies.
+    #[derive(Default)]
+    struct FinishWatch(std::collections::VecDeque<(u64, Instant)>);
+    impl FinishWatch {
+        fn start(&mut self, id: u64) {
+            self.0.push_back((id, Instant::now()));
+        }
+        fn elapsed(&self) -> Option<Duration> {
+            self.0.front().map(|(_, when)| when.elapsed())
+        }
+        fn acknowledge(&mut self, event: &WorkerEvent) {
+            match event {
+                WorkerEvent::Finalized { session_id, .. }
+                | WorkerEvent::Cancelled { session_id }
+                | WorkerEvent::Failed { session_id, .. } => {
+                    self.0.retain(|(id, _)| id != session_id)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn worker_ready(settings: &VoiceSettings) -> TrayMessage {
+        TrayMessage {
+            status: ready_status(settings),
+            notification: None,
+        }
+    }
+
+    #[derive(Default)]
+    struct WorkerRecovery {
+        retired: Option<JoinHandle<()>>,
+        restarted: Option<Instant>,
+    }
+
+    impl WorkerRecovery {
+        fn replace(
+            &mut self,
+            commands: &mut mpsc::Sender<WorkerCommand>,
+            replies: &mut Receiver<UiEvent>,
+            thread: &mut JoinHandle<()>,
+            spawn: impl FnOnce(mpsc::Sender<UiEvent>) -> (mpsc::Sender<WorkerCommand>, JoinHandle<()>),
+        ) -> (bool, TrayMessage) {
+            let _ = commands.send(WorkerCommand::Shutdown);
+            let (tx, rx) = mpsc::channel();
+            *replies = rx;
+            if self.retired.as_ref().is_some_and(|h| !h.is_finished())
+                || self
+                    .restarted
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            {
+                return (
+                    false,
+                    TrayMessage {
+                        status: "识别不可用，请重新启动".into(),
+                        notification: Some(("识别恢复失败", "请重新启动应用。")),
+                    },
+                );
+            }
+            let (sender, handle) = spawn(tx);
+            self.retired = Some(std::mem::replace(thread, handle));
+            *commands = sender;
+            self.restarted = Some(Instant::now());
+            (
+                true,
+                TrayMessage {
+                    status: "正在重新加载本地 X-ASR".into(),
+                    notification: Some(("识别异常", "已取消本次录音，正在重新加载模型。")),
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn cancel_during_stalled_finish_still_requires_matching_reply() {
+        let mut watch = FinishWatch::default();
+        watch.start(1);
+        watch.0.front_mut().unwrap().1 -= Duration::from_secs(11);
+        watch.start(2);
+        watch.acknowledge(&WorkerEvent::Cancelled { session_id: 2 });
+        assert!(worker_failed(false, None, watch.elapsed()));
+        watch.acknowledge(&WorkerEvent::Cancelled { session_id: 1 });
+        assert_eq!(watch.elapsed(), None);
+    }
+
+    #[test]
+    #[ignore = "requires a real model and runtime DLLs"]
+    fn recognizer_fault_restarts_into_real_wav_and_tray_ready() {
+        let dir = PathBuf::from(std::env::var("LD_MODEL_DIR").unwrap());
+        let wav = ld_core::load_wav(&dir.join("test_wavs").join("0.wav")).unwrap();
+        for panic in [true, false] {
+            let mut recovery = WorkerRecovery::default();
+            let mut machine = HoldHotkeyMachine::new();
+            assert!(matches!(
+                machine.handle(HotkeyEvent::TriggerDown),
+                Some(HotkeyAction::Start { session_id: 1 })
+            ));
+            machine.handle(HotkeyEvent::TriggerUp);
+            let mut session = Some(test_live(1, false));
+            session.as_mut().unwrap().finalizing = true;
+            let (old, mut replies) = mpsc::channel();
+            let (mut commands, _pending) = mpsc::channel();
+            let (resume, blocked) = mpsc::channel();
+            let mut worker = thread::spawn(move || {
+                if panic {
+                    panic!("intentional recognizer fault")
+                }
+                blocked.recv().unwrap();
+                assert!(old.send(UiEvent::Worker(WorkerEvent::Ready)).is_err());
+            });
+            if panic {
+                while !worker.is_finished() {
+                    thread::yield_now();
+                }
+            }
+            assert!(worker_failed(
+                worker.is_finished(),
+                None,
+                (!panic).then_some(Duration::from_secs(10))
+            ));
+            let settings = VoiceSettings::default();
+            cancel_session(
+                &mut machine,
+                &mut session,
+                &mut None,
+                &commands,
+                None,
+                &settings,
+                "fault",
+            );
+            let runtime = std::env::temp_dir().join(ld_core::utterance_store::next_uuid_hex());
+            std::fs::create_dir_all(&runtime).unwrap();
+            std::fs::write(runtime.join("settings.toml"), "learning_enabled = false\n").unwrap();
+            let (reloading, notice) =
+                recovery.replace(&mut commands, &mut replies, &mut worker, |tx| {
+                    spawn_recognizer(dir.clone(), runtime.join("settings.toml"), tx)
+                });
+            assert!(reloading && notice.status.contains("重新加载"));
+            assert_eq!(notice.notification.unwrap().0, "识别异常");
+            if !panic {
+                resume.send(()).unwrap();
+            }
+            assert_eq!(recovery.retired.take().unwrap().join().is_err(), panic);
+            assert!(matches!(
+                replies.recv_timeout(Duration::from_secs(60)),
+                Ok(UiEvent::Worker(WorkerEvent::Ready))
+            ));
+            assert!(worker_ready(&settings).status.starts_with("待命"));
+            assert_eq!(
+                machine.handle(HotkeyEvent::TriggerDown),
+                Some(HotkeyAction::Start { session_id: 2 })
+            );
+            let (send, recv) = mpsc::channel();
+            commands
+                .send(WorkerCommand::Start {
+                    session_id: 2,
+                    audio: recv,
+                    input_rate: 16000,
+                    channels: 1,
+                    context: String::new(),
+                    process_name: String::new(),
+                    template: false,
+                    silence_ms: None,
+                    pre_roll_frames: 0,
+                })
+                .unwrap();
+            for block in wav.samples.chunks(733) {
+                send.send(CapturePacket::new(
+                    block.iter().map(|x| *x as f32 / 32768.0).collect(),
+                ))
+                .unwrap();
+            }
+            machine.handle(HotkeyEvent::TriggerUp);
+            request_finish(&mut machine, &commands, 2).ok().unwrap();
+            drop(send);
+            loop {
+                match replies.recv_timeout(Duration::from_secs(30)).unwrap() {
+                    UiEvent::Worker(WorkerEvent::Finalized {
+                        session_id: 2,
+                        raw_text,
+                        ..
+                    }) => {
+                        assert!(!raw_text.is_empty());
+                        break;
+                    }
+                    UiEvent::Worker(WorkerEvent::Failed { message, .. }) => panic!("{message}"),
+                    _ => {}
+                }
+            }
+            commands.send(WorkerCommand::Shutdown).unwrap();
+            worker.join().unwrap();
+            std::fs::remove_dir_all(runtime).unwrap();
+        }
+    }
+
     fn worker_failed(exited: bool, loading: Option<Duration>, finishing: Option<Duration>) -> bool {
         exited
             || loading.is_some_and(|d| d >= Duration::from_secs(60))
@@ -2894,6 +3084,7 @@ pub(crate) mod app {
                         }
                     }
                     Ok(WorkerCommand::Cancel { session_id }) => {
+                        let _ = ui.send(UiEvent::Worker(WorkerEvent::Cancelled { session_id }));
                         if pending_final_acceptance == Some(session_id) {
                             pending_final_acceptance = None;
                         }
@@ -2907,6 +3098,7 @@ pub(crate) mod app {
             while let Ok(command) = commands.try_recv() {
                 match command {
                     WorkerCommand::Cancel { session_id } => {
+                        let _ = ui.send(UiEvent::Worker(WorkerEvent::Cancelled { session_id }));
                         if active
                             .as_ref()
                             .is_some_and(|item| item.session_id == session_id)
@@ -3089,6 +3281,9 @@ pub(crate) mod app {
                     ld_windows::finish_flow::PendingCommand::Finish(queued)
                 }
                 Ok(WorkerCommand::Cancel { session_id: queued }) => {
+                    let _ = ui.send(UiEvent::Worker(WorkerEvent::Cancelled {
+                        session_id: queued,
+                    }));
                     ld_windows::finish_flow::PendingCommand::Cancel(queued)
                 }
                 Ok(_) => ld_windows::finish_flow::PendingCommand::Other,
