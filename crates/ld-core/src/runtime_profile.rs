@@ -1000,6 +1000,7 @@ fn last_index(haystack: &[char], needle: &str) -> usize {
 /// rule (`if formatted and formatted.strip(): append`).
 #[derive(Debug, Default, Clone)]
 pub struct RollingContext {
+    application: Option<String>,
     items: Vec<String>,
     timestamps: Vec<std::time::Instant>,
 }
@@ -1007,6 +1008,46 @@ pub struct RollingContext {
 impl RollingContext {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Scope candidate evidence to one known application. Callers pass
+    /// None for private, unknown or learning-disabled sessions.
+    pub fn select_application(&mut self, application: Option<&str>) {
+        let next = application
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if !self
+            .application
+            .as_ref()
+            .zip(next.as_ref())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            self.clear();
+        }
+        self.application = next;
+    }
+
+    pub fn application(&self) -> Option<&str> {
+        self.application.as_deref()
+    }
+
+    /// Small, in-memory, ranking-only hint. Never include it in UI payloads,
+    /// database events, hotword observations or diagnostic output.
+    pub fn candidate_hint(&self) -> String {
+        let Some(app) = self.application() else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        let scene = scene_hint_for(true, Some(app));
+        if !scene.is_empty() {
+            parts.push(scene);
+        }
+        for phrase in self.as_slice().iter().rev().take(2) {
+            let start = phrase.char_indices().rev().nth(59).map_or(0, |(i, _)| i);
+            parts.push(phrase[start..].to_owned());
+        }
+        parts.join(" ")
     }
 
     /// Push like the Python deque: oldest drops when over capacity; blank
@@ -1032,6 +1073,7 @@ impl RollingContext {
     }
 
     pub fn clear(&mut self) {
+        self.application = None;
         self.timestamps.clear();
         self.items.clear();
     }
@@ -1510,6 +1552,46 @@ mod tests {
             "那个文件，就是说服他"
         );
         assert_eq!(remove_isolated_fillers("呃，"), "呃，");
+    }
+
+    #[test]
+    fn candidate_history_is_bounded_and_stays_in_the_allowed_app() {
+        let mut ctx = RollingContext::new();
+        ctx.select_application(Some("chat.exe"));
+        ctx.push_final("discarded");
+        ctx.push_final("contact Sindy");
+        ctx.push_final(&"会".repeat(100));
+        ctx.select_application(Some("CHAT.EXE"));
+        let hint = ctx.candidate_hint();
+        assert_eq!(hint, format!("{} contact Sindy", "会".repeat(60)));
+        let (_dir, db) = temp_suggest_db("rank-hint");
+        for (alias, name) in [("心底", "Cindy"), ("新迪", "Sindy")] {
+            db.remember_reading(alias, name, "chat.exe", &[]).unwrap();
+        }
+        let profile = RuntimeProfile::build(suggest_settings(), &db, &[]).unwrap();
+        let top = |context: &str| {
+            crate::correction_protocol::find_post_final_suggestion(
+                "通知欣迪开会",
+                context,
+                &profile,
+                0,
+                24,
+            )
+            .unwrap()
+            .candidates[0]
+                .clone()
+        };
+        assert_eq!(top(""), "Cindy");
+        assert_eq!(top(&hint), "Sindy");
+        ctx.timestamps[1] -= std::time::Duration::from_secs(301);
+        ctx.timestamps[0] -= std::time::Duration::from_secs(301);
+        assert_eq!(top(&ctx.candidate_hint()), "Cindy");
+        ctx.select_application(Some("other"));
+        assert!(ctx.as_slice().is_empty());
+        ctx.push_final("private");
+        ctx.select_application(None);
+        assert!(ctx.candidate_hint().is_empty());
+        assert!(ctx.as_slice().is_empty());
     }
 
     #[test]

@@ -80,6 +80,7 @@ pub(crate) mod app {
         },
         Finalized {
             session_id: u64,
+            candidate_hint: String,
             text: String,
             raw_text: String,
         },
@@ -994,6 +995,7 @@ pub(crate) mod app {
                         }
                         WorkerEvent::Finalized {
                             session_id,
+                            candidate_hint,
                             text,
                             raw_text,
                         } => {
@@ -1091,7 +1093,7 @@ pub(crate) mod app {
                                                 {
                                                     return;
                                                 }
-                                                if let Some(suggestion)=ld_core::correction_protocol::find_post_final_suggestion(&segment,"",&profile,now_ns_for_bar(),24){
+                                                if let Some(suggestion)=ld_core::correction_protocol::find_post_final_suggestion(&segment,&candidate_hint,&profile,now_ns_for_bar(),24){
                                                     let (start,end)=ld_core::correction_protocol::wrong_span_utf16(&segment,&suggestion);
                                                     if current_output_focus()!=expected{return;}
                                                     let nearby=suggestion.nearby_tokens();
@@ -3104,6 +3106,13 @@ pub(crate) mod app {
                                     }
                                 }
                             }
+                            let allowed = !template
+                                && profile.learning_enabled()
+                                && !profile
+                                    .db()
+                                    .is_app_history_disabled(&process_name)
+                                    .unwrap_or(true);
+                            rolling_context.select_application(allowed.then_some(&process_name));
                             let hotwords = if template {
                                 Vec::new()
                             } else {
@@ -3204,10 +3213,19 @@ pub(crate) mod app {
                         session_id,
                         formatted,
                     }) => {
-                        if pending_final_acceptance == Some(session_id) {
-                            rolling_context.push_final(&formatted);
-                            pending_final_acceptance = None;
+                        if pending_final_acceptance != Some(session_id) {
+                            continue;
                         }
+                        pending_final_acceptance = None;
+                        if !rolling_context.application().is_some_and(|app| {
+                            !profile.db().is_app_history_disabled(app).unwrap_or(true)
+                        }) || !ld_core::settings_write::read_learning_enabled(settings_path)
+                            .unwrap_or(false)
+                        {
+                            rolling_context.clear();
+                            continue;
+                        }
+                        rolling_context.push_final(&formatted);
                         // Python touches matched hotword frequencies after a
                         // successful commit (windows.py `touch_matched_hotwords`).
                         let touched = profile.touch_matched_hotwords(&formatted);
@@ -3358,6 +3376,7 @@ pub(crate) mod app {
                                 session_id,
                                 text,
                                 raw_text,
+                                candidate_hint: rolling_context.candidate_hint(),
                             }))
                             .is_ok()
                             && !item.template
@@ -3436,6 +3455,7 @@ pub(crate) mod app {
                                 session_id,
                                 text,
                                 raw_text,
+                                candidate_hint: rolling_context.candidate_hint(),
                             }));
                             return if item.template {
                                 DisconnectOutcome::Closed
@@ -3904,6 +3924,7 @@ hotword_score = 2.25
                             session_id,
                             text,
                             raw_text,
+                            ..
                         })) if session_id == 77 => {
                             let scene_hint = scene_hint_for(false, Some(&process_name));
                             let (expected, _) = finalize_text(
@@ -3924,6 +3945,7 @@ hotword_score = 2.25
                             session_id,
                             text,
                             raw_text,
+                            ..
                         })) if session_id == 77 => {
                             let scene_hint = scene_hint_for(true, Some(&process_name));
                             let (expected, _) = finalize_text(

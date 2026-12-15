@@ -1658,14 +1658,34 @@ impl LexiconDb {
             }
         }
         if portable && !replace {
+            // A local or incoming undo vetoes replay of an old snapshot.
+            database.execute("DELETE FROM corrections WHERE EXISTS(
+                SELECT 1 FROM correction_events e WHERE e.event_type IN ('undo','forget','demote')
+                AND e.wrong_span=corrections.original AND e.right_span=corrections.replacement
+                AND NOT EXISTS (SELECT 1 FROM correction_events c WHERE c.event_type='confirm'
+                AND c.wrong_span=e.wrong_span AND c.right_span=e.right_span AND c.created_at>e.created_at))",[])?;
             for (stamp, wrong, right) in confirmed {
-                // Equal timestamps use a deterministic tie-break. The veto
-                // below wins a tie with a confirmation on either device.
+                // Do not resurrect a vetoed pair, even transiently. In
+                // particular it must not compete with a different active term.
+                if database.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM correction_events WHERE event_type IN ('undo','forget','demote')
+                       AND wrong_span=? AND right_span=? AND created_at>=?)",
+                    params![wrong,right,stamp], |r|r.get::<_,bool>(0))? {continue;}
+                // Wall clocks and lexical ordering cannot establish user intent.
+                // Preserve both devices and roll back this page on any conflict.
+                if database.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM corrections WHERE original=? AND replacement<>?)",
+                    params![wrong, right],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return Err(StoreError(
+                        "增量中同一原词有不同确认目标，整页未导入，请保留两端备份和原游标".into(),
+                    ));
+                }
                 let changed = database.execute(
                     "INSERT INTO corrections VALUES(?,?,?)
                      ON CONFLICT(original) DO UPDATE SET replacement=excluded.replacement,
-                     confirmed_at=excluded.confirmed_at WHERE excluded.confirmed_at>confirmed_at OR
-                     (excluded.confirmed_at=confirmed_at AND excluded.replacement>replacement)",
+                     confirmed_at=excluded.confirmed_at WHERE excluded.confirmed_at>confirmed_at",
                     params![wrong, right, stamp],
                 )?;
                 if changed > 0
@@ -1679,12 +1699,6 @@ impl LexiconDb {
                     upsert_entry(&database, &right, &wrong, "sync", "", Some(stamp))?;
                 }
             }
-            // A local or incoming undo vetoes replay of an old snapshot.
-            database.execute("DELETE FROM corrections WHERE EXISTS(
-                SELECT 1 FROM correction_events e WHERE e.event_type IN ('undo','forget','demote')
-                AND e.wrong_span=corrections.original AND e.right_span=corrections.replacement
-                AND NOT EXISTS (SELECT 1 FROM correction_events c WHERE c.event_type='confirm'
-                AND c.wrong_span=e.wrong_span AND c.right_span=e.right_span AND c.created_at>e.created_at))",[])?;
             let mut removed=database.prepare("SELECT DISTINCT wrong_span,right_span FROM correction_events e
                 WHERE event_type IN ('undo','remove_alias') AND NOT EXISTS(
                 SELECT 1 FROM correction_events c WHERE c.event_type IN ('confirm','hotword')
@@ -2651,6 +2665,43 @@ mod tests {
         let stats = db.personal_stats().unwrap();
         assert!(stats.event_counts.values().sum::<i64>() >= 4);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn delta_conflicting_confirmations_roll_back_even_with_clock_skew() {
+        let (a, ap) = temp_db("conflict-a");
+        let (b, bp) = temp_db("conflict-b");
+        a.confirm("同音", "目标甲", "", "manual", "", "", "")
+            .unwrap();
+        b.confirm("独立", "保留", "", "manual", "", "", "").unwrap();
+        b.confirm("同音", "目标乙", "", "manual", "", "", "")
+            .unwrap();
+        let before = a.export_bundle().unwrap();
+        let mut page = b.export_rule_delta(0, 512).unwrap();
+        let stamp = before["correction_events"][0]["created_at"]
+            .as_i64()
+            .unwrap();
+        for offset in [-10, 0, 10] {
+            page["events"][1]["created_at"] = json!(stamp + offset);
+            assert!(a
+                .merge_rule_delta(&page)
+                .unwrap_err()
+                .to_string()
+                .contains("整页未导入"));
+            assert_eq!(a.export_bundle().unwrap(), before);
+        }
+        b.forget("同音", Some("目标乙"), "", "manual", "undo", true, "", "")
+            .unwrap();
+        a.merge_rule_delta(&b.export_rule_delta(0, 512).unwrap())
+            .unwrap();
+        assert!(a
+            .load_corrections()
+            .unwrap()
+            .contains(&("同音".into(), "目标甲".into())));
+        assert_eq!(a.load_corrections().unwrap().len(), 2);
+        for p in [ap, bp] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[test]
