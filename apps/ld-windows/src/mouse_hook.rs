@@ -106,11 +106,11 @@ struct HookState {
     failure: Arc<Mutex<Option<String>>>,
     bindings: [Option<HookBinding>; 2],
     anomalies: Arc<MouseAnomalies>,
-    log: ld_core::debug_log::DebugLog,
 }
 
 #[derive(Default)]
 struct MouseAnomalies {
+    reset: std::sync::atomic::AtomicBool,
     orphan_ups: AtomicU32,
     repeated_downs: AtomicU32,
 }
@@ -165,6 +165,14 @@ impl HookState {
         code: u32,
         detecting: impl FnOnce() -> bool,
     ) -> Route {
+        // A secure desktop may consume releases. Reset on this hook thread
+        // before classifying the first subsequent event, never from the UI.
+        if self.anomalies.reset.swap(false,Ordering::AcqRel){
+            for slot in self.bindings.iter_mut().flatten(){
+                slot.key_held=false;
+                slot.mouse_owner=None;
+            }
+        }
         let Some((index, slot)) = self
             .bindings
             .iter_mut()
@@ -247,18 +255,9 @@ impl HookState {
             Route::Suppress => return true,
             Route::Deliver(event) => event,
         };
-        let down = matches!(event, HotkeyEvent::TriggerDown | HotkeyEvent::TemplateDown);
-        let matched = if mouse {
-            crate::diag::mouse_match_line(down, code)
-        } else {
-            crate::diag::key_match_line(down, code)
-        };
-        eprintln!("{matched}");
-        self.log.log("INFO", &matched);
         let source = if mouse { "mouse" } else { "keyboard" };
         let error = match self.tx.try_send(event) {
             Ok(()) => {
-                self.log.log("INFO", "diag hook send ok");
                 return true;
             }
             Err(TrySendError::Full(_)) => {
@@ -268,7 +267,6 @@ impl HookState {
                 format!("{source} hook receiver dropped; hook stopped itself")
             }
         };
-        self.log.log("ERROR", &error);
         *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
         // Delivery failure stops this registration. Do not leak an owned
         // edge to the foreground application while the hook winds down.
@@ -345,7 +343,6 @@ fn hook_thread(
             failure: Arc::clone(&failure),
             bindings: bindings.map(|binding| binding.map(HookBinding::new)),
             anomalies,
-            log: log.clone(),
         })
     });
 
@@ -570,6 +567,10 @@ impl MouseHook {
 
     /// The thread id the hook runs on (informational; mirrors the
     /// hook-thread bookkeeping in `win32.py`).
+    pub fn reset_pressed(&self){
+        self.anomalies.reset.store(true,Ordering::Release);
+    }
+
     pub fn thread_id(&self) -> u32 {
         self.thread_id
     }
@@ -669,7 +670,6 @@ mod tests {
                     failure: Arc::default(),
                     bindings: bindings.map(|b| b.map(HookBinding::new)),
                     anomalies: Arc::default(),
-                    log: ld_core::debug_log::DebugLog::disabled(),
                 },
                 rx,
             )
@@ -684,6 +684,18 @@ mod tests {
             assert!(hook.dispatch(true, DOWN, X2, || false));
             assert!(hook.dispatch(true, UP, X2, || false));
             assert_eq!(rx.try_iter().collect::<Vec<_>>(), [TriggerDown, TriggerUp]);
+        }
+
+        #[test]
+        fn desktop_switch_forgets_missing_mouse_and_keyboard_releases(){
+            let (mut hook, rx)=setup([Some(Mouse5),Some(FunctionKey(9))]);
+            let vk=FunctionKey(9).vk_code().unwrap();
+            for _ in 0..2{
+                assert!(hook.dispatch(true,DOWN,X2,||false));
+                assert!(hook.dispatch(false,WM_KEYDOWN,vk,||false));
+                hook.anomalies.reset.store(true,Ordering::Release);
+            }
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(),[TriggerDown,TemplateDown,TriggerDown,TemplateDown]);
         }
 
         #[test]

@@ -357,6 +357,7 @@ impl NativeWindow {
         if hwnd == 0 {
             return Err(last_error("CreateWindowExW"));
         }
+        unsafe {windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(hwnd as _,0);}
         APP_HWND.store(hwnd, Ordering::Release);
         let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
         TASKBAR_CREATED.store(taskbar_created, Ordering::Release);
@@ -608,6 +609,11 @@ unsafe extern "system" fn window_proc(
     l_param: Lparam,
 ) -> Lresult {
     unsafe {
+        // WM_WTSSESSION_CHANGE: console / remote disconnect, session lock.
+        if message == 0x02B1 && matches!(w_param,2|4|7){
+            post_event(UiEvent::DesktopLost);
+            return 0;
+        }
         if message == WM_TIMER && w_param == 1 {
             post_event(UiEvent::Tick);
             return 0;
@@ -640,6 +646,7 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         if message == WM_DESTROY {
+            windows_sys::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification(hwnd as _);
             PostQuitMessage(0);
             return 0;
         }
@@ -1470,5 +1477,21 @@ mod settings_launch_tests {
             Some("editor".into())
         );
         assert_eq!(process_name_from_path(""), None);
+    }
+}
+
+// A UAC desktop switch does not generate a WTS lock event. Query access
+// only; never switch desktops or try to read input from the secure desktop.
+pub fn input_desktop_available()->bool{
+    #[link(name="user32")]
+    extern "system" {
+        fn OpenInputDesktop(flags:u32,inherit:i32,access:u32)->isize;
+        fn CloseDesktop(desktop:isize)->i32;
+    }
+    unsafe {
+        let desktop=OpenInputDesktop(0,0,1); // DESKTOP_READOBJECTS
+        if desktop==0{return false;}
+        CloseDesktop(desktop);
+        true
     }
 }

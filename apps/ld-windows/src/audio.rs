@@ -573,16 +573,8 @@ fn enqueue_packet(
     match sender.try_send(packet) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) => {
-            // First overflow wins: exactly one diagnostic line, then the
-            // loud cancel path owns the failure.
-            if overflowed
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                eprintln!(
-                    "ld-windows: diag audio overflow: queue capacity {AUDIO_QUEUE_CAPACITY} full; producer dropping"
-                );
-            }
+            // The UI consumes the fault; never write to a pipe from CPAL.
+            overflowed.store(true, Ordering::Release);
         }
         Err(TrySendError::Disconnected(_)) => consumer_gone.store(true, Ordering::Release),
     }

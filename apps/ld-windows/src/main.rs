@@ -54,6 +54,7 @@ pub(crate) mod app {
 
     pub enum UiEvent {
         Tick,
+        DesktopLost,
         Cancel,
         Exit,
         Admin,
@@ -645,7 +646,24 @@ pub(crate) mod app {
             }
             while let Ok(event) = ui_receiver.try_recv() {
                 match event {
+                    UiEvent::DesktopLost=>{
+                        mouse_hook.reset_pressed();
+                        while hotkey_events.try_recv().is_ok(){}
+                        silence_finish=None;
+                        cancel_session(&mut machine,&mut session,&mut capture,&worker_sender,Some(&mut window),&voice_settings,"桌面已切换，听写已取消");
+                        drop(capture.take());
+                    }
                     UiEvent::Tick => {
+                        if session.as_ref().is_some_and(|live|
+                            !win32::input_desktop_available() || (!live.finalizing && live.started_at.elapsed()>=Duration::from_secs(30*60))) {
+                            mouse_hook.reset_pressed();
+                            while hotkey_events.try_recv().is_ok(){}
+                            silence_finish=None;
+                            cancel_session(&mut machine,&mut session,&mut capture,&worker_sender,Some(&mut window),&voice_settings,"桌面不可用或达到 30 分钟上限");
+                            drop(capture.take());
+                            window.notify("听写已取消","桌面已切换或录音已达 30 分钟，已停止采集。");
+                            continue;
+                        }
                         if let Some(summary) = mouse_hook.take_mouse_diagnostics() {
                             note(&summary);
                         }
