@@ -36,6 +36,7 @@ pub(crate) struct RecordingIndicator {
     frames: Vec<Vec<u8>>,
     opacity: u8,
     started: Instant,
+    retry_at: Option<Instant>,
     presented: Option<(usize, i32, i32)>,
 }
 
@@ -45,11 +46,20 @@ impl RecordingIndicator {
             return Ok(None);
         }
         let mut indicator = Self::create((opacity * 255.0).round() as u8)?;
-        indicator.update()?;
+        if let Err(error) = indicator.update() {
+            crate::app::note_error(&format!("录音提示首次更新失败，稍后重试：{error}"));
+        }
         Ok(Some(indicator))
     }
 
     fn create(opacity: u8) -> Result<Self, String> {
+        Self::allocate(
+            opacity,
+            #[cfg(test)]
+            false,
+        )
+    }
+    fn allocate(opacity: u8, #[cfg(test)] fail_after_bitmap: bool) -> Result<Self, String> {
         let frames = FRAMES
             .into_iter()
             .map(decode_frame)
@@ -63,6 +73,7 @@ impl RecordingIndicator {
             frames,
             opacity,
             started: Instant::now(),
+            retry_at: None,
             presented: None,
         };
         unsafe {
@@ -105,6 +116,10 @@ impl RecordingIndicator {
             if this.bitmap.is_null() || pixels.is_null() {
                 return Err(last_error("CreateDIBSection"));
             }
+            #[cfg(test)]
+            if fail_after_bitmap {
+                return Err("injected bitmap failure".to_string());
+            }
             this.pixels = pixels.cast();
             let previous = SelectObject(this.dc, this.bitmap);
             if previous.is_null() {
@@ -116,6 +131,16 @@ impl RecordingIndicator {
     }
 
     pub(crate) fn update(&mut self) -> Result<(), String> {
+        if self.retry_at.is_some_and(|when| Instant::now() < when) {
+            return Ok(());
+        }
+        let result = self.present();
+        self.retry_at = result
+            .is_err()
+            .then(|| Instant::now() + std::time::Duration::from_secs(1));
+        result
+    }
+    fn present(&mut self) -> Result<(), String> {
         let mut cursor = POINT::default();
         if unsafe { GetCursorPos(&mut cursor) } == 0 {
             return Ok(());
@@ -252,4 +277,33 @@ fn indicator_position(cursor: POINT) -> POINT {
 
 fn last_error(operation: &str) -> String {
     format!("{operation}: {}", std::io::Error::last_os_error())
+}
+
+#[test]
+#[ignore = "isolated per-process USER/GDI counters, hidden windows only"]
+fn hidden_indicator_releases_windows_and_bitmaps_even_after_allocation_failure() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS,
+    };
+    let counts = || unsafe {
+        (
+            GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS),
+            GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS),
+        )
+    };
+    drop(RecordingIndicator::create(128).unwrap());
+    let before = counts();
+    for _ in 0..64 {
+        let held = RecordingIndicator::create(128).unwrap();
+        let active = counts();
+        assert!(active.0 > before.0 && active.1 > before.1);
+        drop(held);
+        assert_eq!(
+            RecordingIndicator::allocate(128, true).err().as_deref(),
+            Some("injected bitmap failure")
+        );
+    }
+    let after = counts();
+    eprintln!("hidden indicator: 64 normal + 64 partial allocation failures, (GDI, USER) before={before:?} after={after:?}");
+    assert_eq!(before, after);
 }

@@ -118,6 +118,21 @@ mod tests {
     }
 
     #[test]
+    fn capture_budget_stops_at_64_and_preserves_existing_audio() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        for n in 0..63 {
+            std::fs::write(root.join(format!("{n}.WAV")), b"original").unwrap();
+        }
+        std::fs::write(root.join("unrelated.txt"), b"keep").unwrap();
+        drop(WavCapture::create(&root.join("last.wav")).unwrap());
+        assert!(WavCapture::create(&root.join("overflow.wav")).is_err());
+        assert!(!root.join("overflow.wav").exists());
+        assert_eq!(std::fs::read(root.join("0.WAV")).unwrap(), b"original");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn capture_path_from_treats_absent_empty_and_whitespace_as_off() {
         assert_eq!(capture_path_from(None), None);
         assert_eq!(capture_path_from(Some("")), None);

@@ -646,20 +646,27 @@ pub(crate) mod app {
         // unreadable or invalid `hotkey` value surfaces as a bubble and falls
         // back to the MOUSE5 default rather than blocking startup.
         let settings_path = runtime_settings_path();
-        let mut voice_settings = read_voice_settings(&settings_path).unwrap_or_else(|error| {
-            window.notify("听写键配置错误", &error.to_string());
-            VoiceSettings::default()
-        });
-        let mut settings_mtime = std::fs::metadata(&settings_path)
+        let mut settings_reload = SettingsReload::default();
+        let initial_stamp = std::fs::metadata(&settings_path)
             .ok()
-            .and_then(|meta| meta.modified().ok());
-        let (mut mouse_hook, mut hotkey_events, control_tx) = DEBUG_LOG.with(|log| {
-            MouseHook::start_bindings(
-                &voice_settings.hotkey,
-                voice_settings.snippet_hotkey.as_ref(),
-                log,
-            )
-        })?;
+            .and_then(|m| m.modified().ok());
+        let mut voice_settings = match read_voice_settings(&settings_path) {
+            Ok(settings) => {
+                settings_reload.commit(initial_stamp);
+                settings
+            }
+            Err(error) => {
+                let message = error.to_string();
+                settings_reload.warn_once(initial_stamp, &message);
+                window.notify("听写键配置错误", &message);
+                VoiceSettings::default()
+            }
+        };
+        let (mut mouse_hook, mut hotkey_events, control_tx) = MouseHook::start_bindings(
+            &voice_settings.hotkey,
+            voice_settings.snippet_hotkey.as_ref(),
+            &DEBUG_LOG,
+        )?;
         // Debug-only control pipe: the resident instance owns the named pipe
         // and a pid lock file so one-shot CLI clients can find exactly one
         // instance. Release builds keep the sender unused.
@@ -828,7 +835,7 @@ pub(crate) mod app {
                             last_poll = Instant::now();
                             reload_voice_settings_if_changed(
                                 &settings_path,
-                                &mut settings_mtime,
+                                &mut settings_reload,
                                 &mut voice_settings,
                                 &mut mouse_hook,
                                 &mut hotkey_events,
@@ -1488,7 +1495,12 @@ pub(crate) mod app {
                     None => {}
                 }
             }
-            thread::sleep(Duration::from_millis(5));
+            // Keep recording responsive without polling an idle tray at 200 Hz.
+            thread::sleep(Duration::from_millis(if session.is_none() {
+                15
+            } else {
+                5
+            }));
         }
 
         cancel_session(
@@ -1599,10 +1611,11 @@ pub(crate) mod app {
             .map_err(|error| format!("无法打开本地词库或建立识别配置：{error}"))
     }
 
+    // All threads must rotate the same file handle and byte counter.
+    static DEBUG_LOG: std::sync::LazyLock<ld_core::debug_log::DebugLog> =
+        std::sync::LazyLock::new(|| ld_core::debug_log::DebugLog::open("ld-windows-debug.log"));
+
     thread_local! {
-        /// Debug-only file log shared by every diagnostic site in this process.
-        static DEBUG_LOG: ld_core::debug_log::DebugLog =
-            ld_core::debug_log::DebugLog::open("ld-windows-debug.log");
         /// Monotonic cancel counter: late worker errors are recorded against
         /// the generation that tore the session down (gate13b late-failed fix).
         static CANCEL_GENERATION: std::cell::Cell<u64> = std::cell::Cell::new(0);
@@ -1613,12 +1626,12 @@ pub(crate) mod app {
     /// unchanged; nothing here carries audio, transcripts or credentials.
     pub(crate) fn note(message: &str) {
         eprintln!("{message}");
-        DEBUG_LOG.with(|log| log.log("INFO", message));
+        DEBUG_LOG.log("INFO", message);
     }
 
     pub(crate) fn note_error(message: &str) {
         eprintln!("{message}");
-        DEBUG_LOG.with(|log| log.log("ERROR", message));
+        DEBUG_LOG.log("ERROR", message);
     }
 
     fn action_name(action: Option<ld_core::hotkey::HotkeyAction>) -> &'static str {
@@ -1822,10 +1835,54 @@ pub(crate) mod app {
         }
     }
 
+    #[derive(Default)]
+    struct SettingsReload {
+        // A missing file is a valid, distinct applied state.
+        applied: Option<Option<SystemTime>>,
+        warned: Option<(Option<SystemTime>, String)>,
+    }
+    impl SettingsReload {
+        fn commit(&mut self, stamp: Option<SystemTime>) {
+            self.applied = Some(stamp);
+            self.warned = None;
+        }
+        fn needs_read(&self, stamp: Option<SystemTime>) -> bool {
+            self.applied != Some(stamp)
+        }
+        fn warn_once(&mut self, stamp: Option<SystemTime>, error: &str) -> bool {
+            if self
+                .warned
+                .as_ref()
+                .is_some_and(|(seen, msg)| *seen == stamp && msg == error)
+            {
+                return false;
+            }
+            self.warned = Some((stamp, error.to_owned()));
+            true
+        }
+    }
+
+    #[test]
+    fn failed_settings_version_keeps_retrying_without_notification_spam() {
+        let mut state = SettingsReload::default();
+        let t = Some(SystemTime::now());
+        assert!(state.needs_read(None));
+        assert!(state.warn_once(t, "read failure"));
+        assert!(!state.warn_once(t, "read failure"));
+        assert!(state.needs_read(t));
+        assert!(state.warn_once(t, "hook unavailable"));
+        assert!(state.needs_read(t));
+        state.commit(t);
+        assert!(!state.needs_read(t));
+        assert!(state.needs_read(None));
+        state.commit(None);
+        assert!(!state.needs_read(None));
+    }
+
     /// Apply settings between sessions. Hook changes follow the same idle boundary.
     fn reload_voice_settings_if_changed(
         settings_path: &Path,
-        settings_mtime: &mut Option<SystemTime>,
+        reload: &mut SettingsReload,
         current: &mut VoiceSettings,
         hook: &mut MouseHook,
         events: &mut Receiver<HotkeyEvent>,
@@ -1837,31 +1894,34 @@ pub(crate) mod app {
         let mtime = std::fs::metadata(settings_path)
             .ok()
             .and_then(|meta| meta.modified().ok());
-        if mtime == *settings_mtime {
+        if !reload.needs_read(mtime) {
             return;
         }
         let next = match read_voice_settings(settings_path) {
             Ok(next) => next,
             Err(error) => {
-                window.notify("听写键配置错误", &error.to_string());
+                let message = error.to_string();
+                if reload.warn_once(mtime, &message) {
+                    window.notify("听写键配置错误", &message);
+                }
                 return;
             }
         };
         if next.hotkey != current.hotkey || next.snippet_hotkey != current.snippet_hotkey {
             let install = |settings: &VoiceSettings| {
-                DEBUG_LOG.with(|log| {
-                    MouseHook::start_bindings(
-                        &settings.hotkey,
-                        settings.snippet_hotkey.as_ref(),
-                        log,
-                    )
-                })
+                MouseHook::start_bindings(
+                    &settings.hotkey,
+                    settings.snippet_hotkey.as_ref(),
+                    &DEBUG_LOG,
+                )
             };
             // Register first. Keep the previous registration alive on failure.
             let (new_hook, receiver, control) = match install(&next) {
                 Ok(ok) => ok,
                 Err(error) => {
-                    window.notify("听写键切换失败", &error);
+                    if reload.warn_once(mtime, &error) {
+                        window.notify("听写键切换失败", &error);
+                    }
                     return;
                 }
             };
@@ -1876,7 +1936,7 @@ pub(crate) mod app {
         // start/stop/rebind the WebSocket server only between sessions.
         let desired_port = next.server_enabled.then_some(next.server_port);
         crate::ws_server::reconfigure(ws_server, server_model_dir, desired_port);
-        *settings_mtime = mtime;
+        reload.commit(mtime);
         *current = next;
         window.set_status(&ready_status(current), false);
     }
