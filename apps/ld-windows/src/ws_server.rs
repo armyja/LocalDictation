@@ -132,9 +132,10 @@ fn run_server(model_dir: PathBuf, port: u16, shutdown: Arc<AtomicBool>) {
     let engine = Arc::new(engine);
     let mut clients: Vec<(TcpStream, JoinHandle<()>)> = Vec::new();
     while !shutdown.load(Ordering::Relaxed) {
+        // Close the control duplicate even if no new client ever connects.
+        clients.retain(|(_, job)| !job.is_finished());
         match listener.accept() {
             Ok((stream, _)) => {
-                clients.retain(|(_, job)| !job.is_finished());
                 if clients.len() >= MAX_CLIENTS || stream.set_nonblocking(false).is_err() {
                     continue;
                 }
@@ -416,10 +417,13 @@ fn commit_session<'a>(
     if session.is_none() {
         *session = Some(engine.open(&[]));
     }
-    let final_text = session
-        .as_mut()
-        .and_then(|s| s.finish().ok())
-        .unwrap_or_default();
+    let Some(final_text) = session.as_mut().and_then(|s| s.finish().ok()) else {
+        send_json(
+            writer,
+            &json!({"type":"error","error":{"message":"transcription failed"}}),
+        );
+        return false;
+    };
     let item = next_item_id(item_id, item_seq);
     *item_id = None;
     if !send_json(
@@ -592,12 +596,17 @@ fn handle_connection(stream: TcpStream, engine: Arc<XasrEngine>, shutdown: Arc<A
                         let audio_b64 = msg.get("audio").and_then(Value::as_str).unwrap_or("");
                         let cleaned: String =
                             audio_b64.chars().filter(|c| !c.is_whitespace()).collect();
-                        let Ok(bytes) = BASE64.decode(cleaned) else {
-                            continue;
-                        };
-                        if !bytes.len().is_multiple_of(2) {
+                        let Some(bytes) = BASE64
+                            .decode(cleaned)
+                            .ok()
+                            .filter(|b| b.len().is_multiple_of(2))
+                        else {
+                            send_json(
+                                &mut writer,
+                                &json!({"type":"error","error":{"message":"expected base64 PCM16"}}),
+                            );
                             break;
-                        }
+                        };
                         let pcm16: Vec<i16> = bytes
                             .chunks_exact(2)
                             .map(|c| i16::from_le_bytes([c[0], c[1]]))
@@ -614,7 +623,11 @@ fn handle_connection(stream: TcpStream, engine: Arc<XasrEngine>, shutdown: Arc<A
                             continue;
                         };
                         let Ok(update) = sess.feed(&samples) else {
-                            continue;
+                            send_json(
+                                &mut writer,
+                                &json!({"type":"error","error":{"message":"audio processing failed"}}),
+                            );
+                            break;
                         };
                         let snapshot = update.preview;
                         if !snapshot.is_empty() && snapshot != last_partial {
@@ -781,7 +794,9 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let mut server = spawn(PathBuf::from(model_dir), port);
+        let model_dir = PathBuf::from(model_dir);
+        let wav = ld_core::load_wav(&model_dir.join("test_wavs").join("0.wav")).unwrap();
+        let mut server = spawn(model_dir, port);
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         // The server thread loads the model before binding; poll until ready.
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -846,6 +861,31 @@ mod tests {
             read_json_msg(&mut second, &mut Vec::new()).unwrap()["type"],
             "session.updated"
         );
+        // The idle peer must not starve a real transcription on this socket.
+        second
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut replies = Vec::new();
+        for block in wav.samples.chunks(16_000) {
+            let pcm = block
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect::<Vec<_>>();
+            send(
+                &mut second,
+                &json!({"type":"input_audio_buffer.append","audio":BASE64.encode(pcm)}),
+            );
+        }
+        send(&mut second, &json!({"type":"input_audio_buffer.commit"}));
+        loop {
+            let response =
+                read_json_msg(&mut second, &mut replies).expect("second client progress");
+            assert_ne!(response["type"], "error");
+            if response["type"] == "conversation.item.input_audio_transcription.completed" {
+                assert!(!response["transcript"].as_str().unwrap().trim().is_empty());
+                break;
+            }
+        }
         // 0.5 s of silence as PCM16/base64, then commit.
         let pcm = vec![0u8; 16_000];
         send(
