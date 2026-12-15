@@ -332,7 +332,24 @@ pub fn extract_context_tokens(text: &str, start: usize, end: usize, window: usiz
     if text.is_empty() || end <= start {
         return Vec::new();
     }
-    let spans = segment_tokens(text);
+    // A fallback tokenizer groups a whole Han sentence. Split at the
+    // confirmed span first, or both neighbours disappear for Chinese-only
+    // sentences. Keep only the adjacent four Han characters on each side.
+    let before: String = text.chars().take(start).collect();
+    let after: String = text.chars().skip(end).collect();
+    let adjacent = |token: &str, left: bool| {
+        let token = token.trim();
+        if token.chars().all(is_han) {
+            let skip = if left {
+                token.chars().count().saturating_sub(4)
+            } else {
+                0
+            };
+            token.chars().skip(skip).take(4).collect::<String>()
+        } else {
+            token.to_owned()
+        }
+    };
     let keep = |token: &str| -> bool {
         let token = token.trim();
         // Python set membership is exact: only a one-character stopword token
@@ -341,17 +358,17 @@ pub fn extract_context_tokens(text: &str, start: usize, end: usize, window: usiz
             && !is_punctuation_only(token)
             && !(token.chars().count() == 1 && STOP_CONTEXT.contains(token))
     };
-    let left: Vec<String> = spans
+    let left: Vec<String> = segment_tokens(&before)
         .iter()
-        .filter(|(_a, b, tok)| *b <= start && keep(tok))
-        .map(|(_, _, tok)| tok.trim().to_string())
+        .filter(|(_, _, tok)| keep(tok))
+        .map(|(_, _, tok)| adjacent(tok, true))
         .rev()
         .take(window)
         .collect();
-    let right: Vec<String> = spans
+    let right: Vec<String> = segment_tokens(&after)
         .iter()
-        .filter(|(a, _b, tok)| *a >= end && keep(tok))
-        .map(|(_, _, tok)| tok.trim().to_string())
+        .filter(|(_, _, tok)| keep(tok))
+        .map(|(_, _, tok)| adjacent(tok, false))
         .take(window)
         .collect();
     // dict.fromkeys order-preserving dedup over left ++ right.
@@ -829,6 +846,18 @@ mod tests {
     fn english_syllable_replacements_apply_sequentially() {
         let keys = english_phonetic_keys("tion");
         assert!(keys.iter().any(|k| k == &vec!["shen".to_string()]));
+    }
+
+    #[test]
+    fn han_context_is_bounded_at_both_span_edges() {
+        assert_eq!(
+            extract_context_tokens("很长的前缀心底很长的后缀", 5, 7, 3),
+            ["长的前缀", "很长的后"]
+        );
+        assert_eq!(
+            extract_context_tokens("我发自心底感谢你", 3, 5, 3),
+            ["我发自", "感谢你"]
+        );
     }
 
     #[test]

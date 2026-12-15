@@ -1597,6 +1597,60 @@ mod tests {
     }
 
     #[test]
+    fn undo_in_one_context_preserves_the_reading_for_other_sentences() {
+        let (_dir, db) = temp_suggest_db("undo-reading");
+        let make = || RuntimeProfile::build(suggest_settings(), &db, &[]).unwrap();
+        let phrase = "我发自心底感谢你";
+        let wrong = "心底";
+        let hit = crate::correction_protocol::PostFinalSuggestion {
+            wrong: wrong.into(),
+            idx: phrase.find(wrong).unwrap(),
+            typed: phrase.into(),
+            candidates: vec!["Cindy".into()],
+            tail_units: 0,
+            tail_suffix: String::new(),
+        };
+        let nearby = hit.nearby_tokens();
+        assert!(nearby.len() >= 2);
+        db.remember_reading(wrong, "Cindy", "test", &nearby)
+            .unwrap();
+        let before = make();
+        let (mistake, applied) = crate::finalize_text(&before, phrase, true, None, None, &[], "");
+        assert_eq!(applied.len(), 1);
+        assert!(mistake.contains("Cindy"));
+        let restored = mistake.replace("Cindy", wrong);
+        let outcome = before
+            .learn_from_post_voice_edit(&crate::edit_learning::LearnRequest {
+                raw_text: phrase,
+                final_text: &mistake,
+                edited_text: &restored,
+                utterance_id: "case-undo",
+                app_id: "test",
+                source: "edit-watch",
+            })
+            .unwrap();
+        assert!(outcome.db_changed);
+        assert!(db.load_corrections().unwrap().is_empty());
+        let after = make();
+        let (kept, applied) = crate::finalize_text(&after, phrase, true, None, None, &[], "");
+        assert!(applied.is_empty());
+        assert_eq!(kept, restored);
+        assert!(
+            crate::correction_protocol::find_post_final_suggestion(phrase, "", &after, 0, 24)
+                .is_none()
+        );
+        let hit = crate::correction_protocol::find_post_final_suggestion(
+            "通知新迪开会",
+            "",
+            &after,
+            0,
+            24,
+        )
+        .unwrap();
+        assert_eq!(hit.candidates[0], "Cindy");
+    }
+
+    #[test]
     fn suggestions_without_any_recall_is_empty() {
         let (_dir, db) = temp_suggest_db("empty");
         let profile = RuntimeProfile::build(suggest_settings(), &db, &[]).unwrap();

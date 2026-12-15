@@ -30,6 +30,22 @@ pub struct PostFinalSuggestion {
     pub typed: String,
 }
 
+impl PostFinalSuggestion {
+    /// The bar does not need to retain the utterance, clipboard or document.
+    pub fn nearby_tokens(&self) -> Vec<String> {
+        let Some((before, _)) = self.typed.split_once(&self.wrong) else {
+            return Vec::new();
+        };
+        let start = before.chars().count();
+        crate::phonetic::extract_context_tokens(
+            &self.typed,
+            start,
+            start + self.wrong.chars().count(),
+            3,
+        )
+    }
+}
+
 /// `correction_bar.find_post_final_suggestion`: scan the finalized text for a
 /// unique short span whose top suggestion is a known pair or scores high.
 pub fn find_post_final_suggestion(

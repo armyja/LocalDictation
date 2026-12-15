@@ -112,6 +112,7 @@ impl App for CorrectionApp {
                     self.select_candidate(&candidate);
                 }
             }
+            ui.text("记住读法和附近的搭配，供以后推荐候选。");
             if ui.button("应用并记住").clicked() {
                 self.send("apply", true);
             }

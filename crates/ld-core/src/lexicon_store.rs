@@ -289,6 +289,44 @@ impl LexiconDb {
         Ok(())
     }
 
+    /// The correction bar confirms a reading in context, never a global
+    /// substitution. Commit the word, bounded evidence and ignore reset together.
+    pub fn remember_reading(
+        &self,
+        wrong: &str,
+        right: &str,
+        app_id: &str,
+        nearby: &[String],
+    ) -> Result<(), StoreError> {
+        let (wrong, right) = (wrong.trim(), right.trim());
+        if wrong.is_empty() || right.is_empty() || wrong == right {
+            return Err(StoreError("请填写不同的原词和正确词".into()));
+        }
+        let mut conn = self.connect(true)?;
+        let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if is_app_ignored(&db, app_id)? {
+            return Err(StoreError("当前应用已暂停记录".into()));
+        }
+        let now = time_ns();
+        upsert_entry(&db, right, wrong, "correction-bar", "", Some(now))?;
+        db.execute("DELETE FROM candidate_suppression WHERE term=?", [right])?;
+        db.execute("INSERT INTO correction_events(event_type,original,revised,wrong_span,right_span,app_id,source,created_at)
+            VALUES ('hotword',?1,?2,?1,?2,?3,'correction-bar',?4)", params![wrong,right,app_id,now])?;
+        let mut unique = std::collections::BTreeSet::new();
+        for token in nearby.iter().take(6).map(|s| s.trim()) {
+            if token != right
+                && token != wrong
+                && (1..=8).contains(&token.chars().count())
+                && unique.insert(token)
+            {
+                db.execute("INSERT INTO context_evidence(term,token,polarity,count,updated_at) VALUES(?,?,1,1,?)
+                    ON CONFLICT(term,token,polarity) DO UPDATE SET count=count+1, updated_at=MAX(updated_at,excluded.updated_at)",params![right,token,now])?;
+            }
+        }
+        db.commit()?;
+        Ok(())
+    }
+
     /// `confirm`.
     #[allow(clippy::too_many_arguments)]
     pub fn confirm(
@@ -1805,6 +1843,9 @@ impl LexiconDb {
         }
         let now = now_ns.unwrap_or_else(time_ns);
         let database = self.connect(true)?;
+        if is_app_ignored(&database, app_id)? {
+            return Ok(0);
+        }
         database.execute(
             "INSERT INTO candidate_suppression VALUES (?, 1, ?)
              ON CONFLICT(term) DO UPDATE SET
@@ -2407,6 +2448,44 @@ mod tests {
         assert!(has_table(&database, "context_evidence").unwrap());
         assert!(has_table(&database, "candidate_suppression").unwrap());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bar_learning_keeps_readings_local_to_candidates_and_honors_history() {
+        let (db, path) = temp_db("bar-reading");
+        db.set_app_history_enabled("private", false).unwrap();
+        let nearby = vec![
+            "消息".into(),
+            "消息".into(),
+            "不应该写入这个很长的句子".into(),
+        ];
+        assert!(db
+            .remember_reading("心底", "Cindy", "private", &nearby)
+            .is_err());
+        assert_eq!(
+            db.record_candidate_ignore("Cindy", "private", "correction-bar", None)
+                .unwrap(),
+            0
+        );
+        assert!(db.list_events(10).unwrap().is_empty());
+        assert!(db.list_entries().unwrap().is_empty());
+        db.record_candidate_ignore("Cindy", "chat", "correction-bar", None)
+            .unwrap();
+        db.remember_reading("心底", "Cindy", "chat", &nearby)
+            .unwrap();
+        db.remember_reading("新迪", "Cindy", "chat", &[]).unwrap();
+        assert!(db.load_suppressed_counts().unwrap().is_empty());
+        assert!(db.load_corrections().unwrap().is_empty());
+        assert_eq!(db.list_entries().unwrap()[0].aliases.len(), 2);
+        let scores = db.context_scores(None).unwrap();
+        assert_eq!(scores["Cindy"].pos.len(), 1);
+        assert_eq!(scores["Cindy"].pos["消息"], 1);
+        assert!(!db
+            .export_bundle()
+            .unwrap()
+            .to_string()
+            .contains("很长的句子"));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

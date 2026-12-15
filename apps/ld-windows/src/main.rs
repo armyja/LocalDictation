@@ -1094,12 +1094,13 @@ pub(crate) mod app {
                                                 if let Some(suggestion)=ld_core::correction_protocol::find_post_final_suggestion(&segment,"",&profile,now_ns_for_bar(),24){
                                                     let (start,end)=ld_core::correction_protocol::wrong_span_utf16(&segment,&suggestion);
                                                     if current_output_focus()!=expected{return;}
+                                                    let nearby=suggestion.nearby_tokens();
                                                     let init=ld_core::correction_protocol::CorrectionInit{
                                                         wrong:suggestion.wrong.clone(),right:String::new(),candidates:suggestion.candidates,
                                                         personal_terms:Vec::new(),notice:String::new(),replace_mode:"native".into(),title_prefix:"刚才".into(),
                                                         hide_expand:true,auto_dismiss_ms:4500,rect:None,has_rect:false
                                                     };
-                                                    if spawn_correction_session(settings.clone(),init,focus.focus,start,end,suggestion.wrong,None).is_some(){return;}
+                                                    if spawn_correction_session(settings.clone(),init,focus.focus,start,end,suggestion.wrong,None,app_id.clone(),nearby).is_some(){return;}
                                                 }
                                                 let _ =
                                                     sender.send(WorkerCommand::EditWatchArmed {
@@ -2007,7 +2008,6 @@ pub(crate) mod app {
             return None;
         };
         let (active, control) = target.target_ids();
-        let _ = active;
         // gate35: the keyboard tier's apply state is captured once, after the
         // commit write, and travels owned into the correction-bar thread.
         let apply_state = target.capture_apply_state();
@@ -2032,6 +2032,8 @@ pub(crate) mod app {
             end,
             suggestion.wrong.clone(),
             apply_state,
+            win32::foreground_process_name(active).unwrap_or_default(),
+            suggestion.nearby_tokens(),
         )?;
         note(&format!(
             "diag correction bar: offered wrong_len={} candidates={}",
@@ -2335,7 +2337,7 @@ pub(crate) mod app {
     /// Run one correction bar process: write the init payload to its stdin,
     /// read request lines from its stdout and answer with apply/remember/
     /// suggest replies. The document replacement goes through the raw control
-    /// handle; the lexicon write uses `LexiconDb::confirm`.
+    /// handle. Remembering stores a reading and local context tokens.
     #[cfg(windows)]
     fn spawn_correction_session(
         settings_path: PathBuf,
@@ -2345,6 +2347,8 @@ pub(crate) mod app {
         end: usize,
         expected_wrong: String,
         apply_state: Option<crate::input::KeyboardApplyState>,
+        app_id: String,
+        nearby: Vec<String>,
     ) -> Option<crate::input::CorrInjectChannel> {
         use std::io::{BufRead, Write};
         use std::process::{Command, Stdio};
@@ -2409,6 +2413,18 @@ pub(crate) mod app {
             let db = ld_core::lexicon_store::LexiconDb::new(ld_core::lexicon_store::lexicon_path(
                 &settings_path,
             ));
+            let can_learn = || {
+                ld_core::settings_write::read_learning_enabled(&settings_path).unwrap_or(false)
+                    && !db.is_app_history_disabled(&app_id).unwrap_or(true)
+            };
+            let remember_pair = |wrong: &str, right: &str| {
+                let tokens = if wrong == expected_wrong {
+                    nearby.as_slice()
+                } else {
+                    &[]
+                };
+                db.remember_reading(wrong, right, &app_id, tokens)
+            };
             while let Ok(line) = line_rx.recv() {
                 let request =
                     match ld_core::correction_protocol::parse_correction_request(line.trim()) {
@@ -2489,11 +2505,9 @@ pub(crate) mod app {
                         // writes the lexicon only after the replacement
                         // succeeded; [`ld_core::correction_protocol::
                         // apply_decision`] pins that ordering.
-                        let learning_on = profile
-                            .as_ref()
-                            .is_some_and(|profile| profile.learning_enabled());
+                        let learning_on = can_learn();
                         let confirmed = if remember && applied.is_ok() && learning_on {
-                            match db.confirm(&wrong, &right, "", "manual", "", &wrong, &right) {
+                            match remember_pair(&wrong, &right) {
                                 Ok(()) => Ok(()),
                                 Err(error) => Err(error.to_string()),
                             }
@@ -2536,11 +2550,9 @@ pub(crate) mod app {
                         .to_string()
                     }
                     CorrectionRequest::RememberOnly { wrong, right } => {
-                        let learning_on = profile
-                            .as_ref()
-                            .is_some_and(|profile| profile.learning_enabled());
+                        let learning_on = can_learn();
                         let error = if learning_on {
-                            match db.confirm(&wrong, &right, "", "manual", "", &wrong, &right) {
+                            match remember_pair(&wrong, &right) {
                                 Ok(()) => String::new(),
                                 Err(error) => error.to_string(),
                             }
@@ -2559,13 +2571,14 @@ pub(crate) mod app {
                             .to_string()
                     }
                     CorrectionRequest::Cancel | CorrectionRequest::Expand => {
-                        if matches!(request, CorrectionRequest::Cancel)
-                            && ld_core::settings_write::read_learning_enabled(&settings_path)
-                                .unwrap_or(false)
-                        {
+                        if matches!(request, CorrectionRequest::Cancel) && can_learn() {
                             if let Some(term) = &offered {
-                                let _ =
-                                    db.record_candidate_ignore(term, "", "correction-bar", None);
+                                let _ = db.record_candidate_ignore(
+                                    term,
+                                    &app_id,
+                                    "correction-bar",
+                                    None,
+                                );
                             }
                         }
                         serde_json::json!({"action":"apply_result","error":"","close":true})

@@ -252,8 +252,9 @@ fn eval_cases(path: &Path, before: &Path, after: &Path) -> Result<Value, String>
     let old = ld_core::settings_read::load_runtime_profile(before)?;
     let new = ld_core::settings_read::load_runtime_profile(after)?;
     let mut samples = [Vec::new(), Vec::new()];
-    let (mut fixed, mut regressed, mut negative, mut false_replacements, mut top5) =
-        (0, 0, 0, 0, 0);
+    let (mut fixed, mut regressed, mut negative, mut false_replacements) = (0, 0, 0, 0);
+    let mut top1 = [0; 2];
+    let mut top5 = [0; 2];
     let file = File::open(path).map_err(|e| e.to_string())?;
     for (i, line) in io::BufReader::new(file).lines().enumerate() {
         let line = line.map_err(|e| e.to_string())?;
@@ -269,7 +270,24 @@ fn eval_cases(path: &Path, before: &Path, after: &Path) -> Result<Value, String>
             let start = Instant::now();
             let (output, _) = ld_core::finalize_text(profile, raw, true, None, None, &[], "");
             samples[idx].push(start.elapsed().as_micros() as u64);
-            correct[idx] = output.trim_end_matches('。') == expected.trim_end_matches('。');
+            let expected_text = expected.trim_end_matches('。');
+            correct[idx] = output.trim_end_matches('。') == expected_text;
+            // Measure the same span and vetoes as the correction bar. A name
+            // elsewhere in the list must not count as a correct sentence.
+            if raw != expected {
+                if let Some(hit) = ld_core::correction_protocol::find_post_final_suggestion(
+                    &output, "", profile, 0, 24,
+                ) {
+                    if let Some(rank) = hit.candidates.iter().take(5).position(|term| {
+                        let mut candidate = output.clone();
+                        candidate.replace_range(hit.idx..hit.idx + hit.wrong.len(), term);
+                        candidate.trim_end_matches('。') == expected_text
+                    }) {
+                        top1[idx] += usize::from(rank == 0);
+                        top5[idx] += 1;
+                    }
+                }
+            }
         }
         if !correct[0] && correct[1] {
             fixed += 1;
@@ -282,13 +300,6 @@ fn eval_cases(path: &Path, before: &Path, after: &Path) -> Result<Value, String>
             if !correct[1] {
                 false_replacements += 1;
             }
-        } else if new
-            .suggestions(raw, "", 0)
-            .iter()
-            .take(5)
-            .any(|t| t == expected)
-        {
-            top5 += 1;
         }
     }
     let n = samples[0].len();
@@ -299,9 +310,12 @@ fn eval_cases(path: &Path, before: &Path, after: &Path) -> Result<Value, String>
         v.sort_unstable();
         v[(n * 95).div_ceil(100) - 1]
     });
+    let false_rate = (negative != 0).then(|| false_replacements as f64 / negative as f64);
     Ok(
-        json!({"cases":n,"fixed":fixed,"regressed":regressed,"negatives":negative,
-        "false_replacements":false_replacements,"candidate_top5":top5,
+        json!({"false_replacement_rate":false_rate, "cases":n,"fixed":fixed,"regressed":regressed,"negatives":negative,
+        "false_replacements":false_replacements, "candidate_cases":n-negative,
+        "candidate_top1_before":top1[0],"candidate_top1":top1[1],
+        "candidate_top5_before":top5[0],"candidate_top5":top5[1],
         "p95_before_us":before_us,"p95_after_us":after_us,"p95_delta_us":after_us as i64-before_us as i64}),
     )
 }
@@ -320,6 +334,58 @@ fn eval_compares_two_profiles_without_echoing_words() {
     assert_eq!(report["fixed"], 1);
     assert_eq!(report["false_replacements"], 0);
     assert!(!report.to_string().contains("Redis"));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn eval_ranks_unseen_readings_in_sentences_and_checks_negative_controls() {
+    let root = std::env::temp_dir().join(ld_core::utterance_store::next_uuid_hex());
+    fs::create_dir(&root).unwrap();
+    let cases = root.join("sentences.jsonl");
+    let old = root.join("old.toml");
+    let new = root.join("new.toml");
+    fs::write(&old, "learning_enabled = true").unwrap();
+    fs::write(&new, "learning_enabled = true").unwrap();
+    let db = ld_core::LexiconDb::new(ld_core::lexicon_path(&new));
+    for (name, reading) in [("Redis", "瑞迪斯"), ("Cindy", "心底"), ("Armyja", "阿米佳")] {
+        db.remember_reading(reading, name, "chat", &[]).unwrap();
+    }
+    let lines = [
+        ("今天检查瑞迪思缓存", "今天检查Redis缓存"),
+        ("请给新迪发消息", "请给Cindy发消息"),
+        ("下次联系阿米家", "下次联系Armyja"),
+        ("发自心底的感谢", "发自心底的感谢"),
+        ("不要删除文件", "不要删除文件"),
+        ("版本 2", "版本 2"),
+        ("新建一个表格", "新建一个表格"),
+    ]
+    .map(|(raw, gold)| json!({"raw_text":raw,"edited_text":gold}).to_string());
+    fs::write(&cases, lines.join("\n")).unwrap();
+    let report = eval_cases(&cases, &old, &new).unwrap();
+    eprintln!("{report}");
+    assert_eq!(report["candidate_cases"], 3);
+    // Redis already has a built-in reading. Attribute only the two
+    // additional names to personalization, even when all three rank first.
+    let baseline = ld_core::settings_read::load_runtime_profile(&old).unwrap();
+    let hit = ld_core::correction_protocol::find_post_final_suggestion(
+        "今天检查瑞迪思缓存",
+        "",
+        &baseline,
+        0,
+        24,
+    )
+    .unwrap();
+    assert_eq!(hit.candidates[0], "Redis");
+    assert_eq!(report["candidate_top1_before"], 1);
+    assert_eq!(report["candidate_top5_before"], 1);
+    assert_eq!(report["candidate_top1"], 3);
+    assert_eq!(report["candidate_top5"], 3);
+    assert_eq!(report["false_replacements"], 0);
+    assert_eq!(report["negatives"], 4);
+    assert_eq!(report["false_replacement_rate"], 0.0);
+    assert_eq!(report["regressed"], 0);
+    assert_eq!(report["fixed"], 0);
+    assert!(!report.to_string().contains("Cindy"));
     fs::remove_dir_all(&root).unwrap();
 }
 
