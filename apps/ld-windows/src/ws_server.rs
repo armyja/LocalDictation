@@ -17,19 +17,16 @@
 //!   `input_audio_buffer.committed` +
 //!   `conversation.item.input_audio_transcription.completed` (`transcript`),
 //!   `session.finished`. Audio is PCM16; the native rate is 16000 Hz and any
-//!   other declared rate is resampled to 16 kHz. Any Bearer token (or none)
-//!   is accepted, matching the Python bridge.
-//!
-//! The server loads its own recognizer (same model directory as dictation)
-//! on a background thread and serves one recognition connection at a time:
-//! the shared recognizer is locked for the life of a connection.
+//!   supported rate is resampled to 16 kHz. Loopback only. Each connection
+//!   has a separate stream on the shared, thread-safe recognizer. No socket
+//!   operation can monopolize recognition.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -46,7 +43,8 @@ use crate::audio::MonoResampler;
 pub const MODEL_ID: &str = "localdictation-x-asr-480ms";
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const NATIVE_RATE: u32 = 16_000;
-const MAX_FRAME_PAYLOAD: u64 = 16 * 1024 * 1024;
+const MAX_FRAME_PAYLOAD: u64 = 2 * 1024 * 1024;
+const MAX_CLIENTS: usize = 8;
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 
 pub struct WsServerHandle {
@@ -63,7 +61,12 @@ impl WsServerHandle {
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            if thread.join().is_err() {
+                #[cfg(test)]
+                panic!("server panicked");
+                #[cfg(not(test))]
+                note_error("diag ws server stopped unexpectedly");
+            }
         }
     }
 }
@@ -104,26 +107,44 @@ fn run_server(model_dir: PathBuf, port: u16, shutdown: Arc<AtomicBool>) {
     if shutdown.load(Ordering::Relaxed) {
         return;
     }
-    let listener = match TcpListener::bind(("0.0.0.0", port)) {
-        Ok(listener) => listener,
-        Err(error) => {
-            note_error(&format!(
-                "diag ws server bind failed port={port}: {error} (port may be held by the Python server)"
-            ));
-            return;
+    let listener = loop {
+        match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+            Ok(listener) => break listener,
+            Err(error) => {
+                note_error(&format!(
+                    "diag ws bind failed port={port}: {error}; retry in 5s"
+                ));
+                for _ in 0..50 {
+                    if shutdown.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
         }
     };
     if listener.set_nonblocking(true).is_err() {
         return;
     }
-    note(&format!("diag ws server listening port={port} model={MODEL_ID}"));
-    let engine = Arc::new(Mutex::new(engine));
+    note(&format!(
+        "diag ws server listening port={port} model={MODEL_ID}"
+    ));
+    let engine = Arc::new(engine);
+    let mut clients: Vec<(TcpStream, JoinHandle<()>)> = Vec::new();
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
-                let _ = stream.set_nonblocking(false);
+                clients.retain(|(_, job)| !job.is_finished());
+                if clients.len() >= MAX_CLIENTS || stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
+                let Ok(control) = stream.try_clone() else {
+                    continue;
+                };
                 let engine = Arc::clone(&engine);
-                thread::spawn(move || handle_connection(stream, engine));
+                let stop = shutdown.clone();
+                let job = thread::spawn(move || handle_connection(stream, engine, stop));
+                clients.push((control, job));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(100));
@@ -134,6 +155,28 @@ fn run_server(model_dir: PathBuf, port: u16, shutdown: Arc<AtomicBool>) {
             }
         }
     }
+    drop(listener);
+    for (control, _) in &clients {
+        let _ = control.shutdown(std::net::Shutdown::Both);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while clients.iter().any(|(_, job)| !job.is_finished()) && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    for (_, job) in clients {
+        if job.is_finished() {
+            let _ = job.join();
+        } else {
+            note_error("diag ws native decode still draining");
+        }
+    }
+    #[cfg(test)]
+    assert_eq!(
+        Arc::strong_count(&engine),
+        1,
+        "client retained old recognizer"
+    );
     note(&format!("diag ws server stopped port={port}"));
 }
 
@@ -142,19 +185,34 @@ fn run_server(model_dir: PathBuf, port: u16, shutdown: Arc<AtomicBool>) {
 struct BufferedSocket {
     stream: TcpStream,
     buf: Vec<u8>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl BufferedSocket {
     fn fill(&mut self) -> bool {
         let mut chunk = [0u8; 16 * 1024];
-        match self.stream.read(&mut chunk) {
-            Ok(0) => false,
-            Ok(n) => {
-                self.buf.extend_from_slice(&chunk[..n]);
-                true
+        // shutdown() on a duplicate Winsock handle can leave a blocking
+        // recv pending. Poll cancellation without shortening the idle limit.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !self.shutdown.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.buf.extend_from_slice(&chunk[..n]);
+                    return true;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
+                Err(_) => break,
             }
-            Err(_) => false,
         }
+        false
     }
 
     fn read_head(&mut self) -> Option<(String, HashMap<String, String>)> {
@@ -178,11 +236,28 @@ impl BufferedSocket {
         }
     }
 
-    fn read_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+    fn read_frame(&mut self, partial: &mut Option<Vec<u8>>) -> Option<(u8, Vec<u8>)> {
         loop {
             if let Some((opcode, payload, consumed)) = decode_frame(&self.buf) {
+                let fin = self.buf[0] & 0x80 != 0;
                 self.buf.drain(..consumed);
-                return Some((opcode, payload));
+                match opcode {
+                    0 => {
+                        let data = partial.as_mut()?;
+                        if data.len() + payload.len() > MAX_FRAME_PAYLOAD as usize {
+                            return None;
+                        }
+                        data.extend(payload);
+                        if fin {
+                            return Some((1, partial.take()?));
+                        }
+                    }
+                    1 if partial.is_none() && !fin => *partial = Some(payload),
+                    1 if partial.is_none() => return Some((1, payload)),
+                    8..=10 if fin && payload.len() <= 125 => return Some((opcode, payload)),
+                    _ => return None,
+                }
+                continue;
             }
             if self.buf.len() > MAX_FRAME_PAYLOAD as usize + 18 || !self.fill() {
                 return None;
@@ -298,7 +373,9 @@ fn write_http_json(writer: &mut TcpStream, code: u16, reason: &str, obj: &Value)
 }
 
 fn send_json(writer: &mut TcpStream, obj: &Value) -> bool {
-    writer.write_all(&encode_frame(0x1, obj.to_string().as_bytes())).is_ok()
+    writer
+        .write_all(&encode_frame(0x1, obj.to_string().as_bytes()))
+        .is_ok()
 }
 
 fn short_id() -> String {
@@ -309,15 +386,12 @@ fn short_id() -> String {
     format!("{:08x}", (nanos ^ (nanos >> 32)) & 0xffff_ffff)
 }
 
-fn parse_rate(msg: &Value) -> u32 {
-    let rate = msg
-        .pointer("/session/audio/input/format/rate")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if rate == 0 || rate > 192_000 {
-        NATIVE_RATE
-    } else {
-        rate as u32
+fn parse_rate(msg: &Value) -> Option<u32> {
+    match msg.pointer("/session/audio/input/format/rate") {
+        None => Some(NATIVE_RATE),
+        Some(value) => u32::try_from(value.as_u64()?)
+            .ok()
+            .filter(|rate| (8000..=192000).contains(rate)),
     }
 }
 
@@ -348,7 +422,10 @@ fn commit_session<'a>(
         .unwrap_or_default();
     let item = next_item_id(item_id, item_seq);
     *item_id = None;
-    if !send_json(writer, &json!({"type": "input_audio_buffer.committed", "item_id": item})) {
+    if !send_json(
+        writer,
+        &json!({"type": "input_audio_buffer.committed", "item_id": item}),
+    ) {
         return false;
     }
     if !send_json(
@@ -366,9 +443,21 @@ fn commit_session<'a>(
     true
 }
 
-fn handle_connection(stream: TcpStream, engine: Arc<Mutex<XasrEngine>>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
-    let mut socket = BufferedSocket { stream, buf: Vec::new() };
+fn handle_connection(stream: TcpStream, engine: Arc<XasrEngine>, shutdown: Arc<AtomicBool>) {
+    if stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .is_err()
+        || stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .is_err()
+    {
+        return;
+    }
+    let mut socket = BufferedSocket {
+        stream,
+        buf: Vec::new(),
+        shutdown,
+    };
     let mut writer = match socket.stream.try_clone() {
         Ok(w) => w,
         Err(_) => return,
@@ -380,7 +469,12 @@ fn handle_connection(stream: TcpStream, engine: Arc<Mutex<XasrEngine>>) {
     let path = path_full.split('?').next().unwrap_or("/");
     match classify_route(path, &headers) {
         Route::Health => {
-            write_http_json(&mut writer, 200, "OK", &json!({"ok": true, "model": MODEL_ID}));
+            write_http_json(
+                &mut writer,
+                200,
+                "OK",
+                &json!({"ok": true, "model": MODEL_ID}),
+            );
             return;
         }
         Route::Models => {
@@ -402,7 +496,10 @@ fn handle_connection(stream: TcpStream, engine: Arc<Mutex<XasrEngine>>) {
             return;
         }
         Route::WebSocket => {
-            let key = headers.get("sec-websocket-key").map(String::as_str).unwrap_or("");
+            let key = headers
+                .get("sec-websocket-key")
+                .map(String::as_str)
+                .unwrap_or("");
             let response = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
                 websocket_accept(key)
@@ -413,19 +510,15 @@ fn handle_connection(stream: TcpStream, engine: Arc<Mutex<XasrEngine>>) {
         }
     }
     note(&format!("diag ws client connect path={path}"));
-    // One recognition connection at a time owns the shared recognizer.
-    let engine_guard = match engine.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut partial = None;
     let mut session: Option<XasrSession<'_>> = None;
     let mut resampler: Option<MonoResampler> = None;
     let mut item_id: Option<String> = None;
     let mut item_seq: u64 = 0;
     let mut last_partial = String::new();
 
-    'frames: loop {
-        let Some((opcode, payload)) = socket.read_frame() else {
+    'frames: while !socket.shutdown.load(Ordering::Acquire) {
+        let Some((opcode, payload)) = socket.read_frame(&mut partial) else {
             break;
         };
         match opcode {
@@ -442,19 +535,29 @@ fn handle_connection(stream: TcpStream, engine: Arc<Mutex<XasrEngine>>) {
                 let Ok(msg) = serde_json::from_slice::<Value>(&payload) else {
                     continue;
                 };
-                let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                let msg_type = msg
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 match msg_type.as_str() {
                     "session.update" => {
-                        let rate = parse_rate(&msg);
+                        let Some(rate) = parse_rate(&msg) else {
+                            send_json(
+                                &mut writer,
+                                &json!({"type":"error","error":{"message":"expected PCM rate 8000..192000"}}),
+                            );
+                            break;
+                        };
                         resampler = if rate == NATIVE_RATE {
                             None
                         } else {
-                            MonoResampler::new(rate).ok()
+                            let Ok(r) = MonoResampler::new(rate) else {
+                                break;
+                            };
+                            Some(r)
                         };
-                        if resampler.is_none() && rate != NATIVE_RATE {
-                            // Unsupported rate: fall back to native passthrough.
-                        }
-                        session = Some(engine_guard.open(&[]));
+                        session = Some(engine.open(&[]));
                         item_id = None;
                         last_partial.clear();
                         let model = msg
@@ -476,7 +579,7 @@ fn handle_connection(stream: TcpStream, engine: Arc<Mutex<XasrEngine>>) {
                     }
                     "input_audio_buffer.append" => {
                         if session.is_none() {
-                            session = Some(engine_guard.open(&[]));
+                            session = Some(engine.open(&[]));
                             resampler = None;
                             let obj = json!({
                                 "type": "session.updated",
@@ -492,6 +595,9 @@ fn handle_connection(stream: TcpStream, engine: Arc<Mutex<XasrEngine>>) {
                         let Ok(bytes) = BASE64.decode(cleaned) else {
                             continue;
                         };
+                        if !bytes.len().is_multiple_of(2) {
+                            break;
+                        }
                         let pcm16: Vec<i16> = bytes
                             .chunks_exact(2)
                             .map(|c| i16::from_le_bytes([c[0], c[1]]))
@@ -532,7 +638,7 @@ fn handle_connection(stream: TcpStream, engine: Arc<Mutex<XasrEngine>>) {
                     "input_audio_buffer.commit" => {
                         if !commit_session(
                             &mut session,
-                            &engine_guard,
+                            &engine,
                             &mut item_id,
                             &mut item_seq,
                             &mut last_partial,
@@ -545,7 +651,7 @@ fn handle_connection(stream: TcpStream, engine: Arc<Mutex<XasrEngine>>) {
                         if item_id.is_some()
                             && !commit_session(
                                 &mut session,
-                                &engine_guard,
+                                &engine,
                                 &mut item_id,
                                 &mut item_seq,
                                 &mut last_partial,
@@ -564,6 +670,8 @@ fn handle_connection(stream: TcpStream, engine: Arc<Mutex<XasrEngine>>) {
             _ => {}
         }
     }
+    drop(session);
+    drop(engine);
     note("diag ws client disconnect");
 }
 
@@ -620,10 +728,10 @@ mod tests {
     #[test]
     fn parse_rate_defaults_to_native() {
         let msg = json!({"session": {"audio": {"input": {"format": {"rate": 48000}}}}});
-        assert_eq!(parse_rate(&msg), 48000);
+        assert_eq!(parse_rate(&msg), Some(48000));
         let msg = json!({"session": {"audio": {"input": {"format": {"rate": 0}}}}});
-        assert_eq!(parse_rate(&msg), NATIVE_RATE);
-        assert_eq!(parse_rate(&json!({})), NATIVE_RATE);
+        assert_eq!(parse_rate(&msg), None);
+        assert_eq!(parse_rate(&json!({})), Some(NATIVE_RATE));
     }
 
     /// Live protocol smoke test: real model + real socket on a scratch port.
@@ -667,10 +775,12 @@ mod tests {
             }
         }
 
-        let model_dir = std::env::var("LD_WS_TEST_MODEL_DIR").unwrap_or_else(|_| {
-            r"F:\LocalDictation\models\sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05".to_string()
-        });
-        let port = 18766u16;
+        let model_dir = std::env::var("LD_WS_TEST_MODEL_DIR").unwrap();
+        let port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let mut server = spawn(PathBuf::from(model_dir), port);
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         // The server thread loads the model before binding; poll until ready.
@@ -684,7 +794,9 @@ mod tests {
                 Err(e) => panic!("server never bound port {port}: {e}"),
             }
         };
-        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         // Handshake (RFC example key → known accept value).
         stream
             .write_all(b"GET /v1/realtime HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
@@ -697,19 +809,49 @@ mod tests {
         }
         let head = String::from_utf8_lossy(&head);
         assert!(head.contains("101"), "handshake failed: {head}");
-        assert!(head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "bad accept: {head}");
+        assert!(
+            head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+            "bad accept: {head}"
+        );
 
         let mut buf: Vec<u8> = Vec::new();
         let send = |stream: &mut TcpStream, obj: &Value| {
-            stream.write_all(&client_frame(0x1, obj.to_string().as_bytes())).unwrap();
+            stream
+                .write_all(&client_frame(0x1, obj.to_string().as_bytes()))
+                .unwrap();
         };
-        send(&mut stream, &json!({"type": "session.update", "session": {"audio": {"input": {"format": {"rate": 16000}}}}}));
+        send(
+            &mut stream,
+            &json!({"type": "session.update", "session": {"audio": {"input": {"format": {"rate": 16000}}}}}),
+        );
         let msg = read_json_msg(&mut stream, &mut buf).expect("session.updated");
         assert_eq!(msg["type"], "session.updated");
 
+        // The first client stays idle with an open recognition stream.
+        let mut second = TcpStream::connect(addr).unwrap();
+        second
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        second.write_all(b"GET /v1/realtime HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: bXkga2V5\r\n\r\n").unwrap();
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\n") {
+            second.read_exact(&mut byte).unwrap();
+            response.push(byte[0]);
+        }
+        let mut first = client_frame(1, br#"{"type":"session."#);
+        first[0] &= 0x7f;
+        second.write_all(&first).unwrap();
+        second.write_all(&client_frame(0, br#"update"}"#)).unwrap();
+        assert_eq!(
+            read_json_msg(&mut second, &mut Vec::new()).unwrap()["type"],
+            "session.updated"
+        );
         // 0.5 s of silence as PCM16/base64, then commit.
         let pcm = vec![0u8; 16_000];
-        send(&mut stream, &json!({"type": "input_audio_buffer.append", "audio": BASE64.encode(pcm)}));
+        send(
+            &mut stream,
+            &json!({"type": "input_audio_buffer.append", "audio": BASE64.encode(pcm)}),
+        );
         send(&mut stream, &json!({"type": "input_audio_buffer.commit"}));
         let mut completed = None;
         for _ in 0..16 {
@@ -726,5 +868,7 @@ mod tests {
         let msg = read_json_msg(&mut stream, &mut buf).expect("session.finished");
         assert_eq!(msg["type"], "session.finished");
         server.stop();
+        assert!(matches!(second.read(&mut byte), Ok(0) | Err(_)));
+        assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err());
     }
 }

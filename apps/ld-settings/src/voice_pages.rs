@@ -393,13 +393,11 @@ impl SettingsApp {
                                     }
                                 }
                             });
-                        ui.text("开启后，本程序在 0.0.0.0:端口 对外提供与 Python 版相同的实时识别服务；本机鼠标听写照常，两者互不影响。")
-                            .text_sm();
-                        ui.text("连接格式：ws://<本机IP>:<端口>/v1/realtime（OpenAI Realtime 子集；Authorization 任意 Bearer 或不带都可以）。")
+                        ui.text("服务器仅监听本机。连接地址为 ws://127.0.0.1:<端口>/v1/realtime，不在局域网开放。")
                             .text_sm();
                         ui.text("发送（JSON 文本帧）：session.update 设置采样率；input_audio_buffer.append 发音频，audio 字段是 base64 的 PCM16 小端裸音频，可多帧连发；input_audio_buffer.commit 表示一句说完；session.finish 结束。")
                             .text_sm();
-                        ui.text("音频：PCM16，原始采样率 16000Hz；session.update 里填其他 rate 时会自动重采样到 16k，缺省按 16000。")
+                        ui.text("音频：PCM16，原始采样率 16000Hz；session.update 里填8000–192000 Hz 时会自动重采样到 16k，缺省按 16000。")
                             .text_sm();
                         ui.text("返回（JSON 文本帧）：session.updated 会话已创建；conversation.item.input_audio_transcription.delta 是增量结果（delta 新增字、snapshot 当前全文）；input_audio_buffer.committed 与 conversation.item.input_audio_transcription.completed 表示定稿（transcript 全文）；session.finished 表示结束。")
                             .text_sm();
