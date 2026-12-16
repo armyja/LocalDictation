@@ -85,6 +85,8 @@ pub struct PreviewState {
 pub struct GeneralState {
     pub live_output: bool,
     pub live_output_status: String,
+    pub polish_enabled: bool,
+    pub polish_status: String,
     /// Raw text of the binding input box.
     pub binding_input: String,
     /// Canonical form of the live binding, for display.
@@ -191,6 +193,16 @@ impl SettingsApp {
             self.general.current = ld_core::DEFAULT_HOTKEY.to_string();
             return;
         };
+        match ld_core::settings_write::read_boolean_setting(path, "polish_enabled", false) {
+            Ok(enabled) => {
+                self.general.polish_enabled = enabled;
+                self.general.polish_status.clear();
+            }
+            Err(error) => {
+                self.general.polish_enabled = false;
+                self.general.polish_status = format!("润色设置读取失败：{error}");
+            }
+        }
         match ld_core::settings_write::read_boolean_setting(path, "live_output", true) {
             Ok(enabled) => self.general.live_output = enabled,
             Err(error) => {
@@ -1165,12 +1177,32 @@ impl SettingsApp {
         }
     }
 
+    fn set_polish(&mut self, enabled: bool) {
+        let Some(path) = self.settings_path.as_deref() else {
+            self.general.polish_status = "没有设置文件路径，未保存。".into();
+            return;
+        };
+        match ld_core::save_boolean_setting(path, "polish_enabled", enabled) {
+            Ok(()) => {
+                self.general.polish_enabled = enabled;
+                self.general.polish_status.clear();
+            }
+            Err(error) => self.general.polish_status = format!("润色设置保存失败：{error}"),
+        }
+    }
+
     fn general_page(&mut self, ui: &mut Ui<'_>) {
+        let mut polish = self.general.polish_enabled;
         let mut live_output = self.general.live_output;
         ui.column().p(16).gap(10).children(|ui| {
             ui.heading("通用");
             ui.card().children(|ui| {
                 ui.column().gap(6).children(|ui| {
+                    ui.checkbox(&mut polish, "本地 LLM 润色");
+                    ui.text("仅桌面定稿，交给本机 Ollama 已加载的模型调整中文标点。无可用模型或超时保留原文。WS 和语音模板跳过。").text_sm();
+                    if !self.general.polish_status.is_empty() {
+                        ui.text(&self.general.polish_status);
+                    }
                     ui.checkbox(&mut live_output, "实时上屏");
                     ui.text("开启后，记事本、浏览器地址栏等支持的输入框会边说边显示文字。关闭后，录音结束才写入。");
                     if !self.general.live_output_status.is_empty() {
@@ -1179,6 +1211,9 @@ impl SettingsApp {
                 });
             });
         });
+        if polish != self.general.polish_enabled {
+            self.set_polish(polish);
+        }
         if live_output != self.general.live_output {
             match self.settings_path.as_deref() {
                 Some(path) => match ld_core::save_boolean_setting(path, "live_output", live_output)
@@ -1757,6 +1792,32 @@ mod tests {
         // no half-migrated data
         assert!(app.lexicon.entries.is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn polish_is_opt_in_persists_and_never_toggles_the_ws_server() {
+        for server in [false, true] {
+            let (mut app, dir) =
+                preview_app("polish", Some(&format!("server_enabled = {server}\n")));
+            assert!(!app.general.polish_enabled);
+            for enabled in [true, false] {
+                app.set_polish(enabled);
+                assert!(app.general.polish_status.is_empty());
+                app.general.polish_enabled = !enabled;
+                app.refresh_general();
+                assert_eq!(app.general.polish_enabled, enabled);
+                assert_eq!(
+                    ld_core::settings_write::read_boolean_setting(
+                        app.settings_path.as_deref().unwrap(),
+                        "server_enabled",
+                        !server
+                    )
+                    .unwrap(),
+                    server
+                );
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

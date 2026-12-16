@@ -26,6 +26,7 @@ fn main() {
 
 #[cfg(windows)]
 pub(crate) mod app {
+    mod polish;
     #[cfg(test)]
     mod stream_probe;
 
@@ -91,6 +92,7 @@ pub(crate) mod app {
         },
         Finalized {
             session_id: u64,
+            polish: Option<polish::Attempt>,
             candidate_hint: String,
             text: String,
             raw_text: String,
@@ -899,9 +901,8 @@ pub(crate) mod app {
         // Runs on its own thread with its own recognizer; toggling it in
         // settings applies at the same idle boundary as hook changes below.
         let mut ws_server: Option<crate::ws_server::WsServerHandle> = None;
-        if voice_settings.server_enabled {
-            let server =
-                crate::ws_server::spawn(server_model_dir.clone(), voice_settings.server_port);
+        if let Some(port) = server_port(&voice_settings) {
+            let server = crate::ws_server::spawn(server_model_dir.clone(), port);
             server.set_idle_seconds(voice_settings.server_idle_seconds);
             ws_server = Some(server);
         }
@@ -1208,6 +1209,7 @@ pub(crate) mod app {
                         }
                         WorkerEvent::Finalized {
                             session_id,
+                            polish,
                             candidate_hint,
                             text,
                             raw_text,
@@ -1239,9 +1241,18 @@ pub(crate) mod app {
                                 }
                                 let live = session.as_mut().expect("session checked above");
                                 live.refresh_output_focus();
+                                let selected = polish::select(
+                                    polish.as_ref(),
+                                    live.output_focus,
+                                    live.delivered_chars,
+                                    &text,
+                                );
+                                let (display, polished) = selected.unwrap_or((&text, false));
                                 let segment =
-                                    undelivered_text(&text, live.delivered_chars).to_string();
-                                let result = offer_preview(live, &text, true);
+                                    undelivered_text(display, live.delivered_chars).to_string();
+                                let result = selected
+                                    .map_err(str::to_owned)
+                                    .and_then(|_| offer_preview(live, display, true));
                                 if let Err(error) = result {
                                     cancel_session(
                                         &mut machine,
@@ -1270,10 +1281,11 @@ pub(crate) mod app {
                                     // Python only arms it when personal
                                     // learning is on and the text is <= 512
                                     // characters.
-                                    if ld_core::settings_write::read_learning_enabled(
-                                        &settings_path,
-                                    )
-                                    .unwrap_or(false)
+                                    if !polished
+                                        && ld_core::settings_write::read_learning_enabled(
+                                            &settings_path,
+                                        )
+                                        .unwrap_or(false)
                                         && !segment.is_empty()
                                         && segment.chars().count() <= 512
                                     {
@@ -2057,6 +2069,12 @@ pub(crate) mod app {
         }
     }
 
+    // At startup and reload only server_enabled can opt into WS. Its
+    // recognizer hands off raw text directly and has no desktop polish stage.
+    pub(crate) fn server_port(settings: &VoiceSettings) -> Option<u16> {
+        settings.server_enabled.then_some(settings.server_port)
+    }
+
     fn ready_status(settings: &VoiceSettings) -> String {
         let key = settings.hotkey.canonical();
         match settings.mode {
@@ -2164,7 +2182,7 @@ pub(crate) mod app {
         }
         // Server mode follows the same idle-apply boundary as the hooks:
         // start/stop/rebind the WebSocket server only between sessions.
-        let desired_port = next.server_enabled.then_some(next.server_port);
+        let desired_port = server_port(&next);
         crate::ws_server::reconfigure(ws_server, server_model_dir, desired_port);
         if let Some(server) = ws_server {
             server.set_idle_seconds(next.server_idle_seconds);
@@ -3606,6 +3624,7 @@ pub(crate) mod app {
                             &ui,
                             &profile,
                             &rolling_context,
+                            settings_path,
                         ) {
                             DisconnectOutcome::Closed => active = None,
                             DisconnectOutcome::Accepted(session_id) => {
@@ -3636,6 +3655,13 @@ pub(crate) mod app {
                         if ui
                             .send(UiEvent::Worker(WorkerEvent::Finalized {
                                 session_id,
+                                polish: polish::desktop(
+                                    settings_path,
+                                    &profile,
+                                    &item.process_name,
+                                    item.template,
+                                    &text,
+                                ),
                                 text,
                                 raw_text,
                                 candidate_hint: rolling_context.candidate_hint(),
@@ -3673,6 +3699,7 @@ pub(crate) mod app {
         ui: &mpsc::Sender<UiEvent>,
         profile: &RuntimeProfile,
         rolling_context: &RollingContext,
+        settings_path: &Path,
     ) -> DisconnectOutcome {
         let session_id = item.session_id;
         // Drain buffered audio first: a controlled finish may close the
@@ -3719,6 +3746,13 @@ pub(crate) mod app {
                         Ok((raw_text, text)) => {
                             let _ = ui.send(UiEvent::Worker(WorkerEvent::Finalized {
                                 session_id,
+                                polish: polish::desktop(
+                                    settings_path,
+                                    profile,
+                                    &item.process_name,
+                                    item.template,
+                                    &text,
+                                ),
                                 text,
                                 raw_text,
                                 candidate_hint: rolling_context.candidate_hint(),

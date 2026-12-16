@@ -9,6 +9,7 @@ description = "Windows push-to-talk X-ASR client (P2 vertical slice)"
 [dependencies]
 base64 = "0.22"
 serde_json = "1"
+ureq = { version = "2.12.1", default-features = false }
 sha1 = "0.10"
 cpal = "=0.15.3"
 ld-asr-sherpa = { path = "../../crates/ld-asr-sherpa" }

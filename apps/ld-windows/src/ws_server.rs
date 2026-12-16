@@ -1575,6 +1575,12 @@ mod tests {
     #[test]
     #[ignore = "needs sherpa runtime DLLs and a real model directory"]
     fn live_server_speaks_protocol_and_commits() {
+        for polish in [false, true] {
+            verify_raw_server(polish);
+        }
+    }
+
+    fn verify_raw_server(polish: bool) {
         use std::io::{Read as _, Write as _};
         use std::net::{SocketAddr, TcpStream};
 
@@ -1586,6 +1592,35 @@ mod tests {
             .port();
         let model_dir = PathBuf::from(model_dir);
         let wav = ld_core::load_wav(&model_dir.join("test_wavs").join("0.wav")).unwrap();
+        // Pin the direct decoder, including input boundaries. Only the
+        // listener switch can enable the raw WS path.
+        let settings = std::env::temp_dir().join(format!(
+            "{}.toml",
+            ld_core::utterance_store::next_uuid_hex()
+        ));
+        std::fs::write(
+            &settings,
+            format!("server_enabled = true\nserver_port = {port}\npolish_enabled = {polish}\n"),
+        )
+        .unwrap();
+        let voice = ld_core::voice_settings::read_voice_settings(&settings).unwrap();
+        assert_eq!(crate::app::server_port(&voice), Some(port));
+        std::fs::remove_file(settings).unwrap();
+        let direct = {
+            let engine = XasrEngine::new(&EngineConfig {
+                model_dir: model_dir.clone(),
+                threads: DEFAULT_THREADS,
+                hotwords_score: DEFAULT_HOTWORD_SCORE,
+                bpe_vocab: None,
+            })
+            .unwrap();
+            let mut session = engine.open(&[]);
+            for part in wav.samples.chunks(16_000) {
+                session.feed(part).unwrap();
+            }
+            session.finish().unwrap()
+        };
+        assert!(!direct.is_empty());
         let mut server = spawn(model_dir, port);
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         // The server thread loads the model before binding; poll until ready.
@@ -1672,7 +1707,10 @@ mod tests {
                 read_json_msg(&mut second, &mut replies).expect("second client progress");
             assert_ne!(response["type"], "error");
             if response["type"] == "conversation.item.input_audio_transcription.completed" {
-                assert!(!response["transcript"].as_str().unwrap().trim().is_empty());
+                assert!(
+                    response["transcript"].as_str() == Some(direct.as_str()),
+                    "WS transcript differs from the raw decoder"
+                );
                 break;
             }
         }

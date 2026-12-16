@@ -32,6 +32,7 @@ pub const BOOLEAN_SETTING_KEYS: &[&str] = &[
     "learning_enabled",
     "correction_shortcut",
     "live_output",
+    "polish_enabled",
 ];
 
 fn store_error(message: &str) -> StoreError {
