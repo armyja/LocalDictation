@@ -3375,7 +3375,19 @@ pub(crate) mod app {
                             } else {
                                 profile.session_terms_for_app(&context, &process_name)
                             };
-                            let dictation = Dictation::new(engine.open(&hotwords));
+                            let mut stream = engine.open(&hotwords);
+                            if !template
+                                && model_dir_name == ld_windows::model_path::MODEL_DIR_NAME
+                                && !ld_core::settings_write::read_boolean_setting(
+                                    settings_path,
+                                    "conservative_tail",
+                                    false,
+                                )
+                                .unwrap_or(true)
+                            {
+                                stream = stream.with_desktop_tail();
+                            }
+                            let dictation = Dictation::new(stream);
 
                             #[cfg(test)]
                             let _ = ui.send(UiEvent::Worker(WorkerEvent::OpenedSession {

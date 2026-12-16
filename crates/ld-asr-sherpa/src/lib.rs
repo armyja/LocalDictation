@@ -20,7 +20,7 @@
 //! |                        | `bpe_vocab=<file>`,             |                               |
 //! |                        | `hotwords_score=1.5`            |                               |
 //! | PCM scaling            | `int16 / 32768 -> f32`          | same                          |
-//! | final silence          | 3000 ms of zeros at finish      | same (ld_core constants)      |
+//! | final silence          | 3000 ms of zeros at finish      | same, desktop opt-in 2400 ms  |
 //! | endpoint segment reset | commit + reset on endpoint      | same                          |
 //! | ASCII boundary spacing | `_combine` space insertion      | same                          |
 //!
@@ -235,6 +235,7 @@ impl XasrEngine {
             committed: String::new(),
             previous_tail: String::new(),
             fed_samples: 0,
+            desktop_tail: false,
             hotword_count,
         }
     }
@@ -334,10 +335,18 @@ pub struct XasrSession<'a> {
     committed: String,
     previous_tail: String,
     fed_samples: usize,
+    desktop_tail: bool,
     hotword_count: usize,
 }
 
 impl<'a> XasrSession<'a> {
+    /// For the tested desktop 480 ms model only. A stream without a live
+    /// hypothesis (short speech or immediately after reset) stays conservative.
+    pub fn with_desktop_tail(mut self) -> Self {
+        self.desktop_tail = true;
+        self
+    }
+
     /// Decode everything currently available and return the trimmed
     /// hypothesis, mirroring `_XasrStream._decode`.
     fn decode(&mut self) -> String {
@@ -426,10 +435,14 @@ impl RecognizerStream for XasrSession<'_> {
     }
 
     fn finish(&mut self) -> Result<String, AsrError> {
-        // 3000 ms of trailing silence gives the model right context for the
-        // last syllable (sherpa_cpu.py::FINAL_SILENCE_MS).
+        let padding = if self.desktop_tail && !self.previous_tail.is_empty() {
+            // Five model strides of silence. Do not trim captured PCM.
+            SAMPLE_RATE as usize * 2400 / 1000
+        } else {
+            FINAL_SILENCE_SAMPLES
+        };
         self.stream
-            .accept_waveform(SAMPLE_RATE, &vec![0.0f32; FINAL_SILENCE_SAMPLES]);
+            .accept_waveform(SAMPLE_RATE, &vec![0.0; padding]);
         self.stream.input_finished();
         let text = self.decode();
         self.combine(&text)

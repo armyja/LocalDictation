@@ -165,6 +165,63 @@ fn finish_integrity() {
 }
 
 #[test]
+#[ignore = "paced desktop tail ABBA comparison, requires the stock LD_MODEL_DIR"]
+fn desktop_tail_abba() {
+    let model = PathBuf::from(std::env::var_os("LD_MODEL_DIR").unwrap());
+    assert_eq!(
+        model.file_name().unwrap(),
+        ld_windows::model_path::MODEL_DIR_NAME
+    );
+    let worker = Worker::new(&model);
+    let blocks = std::env::var("LD_TAIL_BLOCKS")
+        .map(|s| s.parse::<usize>().unwrap())
+        .unwrap_or(1);
+    assert!((1..=10).contains(&blocks));
+    let mut id = 0;
+    let mut arms = [Vec::new(), Vec::new()];
+    for &clip in &[2, 1, 0, 3, 2, 1, 2, 0, 3, 2][..blocks] {
+        let wav = ld_core::load_wav(&model.join(format!("test_wavs/{clip}.wav"))).unwrap();
+        id += 1;
+        let warm = replay(
+            &worker,
+            id,
+            &wav.samples,
+            Mode {
+                queued: true,
+                ..Mode::default()
+            },
+        );
+        for conservative in [true, false, false, true] {
+            id += 1;
+            std::fs::write(
+                worker.directory.join("settings.toml"),
+                format!("learning_enabled = false\nconservative_tail = {conservative}\n"),
+            )
+            .unwrap();
+            let run = replay(
+                &worker,
+                id,
+                &wav.samples,
+                Mode {
+                    audit: true,
+                    ..Mode::default()
+                },
+            );
+            compare(&warm, &run);
+            assert!(run.first.is_some() && run.delivery_latency.is_some());
+            eprintln!(
+                "tail_sample={}",
+                json!({"clip":clip,"control":conservative,"run":run.row})
+            );
+            arms[usize::from(!conservative)].push(run);
+        }
+    }
+    for runs in &arms {
+        eprintln!("tail_summary={}", summarize(runs));
+    }
+}
+
+#[test]
 #[ignore = "timed ABBA comparison, requires LD_MODEL_DIR"]
 fn finish_abba() {
     let (worker, pcm) = fixture();
