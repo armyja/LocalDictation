@@ -366,6 +366,14 @@ impl<'a> XasrSession<'a> {
         self.stream.accept_waveform(SAMPLE_RATE, &samples);
         self.fed_samples += pcm.len();
 
+        // A hypothesis only changes after a decode step. Keep endpoint
+        // checks on a nonempty tail, and never skip an unconditional read.
+        if changes_only
+            && !self.recognizer.is_ready(&self.stream)
+            && (self.previous_tail.is_empty() || !self.recognizer.is_endpoint(&self.stream))
+        {
+            return Ok(None);
+        }
         let mut text = self.decode();
         let mut endpoint = None;
         if self.recognizer.is_endpoint(&self.stream) && !text.is_empty() {
@@ -652,6 +660,42 @@ mod tests {
             !outcome.final_text.is_empty(),
             "expected non-empty transcript"
         );
+    }
+
+    #[test]
+    #[ignore = "requires LD_MODEL_DIR and reference WAVs"]
+    fn changed_only_matches_full_read_on_every_packet() {
+        let dir = PathBuf::from(std::env::var("LD_MODEL_DIR").unwrap());
+        let engine = XasrEngine::new(&EngineConfig {
+            model_dir: dir.clone(),
+            threads: ld_core::DEFAULT_THREADS,
+            hotwords_score: ld_core::DEFAULT_HOTWORD_SCORE,
+            bpe_vocab: None,
+        })
+        .unwrap();
+        let mut endpoints = 0;
+        let mut skipped = 0;
+        for i in 0..4 {
+            let wav = ld_core::load_wav(&dir.join(format!("test_wavs/{i}.wav"))).unwrap();
+            let mut full = engine.open(&[]);
+            let mut delta = engine.open(&[]);
+            let mut last = String::new();
+            for block in wav.samples.chunks(ld_core::CHUNK_BYTES / 2) {
+                let want = full.feed(block).unwrap();
+                let next = delta.feed_changed(block).unwrap();
+                if let Some(update) = next {
+                    assert!(update.endpoint == want.endpoint);
+                    endpoints += usize::from(update.endpoint.is_some());
+                    last = update.preview;
+                } else {
+                    assert!(want.endpoint.is_none());
+                    skipped += 1;
+                }
+                assert!(last == want.preview);
+            }
+            assert!(full.finish().unwrap() == delta.finish().unwrap());
+        }
+        assert!(endpoints > 0 && skipped > 0);
     }
 
     /// Paired replay on the model's reference clips. Hold BPE, beam,
