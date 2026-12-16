@@ -1340,11 +1340,9 @@ mod tests {
     }
 
     #[test]
-    fn learn_disabled_profile_errors_after_evidence_path() {
+    fn learn_disabled_profile_errors_before_evidence_writes() {
         let (_dir, db) = temp_db("disabled");
         let profile = RuntimeProfile::build(settings(false), &db, &[]).unwrap();
-        let req = crate::runtime_profile::RuntimeSettings::default();
-        let _ = req;
         let request = LearnRequest {
             raw_text: "干饭三剑客",
             final_text: "干饭三剑客",
@@ -1353,8 +1351,7 @@ mod tests {
             app_id: "",
             source: "windows-edit-watch",
         };
-        // Contiguous text yields no context tokens, so the only write
-        // attempt is remember_hotword, which fails on the disabled profile.
+        // Reject even a valid correction before touching the database.
         let outcome = profile.learn_from_post_voice_edit(&request);
         assert_eq!(outcome, Err("本地学习已暂停".to_string()));
     }

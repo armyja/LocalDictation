@@ -417,8 +417,8 @@ pub(crate) mod app {
         })
     }
 
-    /// Idle-tick check for the armed watch; pure verdict comes from
-    /// `ld_core::edit_watch::watch_action`.
+    /// Idle-tick check for the armed watch. Validate the target before
+    /// starting a read and again when receiving its result.
     type WatchRead = Receiver<(String, Option<Vec<u16>>)>;
     fn check_edit_watch(
         settings_path: &Path,
@@ -482,15 +482,25 @@ pub(crate) mod app {
             *watch = None;
             return;
         };
-        let now = Instant::now();
+        observe_edit(settings_path, watch, profile, &observed, Instant::now());
+    }
+
+    fn observe_edit(
+        settings_path: &Path,
+        watch: &mut Option<EditWatchRecord>,
+        profile: &RuntimeProfile,
+        observed: &[u16],
+        now: Instant,
+    ) {
+        let Some(record) = watch.as_mut() else { return };
         if now >= record.expires || observed.len() > 1024 {
             *watch = None;
             return;
         }
-        if !record.change.ready(&record.final_text, &observed, now) {
+        if !record.change.ready(&record.final_text, observed, now) {
             return;
         }
-        let Ok(edited_text) = String::from_utf16(&observed) else {
+        let Ok(edited_text) = String::from_utf16(observed) else {
             return;
         };
         let final_text = String::from_utf16_lossy(&record.final_text);
@@ -4050,6 +4060,70 @@ pub(crate) mod app {
                 }
             }
             std::fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn edit_watch_survives_delete_then_replace_and_reloads_the_rule() {
+            let dir = isolated_runtime_dir("stable-edits");
+            std::fs::create_dir_all(&dir).unwrap();
+            let settings = dir.join("settings.toml");
+            std::fs::write(&settings, "learning_enabled = true\n").unwrap();
+            for session in [31, 32] {
+                let profile = load_runtime_profile(&settings).unwrap();
+                let start = Instant::now();
+                let (command, _) = post_final_actions(
+                    session,
+                    FocusTarget {
+                        active: 1,
+                        focus: 2,
+                    },
+                    3,
+                    "剑客模式给谁".into(),
+                    "剑客模式给谁".into(),
+                    "test-editor".into(),
+                    start + ld_core::edit_watch::EDIT_WATCH_TTL,
+                    None,
+                );
+                let mut watch = watch_for_accepted_session(Some(session), command, start);
+                for (ms, value) in [
+                    (0, "模式给谁"),
+                    (500, "模式给谁"),
+                    (1000, "健客模式 给谁"),
+                    (1400, "健客模式 给谁"),
+                    (1500, "健客模式 给谁"),
+                    (2000, "健客模式 给谁"),
+                ] {
+                    observe_edit(
+                        &settings,
+                        &mut watch,
+                        &profile,
+                        &value.encode_utf16().collect::<Vec<_>>(),
+                        start + Duration::from_millis(ms),
+                    );
+                    assert_eq!(watch.is_some(), ms < 1500);
+                }
+                let next = load_runtime_profile(&settings).unwrap();
+                assert!(next
+                    .session_terms_for_app("", "test-editor")
+                    .iter()
+                    .any(|w| w == "健客模式"));
+                assert_eq!(
+                    next.db().load_corrections().unwrap().len(),
+                    usize::from(session == 32)
+                );
+            }
+            let profile = load_runtime_profile(&settings).unwrap();
+            assert_eq!(
+                profile
+                    .db()
+                    .list_events(50)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|e| e.event_type == "edit_observe")
+                    .count(),
+                2
+            );
+            std::fs::remove_dir_all(dir).unwrap();
         }
 
         #[test]
