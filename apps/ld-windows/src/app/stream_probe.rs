@@ -35,6 +35,7 @@ struct Mode {
 // The sender is owned by exactly one session. No shared clock or diagnostics
 // registry across tests. The measurements cross threads only at teardown.
 pub(super) struct Probe {
+    pub(super) baseline_start: bool,
     stages: Stages,
     done: mpsc::Sender<Stages>,
     gate: Option<Receiver<()>>,
@@ -263,6 +264,18 @@ fn packet(samples: &[i16]) -> CapturePacket {
 }
 
 fn replay(worker: &Worker, id: u64, pcm: &[i16], mode: Mode) -> Run {
+    replay_with_startup(worker, id, pcm, mode, None)
+}
+
+// Some selects identical 10ms capture packets during startup for both
+// arms, with only the worker's feed boundaries changing.
+fn replay_with_startup(
+    worker: &Worker,
+    id: u64,
+    pcm: &[i16],
+    mode: Mode,
+    baseline: Option<bool>,
+) -> Run {
     assert!(!pcm.is_empty());
     let (done, stats) = mpsc::channel();
     let (resume, gate) = mpsc::channel();
@@ -279,6 +292,7 @@ fn replay(worker: &Worker, id: u64, pcm: &[i16], mode: Mode) -> Run {
                 done,
                 gate: mode.queued.then_some(gate),
                 omit: mode.omit,
+                baseline_start: baseline.unwrap_or(false),
                 formatting: None,
             })),
             session_id: id,
@@ -313,7 +327,12 @@ fn replay(worker: &Worker, id: u64, pcm: &[i16], mode: Mode) -> Run {
         let now = Instant::now();
         assert!(now < deadline, "no terminal event");
         // Schedule each packet at the capture time of its LAST sample.
-        let end = (sent + CHUNK_SAMPLES).min(pcm.len());
+        let chunk = if baseline.is_some() && sent < STARTUP_SAMPLES {
+            RATE / 100
+        } else {
+            CHUNK_SAMPLES
+        };
+        let end = (sent + chunk).min(pcm.len());
         let due = trigger + offset(end);
         if now >= due {
             slip = slip.max(now - due);

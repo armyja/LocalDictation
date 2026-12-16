@@ -37,6 +37,7 @@ fn skipping_display_preserves_an_endpoint_and_empty_final_fallback() {
         stages: Stages::default(),
         done: mpsc::channel().0,
         gate: None,
+        baseline_start: false,
         omit: true,
         formatting: None,
     };
@@ -167,13 +168,28 @@ fn finish_integrity() {
 #[test]
 #[ignore = "paced desktop tail ABBA comparison, requires the stock LD_MODEL_DIR"]
 fn desktop_tail_abba() {
+    paired_desktop(false);
+}
+
+#[test]
+#[ignore = "paced desktop startup ABBA comparison, requires the stock LD_MODEL_DIR"]
+fn desktop_startup_abba() {
+    paired_desktop(true);
+}
+
+fn paired_desktop(startup: bool) {
+    let (tag, variable) = if startup {
+        ("startup", "LD_STARTUP_BLOCKS")
+    } else {
+        ("tail", "LD_TAIL_BLOCKS")
+    };
     let model = PathBuf::from(std::env::var_os("LD_MODEL_DIR").unwrap());
     assert_eq!(
         model.file_name().unwrap(),
         ld_windows::model_path::MODEL_DIR_NAME
     );
     let worker = Worker::new(&model);
-    let blocks = std::env::var("LD_TAIL_BLOCKS")
+    let blocks = std::env::var(variable)
         .map(|s| s.parse::<usize>().unwrap())
         .unwrap_or(1);
     assert!((1..=10).contains(&blocks));
@@ -193,12 +209,14 @@ fn desktop_tail_abba() {
         );
         for conservative in [true, false, false, true] {
             id += 1;
-            std::fs::write(
-                worker.directory.join("settings.toml"),
-                format!("learning_enabled = false\nconservative_tail = {conservative}\n"),
-            )
-            .unwrap();
-            let run = replay(
+            if !startup {
+                std::fs::write(
+                    worker.directory.join("settings.toml"),
+                    format!("learning_enabled = false\nconservative_tail = {conservative}\n"),
+                )
+                .unwrap();
+            }
+            let run = replay_with_startup(
                 &worker,
                 id,
                 &wav.samples,
@@ -206,18 +224,19 @@ fn desktop_tail_abba() {
                     audit: true,
                     ..Mode::default()
                 },
+                startup.then_some(conservative),
             );
             compare(&warm, &run);
             assert!(run.first.is_some() && run.delivery_latency.is_some());
             eprintln!(
-                "tail_sample={}",
+                "{tag}_sample={}",
                 json!({"clip":clip,"control":conservative,"run":run.row})
             );
             arms[usize::from(!conservative)].push(run);
         }
     }
     for runs in &arms {
-        eprintln!("tail_summary={}", summarize(runs));
+        eprintln!("{tag}_summary={}", summarize(runs));
     }
 }
 

@@ -624,6 +624,7 @@ pub(crate) mod app {
         resampler: MonoResampler,
         channels: usize,
         pending: Vec<i16>,
+        startup_remaining: usize,
         template: bool,
         silence: Option<SilenceAutoStop>,
         silence_skip_samples: usize,
@@ -3404,8 +3405,13 @@ pub(crate) mod app {
                                 profile.session_terms_for_app(&context, &process_name)
                             };
                             let mut stream = engine.open(&hotwords);
-                            if !template
-                                && model_dir_name == ld_windows::model_path::MODEL_DIR_NAME
+                            let stock_desktop = !template
+                                && model_dir_name == ld_windows::model_path::MODEL_DIR_NAME;
+                            let align_start = stock_desktop;
+                            #[cfg(test)]
+                            let align_start =
+                                align_start && !probe.as_ref().is_some_and(|p| p.baseline_start);
+                            if stock_desktop
                                 && !ld_core::settings_write::read_boolean_setting(
                                     settings_path,
                                     "conservative_tail",
@@ -3467,6 +3473,7 @@ pub(crate) mod app {
                                 resampler,
                                 channels,
                                 pending: Vec::with_capacity(CHUNK_SAMPLES * 2),
+                                startup_remaining: if align_start { STARTUP_SAMPLES } else { 0 },
                                 template,
                                 silence: silence_ms.map(SilenceAutoStop::new),
                                 silence_skip_samples: pre_roll_frames.saturating_mul(16_000)
@@ -3840,7 +3847,8 @@ pub(crate) mod app {
             }
         }
         active.pending.extend(resampled);
-        while let Some(block) = take_full_chunk(&mut active.pending) {
+        while let Some(block) = take_full_chunk(&mut active.pending, &mut active.startup_remaining)
+        {
             #[cfg(test)]
             if let Some(probe) = &mut active.probe {
                 probe.block(&block);
@@ -3957,8 +3965,22 @@ pub(crate) mod app {
         Ok((raw_text, formatted))
     }
 
-    fn take_full_chunk(pending: &mut Vec<i16>) -> Option<Vec<i16>> {
-        (pending.len() >= CHUNK_SAMPLES).then(|| pending.drain(..CHUNK_SAMPLES).collect())
+    // The stock model can emit its first text at 1110 or 1590 ms.
+    // Offset the initial 40 ms grid by 10 ms, then realign at 1600 ms.
+    // This costs only one extra feed and never inserts or discards PCM.
+    const STARTUP_SAMPLES: usize = ld_core::SAMPLE_RATE as usize * 1600 / 1000;
+
+    fn take_full_chunk(pending: &mut Vec<i16>, startup_remaining: &mut usize) -> Option<Vec<i16>> {
+        let size = match *startup_remaining {
+            STARTUP_SAMPLES => CHUNK_SAMPLES - ld_core::SAMPLE_RATE as usize / 100,
+            0 => CHUNK_SAMPLES,
+            remaining => remaining.min(CHUNK_SAMPLES),
+        };
+        if pending.len() < size {
+            return None;
+        }
+        *startup_remaining = startup_remaining.saturating_sub(size);
+        Some(pending.drain(..size).collect())
     }
 
     fn take_tail(pending: &mut Vec<i16>) -> Vec<i16> {
@@ -4396,15 +4418,50 @@ pub(crate) mod app {
         }
 
         #[test]
+        fn startup_alignment_preserves_partial_blocks_and_rejoins_the_normal_grid() {
+            for n in [
+                1, 479, 480, 481, 17760, 25439, 25440, 25441, 25599, 25600, 26240, 31231,
+            ] {
+                let source: Vec<_> = (0..n).map(|i| i as i16).collect();
+                for step in [160, 367, 640, 1024, 6400] {
+                    let mut pending = Vec::new();
+                    let mut remaining = STARTUP_SAMPLES;
+                    let mut output = Vec::new();
+                    let mut ends = Vec::new();
+                    for packet in source.chunks(step) {
+                        pending.extend_from_slice(packet);
+                        while let Some(block) = take_full_chunk(&mut pending, &mut remaining) {
+                            output.extend(block);
+                            ends.push(output.len());
+                        }
+                    }
+                    output.extend(take_tail(&mut pending));
+                    assert_eq!(output, source);
+                    for sample in [480, 17760, 25440, 25600, 26240] {
+                        assert_eq!(ends.contains(&sample), sample <= n);
+                    }
+                    assert!(ends.len() <= n / CHUNK_SAMPLES + 1);
+                }
+            }
+        }
+
+        #[test]
         fn pcm40ms_chunks_preserve_samples_across_capture_packets() {
+            let mut remaining = 0;
             let mut pending: Vec<i16> = (0..400).map(|sample| sample as i16).collect();
-            assert!(take_full_chunk(&mut pending).is_none());
+            assert!(take_full_chunk(&mut pending, &mut remaining).is_none());
             pending.extend((400..800).map(|sample| sample as i16));
-            assert_eq!(take_full_chunk(&mut pending), Some((0..640).collect()));
+            assert_eq!(
+                take_full_chunk(&mut pending, &mut remaining),
+                Some((0..640).collect())
+            );
             assert_eq!(pending, (640..800).collect::<Vec<_>>());
 
             pending.extend((800..1300).map(|sample| sample as i16));
-            assert_eq!(take_full_chunk(&mut pending), Some((640..1280).collect()));
+            assert_eq!(
+                take_full_chunk(&mut pending, &mut remaining),
+                Some((640..1280).collect())
+            );
             assert_eq!(take_tail(&mut pending), (1280..1300).collect::<Vec<_>>());
             assert!(pending.is_empty());
         }
