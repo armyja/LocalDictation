@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 use cpui::Ui;
 use ld_core::hotkey_binding::DictationBinding;
 use ld_core::voice_settings::{
-    read_voice_settings, save_dictation_mode, save_indicator_opacity, save_snippet_hotkey,
-    save_toggle_silence, save_voice_template, update_server, DictationMode, VoiceSettings,
+    read_voice_settings, save_dictation_mode, save_indicator_opacity, save_number_style,
+    save_snippet_hotkey, save_toggle_silence, save_voice_template, update_server, DictationMode,
+    NumberStyle, VoiceSettings,
 };
 use ld_core::{save_boolean_setting, StoreError};
 
@@ -348,6 +349,23 @@ impl SettingsApp {
                 ui.card().children(|ui| {
                     ui.column().gap(8).children(|ui| {
                         ui.heading("文字格式").text_size(17);
+                        let mut style = self.voice.settings.number_style;
+                        ui.row().w_fill().flex_wrap().items_center().gap(12).children(|ui| {
+                            ui.text("数字格式");
+                            ui.radio(&mut style, NumberStyle::Off, "不转换");
+                            ui.radio(&mut style, NumberStyle::Arabic, "数字和百分比");
+                            ui.radio(&mut style, NumberStyle::Math, "数字、百分比和算式");
+                        });
+                        if style != self.voice.settings.number_style {
+                            self.save_voice_option("数字格式已保存，下一句生效。", |path| {
+                                save_number_style(path, style)
+                            });
+                        }
+                        ui.text(match self.voice.settings.number_style {
+                            NumberStyle::Off => "保留原来的读法，如「百分之七点五」「一百加二十」。",
+                            NumberStyle::Arabic => "百分之七点五 → 7.5%　　一百加二十 → 100加20",
+                            NumberStyle::Math => "百分之七点五 → 7.5%　　一百加二十 → 100+20",
+                        }).text_sm();
                         let mut join = self.voice.settings.join_spaced_uppercase;
                         ui.checkbox(&mut join, "合并分隔的大写字母（X Y Z → XYZ）");
                         if join != self.voice.settings.join_spaced_uppercase {

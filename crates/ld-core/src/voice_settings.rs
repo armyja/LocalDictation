@@ -35,6 +35,16 @@ pub enum DictationMode {
     Toggle,
 }
 
+/// Wire values are the existing Python and Rust runtime number_style keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NumberStyle {
+    Off,
+    Arabic,
+    #[default]
+    Math,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceSettings {
     pub hotkey: DictationBinding,
@@ -45,6 +55,7 @@ pub struct VoiceSettings {
     pub recording_indicator: bool,
     pub recording_indicator_opacity: f64,
     pub join_spaced_uppercase: bool,
+    pub number_style: NumberStyle,
     /// Built-in WebSocket ASR server (ld-windows). Off unless the user opts in.
     pub server_enabled: bool,
     /// TCP port the WebSocket server listens on (loopback only).
@@ -64,6 +75,7 @@ impl Default for VoiceSettings {
             recording_indicator: true,
             recording_indicator_opacity: 0.70,
             join_spaced_uppercase: false,
+            number_style: NumberStyle::default(),
             server_enabled: false,
             server_port: DEFAULT_SERVER_PORT,
             server_idle_seconds: DEFAULT_SERVER_IDLE_SECONDS,
@@ -119,6 +131,7 @@ struct StoredVoiceSettings {
     recording_indicator: bool,
     recording_indicator_opacity: f64,
     join_spaced_uppercase: bool,
+    number_style: NumberStyle,
     server_enabled: bool,
     server_port: u16,
     server_idle_seconds: u64,
@@ -138,6 +151,7 @@ impl Default for StoredVoiceSettings {
             recording_indicator: defaults.recording_indicator,
             recording_indicator_opacity: defaults.recording_indicator_opacity,
             join_spaced_uppercase: defaults.join_spaced_uppercase,
+            number_style: defaults.number_style,
             server_enabled: defaults.server_enabled,
             server_port: defaults.server_port,
             server_idle_seconds: defaults.server_idle_seconds,
@@ -346,6 +360,7 @@ pub fn read_voice_settings(path: &Path) -> Result<VoiceSettings, StoreError> {
         recording_indicator: stored.recording_indicator,
         recording_indicator_opacity: stored.recording_indicator_opacity,
         join_spaced_uppercase: stored.join_spaced_uppercase,
+        number_style: stored.number_style,
         server_enabled: stored.server_enabled,
         server_port: stored.server_port,
         server_idle_seconds: stored.server_idle_seconds,
@@ -409,6 +424,10 @@ pub fn save_dictation_mode(path: &Path, mode: DictationMode) -> Result<(), Store
     update(path, |document| {
         document.set("dictation_mode", json!(value))
     })
+}
+
+pub fn save_number_style(path: &Path, style: NumberStyle) -> Result<(), StoreError> {
+    update(path, |document| document.set("number_style", json!(style)))
 }
 
 pub fn save_toggle_silence(
@@ -517,6 +536,77 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn number_style_uses_the_existing_key_and_preserves_other_options() {
+        let scratch = Scratch::new();
+        for name in ["settings.toml", "settings.json"] {
+            let path = scratch.0.join(name);
+            assert_eq!(
+                read_voice_settings(&path).unwrap().number_style,
+                NumberStyle::Math
+            );
+            let original = if uses_json(&path) {
+                r#"{"join_spaced_uppercase":true,"number_style":"off","extra":"keep"}"#
+            } else {
+                "join_spaced_uppercase = true\nnumber_style = 'off' # keep this\n[snippets]\nhello = 'keep'\n"
+            };
+            std::fs::write(&path, original).unwrap();
+            assert_eq!(
+                read_voice_settings(&path).unwrap().number_style,
+                NumberStyle::Off
+            );
+            for (style, key) in [
+                (NumberStyle::Arabic, "arabic"),
+                (NumberStyle::Math, "math"),
+                (NumberStyle::Off, "off"),
+            ] {
+                save_number_style(&path, style).unwrap();
+                let voice = read_voice_settings(&path).unwrap();
+                assert!(voice.join_spaced_uppercase);
+                assert_eq!(voice.number_style, style);
+                let text = std::fs::read_to_string(&path).unwrap();
+                if uses_json(&path) {
+                    let data: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(data["number_style"], key);
+                    assert_eq!(data["extra"], "keep");
+                } else {
+                    assert_eq!(
+                        crate::read_runtime_settings(&path).unwrap().0.number_style,
+                        key
+                    );
+                    assert!(text.contains("# keep this"));
+                    assert_eq!(voice.snippets["hello"], "keep");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn number_style_snapshots_are_consistent_across_preview_and_final() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("settings.toml");
+        std::fs::write(&path, "final_punctuation = false\n").unwrap();
+        let input = "百分之七点五，一百加二十";
+        let default_profile = crate::load_runtime_profile(&path).unwrap();
+        for (style, expected) in [
+            (NumberStyle::Off, input),
+            (NumberStyle::Arabic, "7.5%，100加20"),
+            (NumberStyle::Math, "7.5%，100+20"),
+        ] {
+            save_number_style(&path, style).unwrap();
+            let profile = crate::load_runtime_profile(&path).unwrap();
+            for is_final in [false, true] {
+                let (result, _) =
+                    crate::finalize_text(&profile, input, is_final, None, None, &[], "");
+                assert_eq!(result, expected);
+            }
+            assert_eq!(default_profile.format(input, true, None), "7.5%，100+20");
+        }
+        std::fs::write(&path, "number_style = 'roman'\n").unwrap();
+        assert!(read_voice_settings(&path).is_err());
+        assert!(crate::read_runtime_settings(&path).is_err());
     }
 
     #[test]

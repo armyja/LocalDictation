@@ -19,7 +19,9 @@
 //! * Known quirks are mirrored, not fixed: a clock numeral that fails to
 //!   parse renders as `None点` exactly like Python's f-string of `None`.
 //!
-//! Known deviations (documented, none affects the ASCII/CJK test corpus):
+//! The Rust formatter also accepts mixed Chinese/English percentage
+//! suffixes and deduplicates an explicit percent sign.
+//! Other deviations:
 //! `casefold` is approximated by `to_lowercase` (identical for the ASCII
 //! glossary and the CJK inputs), and Python `\s`/`\b` are approximated by
 //! `char::is_whitespace` / ASCII word checks.
@@ -435,19 +437,19 @@ fn parse(text: &str) -> Option<u64> {
                 }
                 number = 1;
             }
-            section += number * unit_value(c);
+            section = section.checked_add(number * unit_value(c))?;
             number = 0;
             pending_digit = false;
             seen = true;
         } else if matches!(c, '万' | '亿') {
-            let value = section + number;
+            let value = section.checked_add(number)?;
             if value == 0 {
                 return None;
             }
             if c == '万' {
-                total += value * 10_000;
+                total = total.checked_add(value.checked_mul(10_000)?)?;
             } else {
-                total = (total + value) * 100_000_000;
+                total = total.checked_add(value)?.checked_mul(100_000_000)?;
             }
             section = 0;
             number = 0;
@@ -458,7 +460,7 @@ fn parse(text: &str) -> Option<u64> {
         }
     }
     if seen {
-        Some(total + section + number)
+        total.checked_add(section)?.checked_add(number)
     } else {
         None
     }
@@ -610,30 +612,19 @@ fn decimal_at(text: &[char], start: usize, end: usize) -> String {
     }
 }
 
-/// `numbers._percent` for the match `text[start..end]`.
 fn percent_at(text: &[char], start: usize, end: usize) -> String {
-    let original: String = text[start..end].iter().collect();
-    let mut pos = start + 3; // skip 百分之
-    let number_start = pos;
-    while pos < end && is_number_char(text[pos]) {
-        pos += 1;
-    }
-    if pos < end && text[pos] == '点' {
-        let mut j = pos + 1;
-        while j < end && is_digit_char(text[j]) {
-            j += 1;
-        }
-        pos = j;
-    }
-    let number: String = text[number_start..pos].iter().collect();
-    let written = if number == "百" {
+    let (from, to) = percent_number(text, start).expect("matched percentage");
+    let number: String = text[from..to].iter().collect();
+    let written = if text[from].is_ascii_digit() {
+        Some(number)
+    } else if number == "百" {
         Some("100".to_string())
     } else {
         number_text(&number)
     };
     match written {
         Some(written) => format!("{written}%"),
-        None => original,
+        None => text[start..end].iter().collect(),
     }
 }
 
@@ -794,42 +785,58 @@ fn spaced_run_match(text: &[char], start: usize) -> Option<usize> {
     Some(end)
 }
 
+fn skip_number_spaces(text: &[char], mut pos: usize) -> usize {
+    while text.get(pos).is_some_and(|&c| is_number_separator(c)) {
+        pos += 1;
+    }
+    pos
+}
+
+fn percent_number(text: &[char], start: usize) -> Option<(usize, usize)> {
+    let from = if text[start..].starts_with(&['百', '分', '之']) {
+        skip_number_spaces(text, start + 3)
+    } else {
+        // With only a suffix ("五 percent"), never retry at the tail of
+        // an invalid number, an address, or an approximation like 几十.
+        if !is_number_char(text[start]) {
+            return None;
+        }
+        if start > 0 {
+            let prev = text[start - 1];
+            if is_number_char(prev) || prev.is_ascii_digit() || matches!(prev, '几' | '点' | '.')
+            {
+                return None;
+            }
+        }
+        start
+    };
+    let to = decimal_match(text, from).or_else(|| operand_end(text, from))?;
+    Some((from, to))
+}
+
 fn percent_match(text: &[char], start: usize) -> Option<usize> {
-    if !matches_at(text, start, "百分之") {
+    let (from, end) = percent_number(text, start)?;
+    // A rough quantity is not a precise percentage (百分之十几).
+    if matches!(text.get(end), Some('几' | '多' | '余')) {
         return None;
     }
-    let mut end = start + 3;
-    let number_start = end;
-    while end < text.len() && is_number_char(text[end]) {
-        end += 1;
+    let suffix = skip_number_spaces(text, end);
+    if matches!(text.get(suffix), Some('%' | '％')) {
+        return Some(suffix + 1);
     }
-    if end == number_start {
-        return None; // NUMBER+ needs at least one character
+    let word_end = suffix + "percent".len();
+    if text.get(suffix..word_end).is_some_and(|word| {
+        word.iter()
+            .map(char::to_ascii_lowercase)
+            .eq("percent".chars())
+    }) && !text
+        .get(word_end)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+    {
+        return Some(word_end);
     }
-    if end < text.len() && text[end] == '点' {
-        let mut j = end + 1;
-        while j < text.len() && is_digit_char(text[j]) {
-            j += 1;
-        }
-        if j > end + 1 {
-            end = j;
-        }
-    }
-    // Optional `(?:[ \t]*[Pp]ercent\b)?` — consumed only when the word
-    // boundary passes; otherwise the match ends after the number.
-    let mut j = end;
-    while j < text.len() && matches!(text[j], ' ' | '\t') {
-        j += 1;
-    }
-    if matches_at(text, j, "percent") || matches_at(text, j, "Percent") {
-        let boundary = j + 7;
-        let is_word = boundary < text.len()
-            && (text[boundary].is_ascii_alphanumeric() || text[boundary] == '_');
-        if !is_word {
-            end = boundary;
-        }
-    }
-    Some(end)
+    // With a Chinese prefix the suffix is optional.
+    (from != start).then_some(end)
 }
 
 fn year_match(text: &[char], start: usize) -> Option<usize> {
@@ -1263,6 +1270,64 @@ mod tests {
         check("百分之七十六", "76%");
         check("百分之百", "100%");
         check("增长了百分之七十六点五", "增长了76.5%");
+    }
+
+    #[test]
+    fn every_tenth_of_a_percent_from_zero_to_one_hundred() {
+        let digits = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+        let tens = [
+            "", "十", "二十", "三十", "四十", "五十", "六十", "七十", "八十", "九十", "一百",
+        ];
+        for n in 0..=1000 {
+            let whole = n / 10;
+            let mut spoken = format!("百分之{}", tens[whole / 10]);
+            if whole == 0 || whole % 10 != 0 {
+                spoken.push_str(digits[whole % 10]);
+            }
+            let expected = if n % 10 == 0 {
+                format!("{whole}%")
+            } else {
+                spoken.push('点');
+                spoken.push_str(digits[n % 10]);
+                format!("{whole}.{}%", n % 10)
+            };
+            for operators in [false, true] {
+                assert_eq!(to_arabic(&spoken, operators), expected, "{spoken}");
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_percentages_are_unambiguous_and_idempotent() {
+        for (spoken, expected) in [
+            ("有五 percent 的概率", "有5% 的概率"),
+            ("五percent的样本", "5%的样本"),
+            ("零点一 PERCENT", "0.1%"),
+            ("百分之七点五％", "7.5%"),
+            ("百分之 7.5 %", "7.5%"),
+            ("百分之95", "95%"),
+            ("百分之九十五 %和五％", "95%和5%"),
+            ("百分之十几", "百分之十几"),
+            ("五 percentile", "五 percentile"),
+            ("五percentage", "五percentage"),
+            ("五percent_id", "五percent_id"),
+            ("五percent2", "五percent2"),
+            ("几百 percent", "几百 percent"),
+            ("十几秒，一百多位，七八十位", "十几秒，一百多位，七八十位"),
+            ("万一，十分重要", "万一，十分重要"),
+            ("百分之九十九点九的概率", "99.9%的概率"),
+        ] {
+            for operators in [false, true] {
+                let actual = to_arabic(spoken, operators);
+                assert_eq!(actual, expected, "{spoken}");
+                assert_eq!(to_arabic(&actual, operators), expected, "{spoken}");
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_range_units_do_not_panic_or_wrap() {
+        check("一亿一亿一亿", "一亿一亿一亿");
     }
 
     #[test]

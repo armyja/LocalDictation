@@ -2194,6 +2194,9 @@ mod tests {
             "保存时长",
             "录音时在鼠标旁显示动态图标",
             "保存不透明度",
+            "不转换",
+            "数字和百分比",
+            "数字、百分比和算式",
             "合并分隔的大写字母（X Y Z → XYZ）",
         ] {
             assert!(
@@ -2203,6 +2206,23 @@ mod tests {
                     .any(|(_, node)| node.label() == Some(label)),
                 "missing {label}"
             );
+        }
+        for (label, key, expected) in [
+            ("不转换", "off", "百分之七点五，一百加二十。"),
+            ("数字和百分比", "arabic", "7.5%，100加20"),
+            ("数字、百分比和算式", "math", "7.5%，100+20"),
+        ] {
+            click(label, &mut context, &mut screen, &mut app);
+            assert_eq!(
+                ld_core::read_runtime_settings(&settings_path)
+                    .unwrap()
+                    .0
+                    .number_style,
+                key
+            );
+            app.preview.input = "百分之七点五，一百加二十".to_string();
+            app.run_preview();
+            assert_eq!(app.preview.output, expected);
         }
         click("语音模板", &mut context, &mut screen, &mut app);
         assert_eq!(app.page, Page::VoiceTemplates);
