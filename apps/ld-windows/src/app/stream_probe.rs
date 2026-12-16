@@ -1,0 +1,410 @@
+//! Opt-in Windows benchmark. Only compiled into the test binary. The capture
+//! clock and the receiver are simulated, the recognizer and formatter are real.
+use super::*;
+use serde_json::{json, Value};
+
+const RATE: usize = ld_core::SAMPLE_RATE as usize;
+const WAIT: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Stages {
+    packet: Option<Instant>,
+    first_text: Option<Instant>,
+    finish: Option<Instant>,
+    drained: Option<Instant>,
+    decoded: Option<Instant>,
+    formatted: Option<Instant>,
+    samples: usize,
+}
+
+// The sender is owned by exactly one session. No shared clock or diagnostics
+// registry across tests. The measurements cross threads only at teardown.
+pub(super) struct Probe {
+    stages: Stages,
+    done: mpsc::Sender<Stages>,
+}
+
+impl Probe {
+    pub(super) fn packet(&mut self) {
+        self.stages.packet.get_or_insert_with(Instant::now);
+    }
+
+    pub(super) fn block(&mut self, pcm: &[i16]) {
+        self.stages.samples += pcm.len();
+    }
+
+    pub(super) fn recognized(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.stages.first_text.get_or_insert_with(Instant::now);
+        }
+    }
+
+    pub(super) fn finish_received(&mut self) {
+        self.stages.finish.get_or_insert_with(Instant::now);
+    }
+
+    pub(super) fn drained(&mut self) {
+        self.stages.drained = Some(Instant::now());
+    }
+
+    pub(super) fn decoded(&mut self) {
+        self.stages.decoded = Some(Instant::now());
+    }
+
+    pub(super) fn formatted(&mut self) {
+        self.stages.formatted = Some(Instant::now());
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let _ = self.done.send(std::mem::take(&mut self.stages));
+    }
+}
+
+struct Worker {
+    commands: mpsc::Sender<WorkerCommand>,
+    events: Receiver<UiEvent>,
+    handle: Option<JoinHandle<()>>,
+    directory: PathBuf,
+    ready: Duration,
+}
+
+impl Worker {
+    fn new(model: &Path) -> Self {
+        assert!(
+            std::env::var_os("LD_CAPTURE_WAV").is_none(),
+            "unset LD_CAPTURE_WAV"
+        );
+        let directory = std::env::temp_dir().join(ld_core::utterance_store::next_uuid_hex());
+        std::fs::create_dir(&directory).unwrap();
+        let settings = directory.join("settings.toml");
+        std::fs::write(&settings, "learning_enabled = false\n").unwrap();
+        let (tx, events) = mpsc::channel();
+        let start = Instant::now();
+        let (commands, handle) = spawn_recognizer(model.to_owned(), settings, tx);
+        let mut worker = Self {
+            commands,
+            events,
+            handle: Some(handle),
+            directory,
+            ready: Duration::ZERO,
+        };
+        assert!(matches!(
+            worker.events.recv_timeout(WAIT),
+            Ok(UiEvent::Worker(WorkerEvent::Ready))
+        ));
+        worker.ready = start.elapsed();
+        worker
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.commands.send(WorkerCommand::Shutdown);
+        let stopped = self.handle.take().unwrap().join().is_ok();
+        let clean = std::fs::remove_dir_all(&self.directory).is_ok();
+        if !thread::panicking() {
+            assert!(stopped && clean);
+            assert!(
+                self.events.try_recv().is_err(),
+                "unexpected late worker event"
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct Sink {
+    preview: StablePreview,
+    first_write: Option<Instant>,
+    last_write: Option<Instant>,
+    max_gap: Duration,
+    writes: usize,
+    dropped: usize,
+    final_writes: usize,
+    missed: usize,
+}
+
+impl Sink {
+    fn observe(&mut self, now: Instant, changed: bool, delivered: bool, is_final: bool) {
+        if !delivered {
+            self.missed += 1;
+        } else if changed {
+            if let Some(last) = self.last_write {
+                self.max_gap = self.max_gap.max(now.duration_since(last));
+            }
+            self.first_write.get_or_insert(now);
+            self.last_write = Some(now);
+            self.writes += 1;
+            self.final_writes += usize::from(is_final);
+        }
+    }
+
+    fn partial(&mut self, trigger: Instant, text: &str) {
+        let changed = self
+            .preview
+            .offer(text, trigger.elapsed().as_secs_f64(), false)
+            .is_some();
+        self.observe(Instant::now(), changed, true, false);
+    }
+
+    fn tick(&mut self, trigger: Instant) {
+        let changed = self
+            .preview
+            .flush(trigger.elapsed().as_secs_f64())
+            .is_some();
+        self.observe(Instant::now(), changed, true, false);
+    }
+
+    fn finish(&mut self, trigger: Instant, text: &str) {
+        let changed = self
+            .preview
+            .offer(text, trigger.elapsed().as_secs_f64(), true)
+            .is_some();
+        self.observe(Instant::now(), changed, !text.is_empty(), true);
+    }
+}
+
+fn offset(samples: usize) -> Duration {
+    Duration::from_secs_f64(samples as f64 / RATE as f64)
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_micros() as f64 / 1000.0
+}
+
+fn distribution(mut values: Vec<f64>) -> Value {
+    if values.len() < 20 {
+        return json!({"n":values.len(),"raw_ms":values});
+    }
+    values.sort_by(f64::total_cmp);
+    let nth = |p: usize| values[(p * values.len()).div_ceil(100) - 1];
+    json!({"n":values.len(),"p50_ms":nth(50),"p95_ms":nth(95)})
+}
+
+struct Run {
+    row: Value,
+    raw: Option<Duration>,
+    first: Option<Duration>,
+    final_latency: Duration,
+    delivery_latency: Option<Duration>,
+}
+
+fn summarize(runs: &[Run]) -> Value {
+    json!({
+        "sessions":runs.len(),
+        "trigger_to_first_raw":distribution(runs.iter().filter_map(|r| r.raw.map(ms)).collect()),
+        "trigger_to_preview":distribution(runs.iter().filter_map(|r| r.first.map(ms)).collect()),
+        "no_preview":runs.iter().filter(|r| r.first.is_none()).count(),
+        "release_to_formatted":distribution(runs.iter().map(|r| ms(r.final_latency)).collect()),
+        "release_to_sink":distribution(runs.iter().filter_map(|r| r.delivery_latency.map(ms)).collect()),
+        "undelivered":runs.iter().filter(|r| r.delivery_latency.is_none()).count(),
+    })
+}
+
+fn packet(samples: &[i16]) -> CapturePacket {
+    CapturePacket::new(samples.iter().map(|&v| f32::from(v) / 32768.0).collect())
+}
+
+fn replay(worker: &Worker, id: u64, pcm: &[i16]) -> Run {
+    assert!(!pcm.is_empty());
+    let (done, stats) = mpsc::channel();
+    let (send, audio) = mpsc::sync_channel(audio::AUDIO_QUEUE_CAPACITY);
+    let trigger = Instant::now();
+    worker
+        .commands
+        .send(WorkerCommand::Start {
+            probe: Some(Box::new(Probe {
+                stages: Stages::default(),
+                done,
+            })),
+            session_id: id,
+            audio,
+            input_rate: RATE as u32,
+            channels: 1,
+            context: String::new(),
+            process_name: String::new(),
+            template: false,
+            silence_ms: None,
+            pre_roll_frames: 0,
+        })
+        .unwrap();
+
+    let mut sink = Sink::default();
+    let mut sent = 0;
+    let mut slip = Duration::ZERO;
+    let mut opened = false;
+    let release;
+    let first_preview;
+    let deadline = trigger + offset(pcm.len()) + WAIT;
+    let (final_received, delivered) = loop {
+        let now = Instant::now();
+        assert!(now < deadline, "no terminal event");
+        let mut wake = now + Duration::from_millis(10);
+        {
+            // Schedule each packet at the capture time of its LAST sample.
+            let end = (sent + CHUNK_SAMPLES).min(pcm.len());
+            let due = trigger + offset(end);
+            if now >= due {
+                slip = slip.max(now - due);
+                send.try_send(packet(&pcm[sent..end]))
+                    .expect("capture overflow");
+                sent = end;
+                if sent == pcm.len() {
+                    first_preview = sink.first_write;
+                    release = Instant::now();
+                    worker
+                        .commands
+                        .send(WorkerCommand::Finish { session_id: id })
+                        .unwrap();
+                    drop(send);
+                    break wait_final(worker, id, &mut sink, trigger, deadline, &mut opened);
+                }
+                continue;
+            }
+            wake = wake.min(due);
+        }
+        match worker
+            .events
+            .recv_timeout(wake.saturating_duration_since(Instant::now()))
+        {
+            Ok(UiEvent::Worker(WorkerEvent::OpenedSession { session_id, .. }))
+                if session_id == id =>
+            {
+                opened = true
+            }
+            Ok(UiEvent::Worker(WorkerEvent::Partial {
+                session_id, text, ..
+            })) if session_id == id => {
+                sink.partial(trigger, &text);
+            }
+            Err(RecvTimeoutError::Timeout) => sink.tick(trigger),
+            _ => panic!("unexpected worker event during replay"),
+        }
+    };
+    let t = stats.recv_timeout(WAIT).unwrap();
+    let finish = t.finish.unwrap();
+    let drained = t.drained.unwrap();
+    let decoded = t.decoded.unwrap();
+    let formatted = t.formatted.unwrap();
+    assert!(opened && release <= finish && finish <= drained && drained <= decoded);
+    assert!(decoded <= formatted && formatted <= final_received && final_received <= delivered);
+    assert_eq!(t.samples, pcm.len());
+    let first = first_preview.map(|at| at - trigger);
+    let raw = t.first_text.map(|at| at - trigger);
+    let final_latency = formatted - release;
+    let delivery_latency = (sink.missed == 0).then_some(delivered - release);
+    let row = json!({
+        "session":id,"clock":"simulated_trigger_ms","sink":"memory","samples":sent,
+        "max_send_late_ms":ms(slip),"trigger_to_first_packet_ms":ms(t.packet.unwrap()-trigger),
+        "trigger_to_first_raw_ms":raw.map(ms),
+        "trigger_to_preview_ms":first.map(ms),"trigger_to_release_ms":ms(release-trigger),
+        "release_to_worker_ms":ms(finish-release),"drain_ms":ms(drained-finish),
+        "tail_decode_ms":ms(decoded-drained),"format_final_ms":ms(formatted-decoded),
+        "release_to_formatted_ms":ms(final_latency),"release_to_received_ms":ms(final_received-release),
+        "release_to_sink_ms":delivery_latency.map(ms),"writes":sink.writes,"final_writes":sink.final_writes,
+        "missed":sink.missed,"late_partials":sink.dropped,"max_write_gap_ms":ms(sink.max_gap),
+        "rewrites":sink.preview.rewrites(),"max_removed_chars":sink.preview.max_backspaces(),
+    });
+    Run {
+        row,
+        raw,
+        first,
+        final_latency,
+        delivery_latency,
+    }
+}
+
+fn wait_final(
+    worker: &Worker,
+    id: u64,
+    sink: &mut Sink,
+    trigger: Instant,
+    deadline: Instant,
+    opened: &mut bool,
+) -> (Instant, Instant) {
+    loop {
+        let now = Instant::now();
+        assert!(now < deadline);
+        match worker.events.recv_timeout(deadline - now) {
+            Ok(UiEvent::Worker(WorkerEvent::OpenedSession { session_id, .. }))
+                if session_id == id =>
+            {
+                *opened = true
+            }
+            Ok(UiEvent::Worker(WorkerEvent::Partial { session_id, .. })) if session_id == id => {
+                sink.dropped += 1
+            }
+            Ok(UiEvent::Worker(WorkerEvent::Finalized {
+                session_id, text, ..
+            })) if session_id == id => {
+                let received = Instant::now();
+                sink.finish(trigger, &text);
+                return (received, Instant::now());
+            }
+            _ => panic!("missing or unexpected terminal event"),
+        }
+    }
+}
+
+#[test]
+fn small_samples_are_raw_and_percentiles_are_nearest_rank() {
+    assert_eq!(offset(RATE), Duration::from_secs(1));
+    assert_eq!(offset(640), Duration::from_millis(40));
+    assert_eq!(distribution(vec![]), json!({"n":0,"raw_ms":[]}));
+    assert_eq!(distribution(vec![2., 1.])["raw_ms"], json!([2., 1.]));
+    assert_eq!(
+        distribution((1..=20).rev().map(f64::from).collect()),
+        json!({"n":20,"p50_ms":10.0,"p95_ms":19.0})
+    );
+}
+
+#[test]
+fn receipt_is_distinct_from_a_write_or_a_miss() {
+    let start = Instant::now();
+    let mut unchanged = Sink::default();
+    unchanged.partial(start, "abc");
+    unchanged.finish(start, "abc");
+    assert_eq!(
+        (unchanged.writes, unchanged.final_writes, unchanged.missed),
+        (1, 0, 0)
+    );
+    let mut changed = Sink::default();
+    changed.partial(start, "abc");
+    changed.finish(start, "ax");
+    assert_eq!(
+        (changed.preview.rewrites(), changed.preview.max_backspaces()),
+        (1, 2)
+    );
+    let mut empty = Sink::default();
+    empty.finish(start, "");
+    assert_eq!((empty.writes, empty.missed), (0, 1));
+}
+
+#[test]
+#[ignore = "real-time sample replay, requires LD_MODEL_DIR"]
+fn paced_worker_replay() {
+    let model = PathBuf::from(std::env::var_os("LD_MODEL_DIR").expect("LD_MODEL_DIR"));
+    let worker = Worker::new(&model);
+    eprintln!("paced_ready_ms={}", ms(worker.ready));
+    let rounds = std::env::var("LD_STREAM_ROUNDS")
+        .map(|v| v.parse::<usize>().unwrap())
+        .unwrap_or(1);
+    assert!((1..=10).contains(&rounds));
+    let mut runs = Vec::new();
+    for _ in 0..rounds {
+        for clip in 0..4 {
+            let wav =
+                ld_core::load_wav(&model.join("test_wavs").join(format!("{clip}.wav"))).unwrap();
+            let run = replay(&worker, runs.len() as u64 + 1, &wav.samples);
+            assert!(
+                run.row["trigger_to_release_ms"].as_f64().unwrap() >= ms(offset(wav.samples.len()))
+            );
+            eprintln!("paced_sample={}", run.row);
+            runs.push(run);
+        }
+    }
+    eprintln!("paced_summary={}", summarize(&runs));
+    assert!(runs.iter().all(|r| r.delivery_latency.is_some()));
+}

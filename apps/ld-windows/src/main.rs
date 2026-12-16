@@ -26,6 +26,9 @@ fn main() {
 
 #[cfg(windows)]
 pub(crate) mod app {
+    #[cfg(test)]
+    mod stream_probe;
+
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
@@ -251,6 +254,8 @@ pub(crate) mod app {
 
     enum WorkerCommand {
         Start {
+            #[cfg(test)]
+            probe: Option<Box<stream_probe::Probe>>,
             session_id: u64,
             audio: Receiver<CapturePacket>,
             input_rate: u32,
@@ -572,6 +577,8 @@ pub(crate) mod app {
     }
 
     struct ActiveDecode<'a> {
+        #[cfg(test)]
+        probe: Option<Box<stream_probe::Probe>>,
         session_id: u64,
         dictation: Dictation<XasrSession<'a>>,
         audio: Receiver<CapturePacket>,
@@ -1563,6 +1570,8 @@ pub(crate) mod app {
                                 .unwrap_or_default();
                         if worker_sender
                             .send(WorkerCommand::Start {
+                                #[cfg(test)]
+                                probe: None,
                                 session_id,
                                 audio: packets,
                                 input_rate: format.sample_rate,
@@ -3084,6 +3093,7 @@ pub(crate) mod app {
             let (send, recv) = mpsc::channel();
             commands
                 .send(WorkerCommand::Start {
+                    probe: None,
                     session_id: 2,
                     audio: recv,
                     input_rate: 16000,
@@ -3289,6 +3299,8 @@ pub(crate) mod app {
                 };
                 match command {
                     Ok(WorkerCommand::Start {
+                        #[cfg(test)]
+                        probe,
                         session_id,
                         audio,
                         input_rate,
@@ -3369,6 +3381,8 @@ pub(crate) mod app {
                                 None
                             };
                             active = Some(ActiveDecode {
+                                #[cfg(test)]
+                                probe,
                                 session_id,
                                 dictation,
                                 audio,
@@ -3470,6 +3484,10 @@ pub(crate) mod app {
                         if let Some(item) = active.as_mut() {
                             if item.session_id == session_id {
                                 item.finalizing = true;
+                                #[cfg(test)]
+                                if let Some(probe) = &mut item.probe {
+                                    probe.finish_received();
+                                }
                             }
                         }
                     }
@@ -3653,6 +3671,10 @@ pub(crate) mod app {
                 Instant::now() >= deadline,
             ) {
                 ld_windows::finish_flow::DisconnectResolution::FinalizeNow => {
+                    #[cfg(test)]
+                    if let Some(probe) = &mut item.probe {
+                        probe.finish_received();
+                    }
                     note(&format!(
                         "diag worker disconnect resolved as finish: session {session_id}"
                     ));
@@ -3712,6 +3734,10 @@ pub(crate) mod app {
         if packet.0.len() % active.channels != 0 {
             return Err("WASAPI 返回了不完整的交错音频帧".into());
         }
+        #[cfg(test)]
+        if let Some(probe) = &mut active.probe {
+            probe.packet();
+        }
         let resampled = active.resampler.push(&packet.0, active.channels);
         if let Some(capture) = active.capture.as_mut() {
             if let Err(error) = capture.push_samples(&resampled) {
@@ -3734,11 +3760,19 @@ pub(crate) mod app {
         }
         active.pending.extend(resampled);
         while let Some(block) = take_full_chunk(&mut active.pending) {
+            #[cfg(test)]
+            if let Some(probe) = &mut active.probe {
+                probe.block(&block);
+            }
             if let Some(update) = active
                 .dictation
                 .feed(&block)
                 .map_err(|error| error.to_string())?
             {
+                #[cfg(test)]
+                if let Some(probe) = &mut active.probe {
+                    probe.recognized(&update.text);
+                }
                 if active.template
                     || active.silent_auto_stop
                     || active
@@ -3775,11 +3809,19 @@ pub(crate) mod app {
         profile: &RuntimeProfile,
         rolling_context: &RollingContext,
     ) -> Result<(String, String), String> {
+        #[cfg(test)]
+        if let Some(probe) = &mut active.probe {
+            probe.drained();
+        }
         if active.silent_auto_stop {
             return Ok((String::new(), String::new()));
         }
         if !active.pending.is_empty() {
             let tail = take_tail(&mut active.pending);
+            #[cfg(test)]
+            if let Some(probe) = &mut active.probe {
+                probe.block(&tail);
+            }
             active
                 .dictation
                 .feed(&tail)
@@ -3790,6 +3832,10 @@ pub(crate) mod app {
             .finish()
             .map(|transcript| transcript.text)
             .map_err(|error| error.to_string())?;
+        #[cfg(test)]
+        if let Some(probe) = &mut active.probe {
+            probe.decoded();
+        }
         if active.template {
             return Ok((raw_text, String::new()));
         }
@@ -3803,6 +3849,10 @@ pub(crate) mod app {
             rolling_context.as_slice(),
             &scene_hint,
         );
+        #[cfg(test)]
+        if let Some(probe) = &mut active.probe {
+            probe.formatted();
+        }
         Ok((raw_text, formatted))
     }
 
@@ -4276,6 +4326,7 @@ hotword_score = 2.25
                 let (audio_tx, audio_rx) = mpsc::channel();
                 commands
                     .send(WorkerCommand::Start {
+                        probe: None,
                         session_id: 77,
                         audio: audio_rx,
                         input_rate: 16_000,
