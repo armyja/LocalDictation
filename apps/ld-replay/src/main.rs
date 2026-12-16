@@ -27,6 +27,9 @@ use ld_core::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+mod hotword_matrix;
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
