@@ -1,0 +1,226 @@
+//! Controlled comparisons of the optional post-Finish preview path.
+use super::*;
+
+fn fixture() -> (Worker, Vec<i16>) {
+    let model = PathBuf::from(std::env::var_os("LD_MODEL_DIR").expect("LD_MODEL_DIR"));
+    let wav = ld_core::load_wav(&model.join("test_wavs/2.wav")).unwrap();
+    (Worker::new(&model), wav.samples)
+}
+
+fn compare(a: &Run, b: &Run) {
+    // A panic must not print the two transcripts.
+    assert!(!a.result.0.is_empty() && !a.result.1.is_empty());
+    assert!(a.result == b.result, "raw or formatted final differed");
+    assert_eq!(a.endpoints, b.endpoints);
+    assert!(a.delivery_latency.is_some() && b.delivery_latency.is_some());
+}
+
+#[test]
+fn skipping_display_preserves_an_endpoint_and_empty_final_fallback() {
+    struct EmptyFinal;
+    impl ld_core::RecognizerStream for EmptyFinal {
+        fn feed(&mut self, _: &[i16]) -> Result<ld_core::StreamUpdate, ld_core::AsrError> {
+            Ok(ld_core::StreamUpdate {
+                preview: "retained".into(),
+                endpoint: Some(ld_core::EndpointEvent {
+                    audio_time_s: 0.04,
+                    text: "retained".into(),
+                }),
+            })
+        }
+        fn finish(&mut self) -> Result<String, ld_core::AsrError> {
+            Ok(" ".into())
+        }
+    }
+    let mut d = Dictation::new(EmptyFinal);
+    let mut probe = Probe {
+        stages: Stages::default(),
+        done: mpsc::channel().0,
+        gate: None,
+        omit: true,
+        formatting: None,
+    };
+    assert!(!probe.skip_preview(false));
+    let samples = [1; CHUNK_SAMPLES];
+    probe.finish_received();
+    probe.block(&samples);
+    let update = d.feed(&samples).unwrap().unwrap();
+    probe.endpoint(d.drain_endpoint());
+    probe.recognized(&update.text);
+    assert!(probe.skip_preview(true));
+    assert_eq!(probe.stages.endpoints, [CHUNK_SAMPLES]);
+    assert_eq!(d.finish().unwrap().text, "retained");
+}
+
+fn cancel_during_first_packet(worker: &Worker, pcm: &[i16]) {
+    let mut machine = HoldHotkeyMachine::new();
+    assert!(matches!(
+        machine.handle(HotkeyEvent::TriggerDown),
+        Some(HotkeyAction::Start { session_id: 1 })
+    ));
+    let mut live = test_live(1, false);
+    live.live_output = true;
+    let mut session = Some(live);
+    let (send, audio) = mpsc::channel();
+    worker
+        .commands
+        .send(WorkerCommand::Start {
+            probe: None,
+            session_id: 1,
+            audio,
+            input_rate: RATE as u32,
+            channels: 1,
+            context: String::new(),
+            process_name: String::new(),
+            template: false,
+            silence_ms: None,
+            pre_roll_frames: 0,
+        })
+        .unwrap();
+    // One large packet: the worker continues decoding the same packet
+    // before it can take Cancel. Late snapshots must not reach the sink.
+    send.send(packet(pcm)).unwrap();
+    assert!(matches!(
+        worker.events.recv_timeout(WAIT),
+        Ok(UiEvent::Worker(WorkerEvent::OpenedSession {
+            session_id: 1,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        worker.events.recv_timeout(WAIT),
+        Ok(UiEvent::Worker(WorkerEvent::Partial { session_id: 1, .. }))
+    ));
+    assert!(preview_target(&mut session, 1).is_some());
+    cancel_session(
+        &mut machine,
+        &mut session,
+        &mut None,
+        &worker.commands,
+        None,
+        &VoiceSettings::default(),
+        "test",
+    );
+    drop(send);
+    let mut late = 0;
+    loop {
+        match worker.events.recv_timeout(WAIT) {
+            Ok(UiEvent::Worker(WorkerEvent::Partial { session_id: 1, .. })) => {
+                assert!(preview_target(&mut session, 1).is_none());
+                late += 1;
+            }
+            Ok(UiEvent::Worker(WorkerEvent::Cancelled { session_id: 1 })) => break,
+            _ => panic!("cancelled utterance must not finalize"),
+        }
+    }
+    assert!(late > 0);
+    assert!(matches!(
+        machine.handle(HotkeyEvent::TriggerDown),
+        Some(HotkeyAction::Start { session_id: 2 })
+    ));
+    eprintln!("cancel_late_rejected={late}");
+}
+
+#[test]
+#[ignore = "isolated worker and model samples, requires LD_MODEL_DIR"]
+fn finish_integrity() {
+    let (worker, mut pcm) = fixture();
+    cancel_during_first_packet(&worker, &pcm);
+    let next = replay(
+        &worker,
+        2,
+        &pcm,
+        Mode {
+            audit: true,
+            omit: true,
+            ..Mode::default()
+        },
+    );
+    assert!(next.first.is_some() && next.delivery_latency.is_some());
+    // A pause long enough for a real endpoint, followed by a non-block-aligned tail.
+    let n = pcm.len();
+    pcm.resize(n + 3 * RATE, 0);
+    pcm.extend_from_within(..n);
+    pcm.push(1);
+    assert_ne!(pcm.len() % CHUNK_SAMPLES, 0);
+    let mode = Mode {
+        queued: true,
+        audit: true,
+        omit: false,
+    };
+    let a = replay(&worker, 3, &pcm, mode);
+    let b = replay(&worker, 4, &pcm, Mode { omit: true, ..mode });
+    compare(&a, &b);
+    assert!(!a.endpoints.is_empty());
+    assert!(a.row["eligible"].as_u64().unwrap() > 0);
+    assert_eq!(a.row["eligible"], b.row["eligible"]);
+    assert_eq!(a.row["late_partials"], a.row["eligible"]);
+    assert_eq!(b.row["late_partials"], 0);
+    eprintln!(
+        "integrity_samples={} endpoints={} omitted={} next_preview=true",
+        pcm.len(),
+        a.endpoints.len(),
+        b.row["eligible"]
+    );
+}
+
+#[test]
+#[ignore = "timed ABBA comparison, requires LD_MODEL_DIR"]
+fn finish_abba() {
+    let (worker, pcm) = fixture();
+    let blocks = std::env::var("LD_FINISH_BLOCKS")
+        .map(|v| v.parse::<usize>().unwrap())
+        .unwrap_or(1);
+    assert!((1..=10).contains(&blocks));
+    let mut id = 1;
+    let warm = replay(
+        &worker,
+        id,
+        &pcm,
+        Mode {
+            queued: true,
+            ..Mode::default()
+        },
+    );
+    for queued in [false, true] {
+        let mut arms = [Vec::new(), Vec::new()];
+        for _ in 0..blocks {
+            for omit in [false, true, true, false] {
+                id += 1;
+                let run = replay(
+                    &worker,
+                    id,
+                    &pcm,
+                    Mode {
+                        queued,
+                        omit,
+                        audit: false,
+                    },
+                );
+                compare(&warm, &run);
+                if queued {
+                    assert_eq!(run.row["eligible"], warm.row["eligible"]);
+                    assert!(run.row["eligible"].as_u64().unwrap() > 0);
+                    assert_eq!(
+                        run.row["late_partials"],
+                        run.row["preview_sent_after_finish"]
+                    );
+                } else {
+                    assert!(run.first.is_some());
+                }
+                eprintln!("finish_sample={}", run.row);
+                arms[usize::from(omit)].push(run);
+            }
+        }
+        for (arm, runs) in arms.iter().enumerate() {
+            let affected = runs
+                .iter()
+                .filter(|r| r.row["eligible"].as_u64().unwrap() > 0)
+                .count();
+            eprintln!(
+                "finish_summary={}",
+                json!({"queued":queued,"omit":arm==1,"affected":affected,"metrics":summarize(runs)})
+            );
+        }
+    }
+}

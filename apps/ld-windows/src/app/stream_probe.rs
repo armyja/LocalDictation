@@ -3,6 +3,8 @@
 use super::*;
 use serde_json::{json, Value};
 
+mod finish;
+
 const RATE: usize = ld_core::SAMPLE_RATE as usize;
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -15,6 +17,19 @@ struct Stages {
     decoded: Option<Instant>,
     formatted: Option<Instant>,
     samples: usize,
+    samples_at_finish: usize,
+    capture: Option<Vec<i16>>,
+    endpoints: Vec<usize>,
+    eligible: usize,
+    sent: usize,
+    preview_time: Duration,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Mode {
+    queued: bool,
+    omit: bool,
+    audit: bool,
 }
 
 // The sender is owned by exactly one session. No shared clock or diagnostics
@@ -22,15 +37,51 @@ struct Stages {
 pub(super) struct Probe {
     stages: Stages,
     done: mpsc::Sender<Stages>,
+    gate: Option<Receiver<()>>,
+    omit: bool,
+    formatting: Option<Instant>,
 }
 
 impl Probe {
+    pub(super) fn opened(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            gate.recv_timeout(WAIT).expect("backlog barrier");
+        }
+    }
+
     pub(super) fn packet(&mut self) {
         self.stages.packet.get_or_insert_with(Instant::now);
     }
 
     pub(super) fn block(&mut self, pcm: &[i16]) {
         self.stages.samples += pcm.len();
+        if let Some(record) = &mut self.stages.capture {
+            record.extend_from_slice(pcm);
+        }
+    }
+
+    pub(super) fn endpoint(&mut self, event: Option<ld_core::EndpointEvent>) {
+        if event.is_some() {
+            self.stages.endpoints.push(self.stages.samples);
+        }
+    }
+
+    pub(super) fn skip_preview(&mut self, finishing: bool) -> bool {
+        if !finishing {
+            return false;
+        }
+        self.stages.eligible += 1;
+        if !self.omit {
+            self.formatting = Some(Instant::now());
+        }
+        self.omit
+    }
+
+    pub(super) fn preview_sent(&mut self) {
+        if let Some(start) = self.formatting.take() {
+            self.stages.preview_time += start.elapsed();
+            self.stages.sent += 1;
+        }
     }
 
     pub(super) fn recognized(&mut self, text: &str) {
@@ -40,6 +91,7 @@ impl Probe {
     }
 
     pub(super) fn finish_received(&mut self) {
+        self.stages.samples_at_finish = self.stages.samples;
         self.stages.finish.get_or_insert_with(Instant::now);
     }
 
@@ -185,6 +237,9 @@ fn distribution(mut values: Vec<f64>) -> Value {
 
 struct Run {
     row: Value,
+    // Only used for equality checks. Never include these strings in reports.
+    result: (String, String),
+    endpoints: Vec<usize>,
     raw: Option<Duration>,
     first: Option<Duration>,
     final_latency: Duration,
@@ -207,17 +262,24 @@ fn packet(samples: &[i16]) -> CapturePacket {
     CapturePacket::new(samples.iter().map(|&v| f32::from(v) / 32768.0).collect())
 }
 
-fn replay(worker: &Worker, id: u64, pcm: &[i16]) -> Run {
+fn replay(worker: &Worker, id: u64, pcm: &[i16], mode: Mode) -> Run {
     assert!(!pcm.is_empty());
     let (done, stats) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
     let (send, audio) = mpsc::sync_channel(audio::AUDIO_QUEUE_CAPACITY);
     let trigger = Instant::now();
     worker
         .commands
         .send(WorkerCommand::Start {
             probe: Some(Box::new(Probe {
-                stages: Stages::default(),
+                stages: Stages {
+                    capture: mode.audit.then(Vec::new),
+                    ..Stages::default()
+                },
                 done,
+                gate: mode.queued.then_some(gate),
+                omit: mode.omit,
+                formatting: None,
             })),
             session_id: id,
             audio,
@@ -235,36 +297,32 @@ fn replay(worker: &Worker, id: u64, pcm: &[i16]) -> Run {
     let mut sent = 0;
     let mut slip = Duration::ZERO;
     let mut opened = false;
-    let release;
-    let first_preview;
+    if mode.queued {
+        // Hold the decoder until both the entire clip and Finish are queued.
+        // The worker must observe Finish before consuming any of these samples.
+        assert!(matches!(worker.events.recv_timeout(WAIT),
+            Ok(UiEvent::Worker(WorkerEvent::OpenedSession {session_id,..})) if session_id == id));
+        opened = true;
+        for block in pcm.chunks(960) {
+            send.try_send(packet(block)).expect("backlog exceeds queue");
+        }
+        sent = pcm.len();
+    }
     let deadline = trigger + offset(pcm.len()) + WAIT;
-    let (final_received, delivered) = loop {
+    while sent < pcm.len() {
         let now = Instant::now();
         assert!(now < deadline, "no terminal event");
-        let mut wake = now + Duration::from_millis(10);
-        {
-            // Schedule each packet at the capture time of its LAST sample.
-            let end = (sent + CHUNK_SAMPLES).min(pcm.len());
-            let due = trigger + offset(end);
-            if now >= due {
-                slip = slip.max(now - due);
-                send.try_send(packet(&pcm[sent..end]))
-                    .expect("capture overflow");
-                sent = end;
-                if sent == pcm.len() {
-                    first_preview = sink.first_write;
-                    release = Instant::now();
-                    worker
-                        .commands
-                        .send(WorkerCommand::Finish { session_id: id })
-                        .unwrap();
-                    drop(send);
-                    break wait_final(worker, id, &mut sink, trigger, deadline, &mut opened);
-                }
-                continue;
-            }
-            wake = wake.min(due);
+        // Schedule each packet at the capture time of its LAST sample.
+        let end = (sent + CHUNK_SAMPLES).min(pcm.len());
+        let due = trigger + offset(end);
+        if now >= due {
+            slip = slip.max(now - due);
+            send.try_send(packet(&pcm[sent..end]))
+                .expect("capture overflow");
+            sent = end;
+            continue;
         }
+        let wake = (now + Duration::from_millis(10)).min(due);
         match worker
             .events
             .recv_timeout(wake.saturating_duration_since(Instant::now()))
@@ -282,7 +340,19 @@ fn replay(worker: &Worker, id: u64, pcm: &[i16]) -> Run {
             Err(RecvTimeoutError::Timeout) => sink.tick(trigger),
             _ => panic!("unexpected worker event during replay"),
         }
-    };
+    }
+    let first_preview = sink.first_write;
+    let release = Instant::now();
+    worker
+        .commands
+        .send(WorkerCommand::Finish { session_id: id })
+        .unwrap();
+    if mode.queued {
+        resume.send(()).unwrap();
+    }
+    drop(send);
+    let (final_received, delivered, result) =
+        wait_final(worker, id, &mut sink, trigger, deadline, &mut opened);
     let t = stats.recv_timeout(WAIT).unwrap();
     let finish = t.finish.unwrap();
     let drained = t.drained.unwrap();
@@ -291,12 +361,22 @@ fn replay(worker: &Worker, id: u64, pcm: &[i16]) -> Run {
     assert!(opened && release <= finish && finish <= drained && drained <= decoded);
     assert!(decoded <= formatted && formatted <= final_received && final_received <= delivered);
     assert_eq!(t.samples, pcm.len());
+    if let Some(captured) = t.capture {
+        assert!(captured == pcm, "lost, repeated or reordered samples");
+    }
+    if mode.queued {
+        assert_eq!(t.samples_at_finish, 0);
+    }
+    assert_eq!(t.sent, if mode.omit { 0 } else { t.eligible });
     let first = first_preview.map(|at| at - trigger);
     let raw = t.first_text.map(|at| at - trigger);
     let final_latency = formatted - release;
     let delivery_latency = (sink.missed == 0).then_some(delivered - release);
     let row = json!({
         "session":id,"clock":"simulated_trigger_ms","sink":"memory","samples":sent,
+        "queued":mode.queued,"omit":mode.omit,"endpoints":t.endpoints.len(),
+        "samples_after_finish":sent-t.samples_at_finish,"eligible":t.eligible,
+        "preview_sent_after_finish":t.sent,"preview_work_us":t.preview_time.as_micros() as u64,
         "max_send_late_ms":ms(slip),"trigger_to_first_packet_ms":ms(t.packet.unwrap()-trigger),
         "trigger_to_first_raw_ms":raw.map(ms),
         "trigger_to_preview_ms":first.map(ms),"trigger_to_release_ms":ms(release-trigger),
@@ -309,6 +389,8 @@ fn replay(worker: &Worker, id: u64, pcm: &[i16]) -> Run {
     });
     Run {
         row,
+        result,
+        endpoints: t.endpoints,
         raw,
         first,
         final_latency,
@@ -323,7 +405,7 @@ fn wait_final(
     trigger: Instant,
     deadline: Instant,
     opened: &mut bool,
-) -> (Instant, Instant) {
+) -> (Instant, Instant, (String, String)) {
     loop {
         let now = Instant::now();
         assert!(now < deadline);
@@ -337,11 +419,14 @@ fn wait_final(
                 sink.dropped += 1
             }
             Ok(UiEvent::Worker(WorkerEvent::Finalized {
-                session_id, text, ..
+                session_id,
+                text,
+                raw_text,
+                ..
             })) if session_id == id => {
                 let received = Instant::now();
                 sink.finish(trigger, &text);
-                return (received, Instant::now());
+                return (received, Instant::now(), (raw_text, text));
             }
             _ => panic!("missing or unexpected terminal event"),
         }
@@ -397,7 +482,12 @@ fn paced_worker_replay() {
         for clip in 0..4 {
             let wav =
                 ld_core::load_wav(&model.join("test_wavs").join(format!("{clip}.wav"))).unwrap();
-            let run = replay(&worker, runs.len() as u64 + 1, &wav.samples);
+            let run = replay(
+                &worker,
+                runs.len() as u64 + 1,
+                &wav.samples,
+                Mode::default(),
+            );
             assert!(
                 run.row["trigger_to_release_ms"].as_f64().unwrap() >= ms(offset(wav.samples.len()))
             );

@@ -1166,9 +1166,7 @@ pub(crate) mod app {
                         WorkerEvent::Partial {
                             session_id, text, ..
                         } => {
-                            if let Some(live) = session.as_mut().filter(|live| {
-                                live.session_id == session_id && !live.finalizing && !live.template
-                            }) {
+                            if let Some(live) = preview_target(&mut session, session_id) {
                                 if live.live_output && !text.is_empty() {
                                     live.refresh_output_focus();
                                 }
@@ -2146,6 +2144,15 @@ pub(crate) mod app {
         reload.commit(mtime);
         *current = next;
         window.set_status(&ready_status(current), false);
+    }
+
+    fn preview_target(
+        session: &mut Option<LiveSession>,
+        session_id: u64,
+    ) -> Option<&mut LiveSession> {
+        session
+            .as_mut()
+            .filter(|live| live.session_id == session_id && !live.finalizing && !live.template)
     }
 
     fn offer_preview(
@@ -3400,6 +3407,12 @@ pub(crate) mod app {
                                 started_at: Instant::now(),
                                 capture,
                             });
+                            #[cfg(test)]
+                            if let Some(probe) =
+                                active.as_mut().and_then(|item| item.probe.as_mut())
+                            {
+                                probe.opened();
+                            }
                         }
                         Ok(_) => {
                             let _ = ui.send(UiEvent::Worker(WorkerEvent::Failed {
@@ -3764,11 +3777,15 @@ pub(crate) mod app {
             if let Some(probe) = &mut active.probe {
                 probe.block(&block);
             }
-            if let Some(update) = active
+            let update = active
                 .dictation
                 .feed(&block)
-                .map_err(|error| error.to_string())?
-            {
+                .map_err(|error| error.to_string())?;
+            #[cfg(test)]
+            if let Some(probe) = &mut active.probe {
+                probe.endpoint(active.dictation.drain_endpoint());
+            }
+            if let Some(update) = update {
                 #[cfg(test)]
                 if let Some(probe) = &mut active.probe {
                     probe.recognized(&update.text);
@@ -3781,6 +3798,14 @@ pub(crate) mod app {
                         .is_some_and(|gate| !gate.speech_seen())
                 {
                     continue;
+                }
+                // The candidate lives only in the opt-in comparison. Every
+                // block has already updated Dictation, including its fallback.
+                #[cfg(test)]
+                if let Some(probe) = &mut active.probe {
+                    if probe.skip_preview(active.finalizing) {
+                        continue;
+                    }
                 }
                 let raw_text = update.text;
                 let scene_hint = scene_hint_for(false, Some(&active.process_name));
@@ -3799,6 +3824,10 @@ pub(crate) mod app {
                     #[cfg(test)]
                     raw_text,
                 }));
+                #[cfg(test)]
+                if let Some(probe) = &mut active.probe {
+                    probe.preview_sent();
+                }
             }
         }
         Ok(())
@@ -3826,6 +3855,10 @@ pub(crate) mod app {
                 .dictation
                 .feed(&tail)
                 .map_err(|error| error.to_string())?;
+            #[cfg(test)]
+            if let Some(probe) = &mut active.probe {
+                probe.endpoint(active.dictation.drain_endpoint());
+            }
         }
         let raw_text = active
             .dictation
