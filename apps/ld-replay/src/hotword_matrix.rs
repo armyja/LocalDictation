@@ -1,5 +1,6 @@
 //! Fixed-decoder comparison on the model's public fixtures. Emit counts,
-//! never the transcript. No runtime profile or text correction is applied.
+//! never the transcript. No text correction is applied. The budget regression
+//! also checks the handoff from an isolated personal lexicon to the stream.
 use super::*;
 use ld_core::replay::{replay_session_default, ReplayOutcome};
 
@@ -88,6 +89,31 @@ fn latin_boundaries_cjk_and_preexisting_errors() {
     assert_eq!(intrusions("", "", DISTRACTORS[0]), (0, 0));
     assert!(!alphanumeric_changed("中文 A B。", "中文ab"));
     assert!(alphanumeric_changed("中文 A B。", "中文ac"));
+}
+
+#[test]
+fn mixed_signal_is_reproducible_and_keeps_the_capture_length() {
+    let input = [i16::MIN, i16::MAX, 0, 1, 20];
+    let a = mix_noise(&input, -6.);
+    assert_eq!(a.len(), input.len());
+    assert_eq!(a, mix_noise(&input, -6.));
+    assert!(a.iter().all(|v| v.unsigned_abs() <= 30000));
+}
+
+fn mix_noise(input: &[i16], snr_db: f64) -> Vec<i16> {
+    let interference = noise(input.len());
+    let energy = |x: &[i16]| x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+    let scale = (energy(input) / energy(&interference).max(1.)).sqrt() * 10f64.powf(-snr_db / 20.);
+    let mixed: Vec<_> = input
+        .iter()
+        .zip(&interference)
+        .map(|(&x, &y)| f64::from(x) + f64::from(y) * scale)
+        .collect();
+    let peak = mixed.iter().map(|v| v.abs()).fold(30000., f64::max);
+    mixed
+        .into_iter()
+        .map(|v| (v * 30000. / peak).round() as i16)
+        .collect()
 }
 
 #[test]
@@ -287,6 +313,74 @@ fn report(group: &str, totals: [Total; 3]) {
                 "new_cases":t.new_cases,"new_terms":t.new_terms,"mean_decode_ms":t.elapsed_ms/t.n as f64,
             })
         );
+    }
+}
+
+#[test]
+#[ignore = "fixed SNR variants of three annotated clips, requires LD_MODEL_DIR"]
+fn weak_speech_and_personal_budget() {
+    let (engine, clips) = model();
+    let dir = std::env::temp_dir().join(ld_core::utterance_store::next_uuid_hex());
+    fs::create_dir(&dir).unwrap();
+    let db = ld_core::LexiconDb::new(dir.join("test.sqlite3"));
+    db.remember_reading("梦得", "Monday", "editor", &[])
+        .unwrap();
+    let config = ld_core::runtime_profile::RuntimeSettings {
+        learning_enabled: true,
+        letter_hotwords: false,
+        hotwords: (0..24).map(|i| format!("bad/{i}")).collect(),
+        ..Default::default()
+    };
+    let profile = ld_core::RuntimeProfile::build(config, &db, &[]).unwrap();
+    let terms = profile.session_terms_for_app("", "code.exe");
+    assert_eq!(terms, ["Monday"]);
+    let result = decode(&engine, &clips[0], &[terms[0].as_str()], Kind::Speech);
+    assert!(contains(&result.replay.final_text, "Monday"));
+    // The eight nearest matches are already configured. Previously these
+    // duplicates filled the entire context quota before deduplication.
+    let configured: Vec<_> = (0..8).map(|i| format!("pkg{i}")).collect();
+    let context = format!("不认识 frequently {}", configured.join(" "));
+    let ranked = ld_core::RuntimeProfile::build(
+        ld_core::runtime_profile::RuntimeSettings {
+            learning_enabled: false,
+            letter_hotwords: false,
+            context_hotwords: true,
+            hotwords: configured.clone(),
+            context_terms: TARGETS[2].iter().map(|t| t.to_string()).collect(),
+            ..Default::default()
+        },
+        &db,
+        &[],
+    )
+    .unwrap()
+    .session_terms_for_app(&context, "editor");
+    assert_eq!(&ranked[..8], &configured);
+    assert_eq!(ranked.len(), 10);
+    for snr in [12, 6] {
+        let input = mix_noise(&clips[2], snr as f64);
+        for list in [&configured, &ranked] {
+            let words: Vec<_> = list.iter().map(String::as_str).collect();
+            let observation = decode(&engine, &input, &words, Kind::Speech);
+            eprintln!(
+                "budget_sample={}",
+                json!({
+                    "snr":snr, "prepared":observation.replay.hotword_count,
+                    "hits":hits(&observation.replay.final_text,TARGETS[2]),
+                    "intrusions":hits(&observation.replay.final_text,DISTRACTORS[2])
+                })
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+
+    for snr in [12, 6, 0, -6] {
+        let mut totals = Default::default();
+        let group = format!("snr_{snr}");
+        for (index, clip) in clips[..3].iter().enumerate() {
+            let pcm = mix_noise(clip, snr as f64);
+            evaluate(&engine, &pcm, index, Kind::Speech, &group, &mut totals);
+        }
+        report(&group, totals);
     }
 }
 

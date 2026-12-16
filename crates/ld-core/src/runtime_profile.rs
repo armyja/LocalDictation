@@ -760,13 +760,54 @@ impl RuntimeProfile {
         deduped
     }
 
-    /// `terms_for(context)`.
+    // Spend a source's budget only on valid *additional* terms. In
+    // particular, a nearby configured term shouldn't displace a personal one.
+    fn push_terms(
+        terms: &mut Vec<String>,
+        seen: &mut BTreeSet<String>,
+        candidates: impl IntoIterator<Item = String>,
+        limit: usize,
+    ) {
+        let remaining = 24usize.saturating_sub(terms.len()).min(limit);
+        terms.extend(
+            candidates
+                .into_iter()
+                .filter(|term| {
+                    allowed_hotword_exact(term) && term.chars().any(char::is_alphanumeric)
+                })
+                .filter(|term| seen.insert(term.clone()))
+                .take(remaining),
+        );
+    }
+
     pub fn terms_for(&self, context: &str) -> Vec<String> {
-        let dynamic: Vec<String> = if self.settings.context_hotwords {
-            self.nearby_terms(context).into_iter().take(8).collect()
-        } else {
-            Vec::new()
-        };
+        self.ranked_terms(context, false)
+    }
+
+    fn ranked_terms(&self, context: &str, code: bool) -> Vec<String> {
+        let mut terms = Vec::new();
+        let mut seen = BTreeSet::new();
+        Self::push_terms(
+            &mut terms,
+            &mut seen,
+            self.settings.hotwords.iter().cloned(),
+            24,
+        );
+        if self.settings.context_hotwords {
+            Self::push_terms(&mut terms, &mut seen, self.nearby_terms(context), 8);
+        }
+        if code {
+            let technical = self
+                .personal_terms
+                .iter()
+                .chain(self.learned_hotwords.iter())
+                .filter(|term| term.chars().any(|c| c.is_ascii_alphabetic()))
+                .cloned();
+            Self::push_terms(&mut terms, &mut seen, technical, 24);
+        }
+        if terms.len() == 24 {
+            return terms;
+        }
         let chars: Vec<char> = context.chars().collect();
         let nearby: String = if chars.len() > 1024 {
             chars[chars.len() - 1024..].iter().collect()
@@ -785,19 +826,7 @@ impl RuntimeProfile {
             let kb = if ib == usize::MAX { 1i64 } else { -(ib as i64) };
             ka.cmp(&kb)
         });
-        let learned_top: Vec<String> = learned.into_iter().take(8).collect();
-        let mut sources: Vec<String> = self.settings.hotwords.clone();
-        sources.extend(dynamic);
-        sources.extend(learned_top);
-        let mut seen = BTreeSet::new();
-        let mut terms: Vec<String> = Vec::new();
-        for term in sources {
-            if seen.insert(term.clone()) {
-                terms.push(term);
-            }
-        }
-        terms.retain(|term| allowed_hotword_exact(term));
-        terms.truncate(24);
+        Self::push_terms(&mut terms, &mut seen, learned, 8);
         terms
     }
 
@@ -810,40 +839,7 @@ impl RuntimeProfile {
 
     pub fn session_terms_for_app(&self, context: &str, process_name: &str) -> Vec<String> {
         let process = process_name.trim().to_lowercase();
-        let mut terms = if CODE_PROCESSES.contains(&process.as_str()) {
-            let dynamic: Vec<String> = if self.settings.context_hotwords {
-                self.nearby_terms(context).into_iter().take(8).collect()
-            } else {
-                Vec::new()
-            };
-            let tech: Vec<String> = self
-                .personal_terms
-                .iter()
-                .chain(self.learned_hotwords.iter())
-                .filter(|term| {
-                    term.chars()
-                        .any(|c| c.is_ascii() && c.is_ascii_alphabetic())
-                        && allowed_hotword_exact(term)
-                })
-                .cloned()
-                .collect();
-            let base = self.terms_for(context);
-            let mut sources: Vec<String> = self.settings.hotwords.clone();
-            sources.extend(dynamic);
-            sources.extend(tech);
-            sources.extend(base);
-            let mut seen = BTreeSet::new();
-            let mut merged: Vec<String> = Vec::new();
-            for term in sources {
-                if seen.insert(term.clone()) {
-                    merged.push(term);
-                }
-            }
-            merged.truncate(24);
-            merged
-        } else {
-            self.terms_for(context)
-        };
+        let mut terms = self.ranked_terms(context, CODE_PROCESSES.contains(&process.as_str()));
         if self.settings.letter_hotwords {
             let extra: Vec<&str> = self
                 .settings
@@ -1434,6 +1430,47 @@ impl RuntimeProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn personal_terms_survive_invalid_config_and_duplicate_context() {
+        let (_dir, db) = temp_suggest_db("hotword-budget");
+        db.remember_reading("梦得", "Monday", "editor", &[])
+            .unwrap();
+        let mut config = suggest_settings();
+        config.letter_hotwords = false;
+        config.context_hotwords = true;
+        config.hotwords = (0..24).map(|i| format!("bad/{i}")).collect();
+        config
+            .hotwords
+            .extend(["---".into(), "Monday".into(), "Monday".into()]);
+        for process in ["code.exe", "editor"] {
+            let terms = RuntimeProfile::build(config.clone(), &db, &[])
+                .unwrap()
+                .session_terms_for_app("Monday", process);
+            assert_eq!(terms, ["Monday"]);
+        }
+        config.hotwords = (0..8).map(|i| format!("pkg{i}")).collect();
+        let ctx = format!("Rover {}", config.hotwords.join(" "));
+        config.context_terms = vec!["Rover".into()];
+        let profile = RuntimeProfile::build(config.clone(), &db, &[]).unwrap();
+        for process in ["code.exe", "editor"] {
+            let terms = profile.session_terms_for_app(&ctx, process);
+            assert_eq!(&terms[..8], &config.hotwords);
+            assert_eq!(&terms[8..], ["Rover", "Monday"]);
+        }
+        config.learning_enabled = false;
+        let off = RuntimeProfile::build(config.clone(), &db, &[]).unwrap();
+        assert!(!off
+            .session_terms_for_app("", "code.exe")
+            .iter()
+            .any(|s| s == "Monday"));
+        config.hotwords = (0..40).map(|i| format!("term{i}")).collect();
+        let full = RuntimeProfile::build(config.clone(), &db, &[]).unwrap();
+        assert_eq!(
+            full.session_terms_for_app(&ctx, "editor"),
+            &config.hotwords[..24]
+        );
+    }
 
     #[test]
     fn allowed_hotword_matches_python_usage() {
