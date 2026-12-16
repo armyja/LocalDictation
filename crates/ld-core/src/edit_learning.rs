@@ -1033,6 +1033,18 @@ impl RuntimeProfile {
     pub fn learn_from_post_voice_edit(&self, req: &LearnRequest) -> Result<LearnOutcome, String> {
         let mut outcome = LearnOutcome::default();
 
+        // Refuse before *any* undo or context writes, including on stale
+        // profiles and callers other than the Windows observer.
+        if !self.learning_enabled() {
+            return Err("本地学习已暂停".to_string());
+        }
+        if self
+            .db
+            .is_app_history_disabled(req.app_id)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(outcome);
+        }
         // 1. A reverted learned rule.
         if let Some((wrong, right)) = detect_reverted_rule(
             req.raw_text,
@@ -1098,14 +1110,7 @@ impl RuntimeProfile {
                 .map_err(|error| error.to_string())?;
         }
         self.remember_hotword(
-            &right,
-            &wrong,
-            "",
-            req.app_id,
-            req.source,
-            "",
-            &wrong,
-            &right,
+            &right, &wrong, "", req.app_id, req.source, "", &wrong, &right,
         )
         .map_err(|error| error)?;
         outcome.learned = Some((wrong.clone(), right.clone()));
@@ -1126,16 +1131,8 @@ impl RuntimeProfile {
                 )
                 .map_err(|error| error.to_string())?;
             if count >= 2 {
-                self.remember(
-                    &wrong,
-                    &right,
-                    req.app_id,
-                    req.source,
-                    "",
-                    &wrong,
-                    &right,
-                )
-                .map_err(|error| error)?;
+                self.remember(&wrong, &right, req.app_id, req.source, "", &wrong, &right)
+                    .map_err(|error| error)?;
                 outcome.promoted = Some((wrong, right));
             }
         }
@@ -1429,6 +1426,84 @@ mod tests {
         assert!(disabled.applied);
         assert!(!disabled.remembered);
         assert_eq!(disabled.feedback, "本地学习已暂停");
+    }
+
+    #[test]
+    fn observed_edits_require_independent_evidence_and_respect_opt_out_and_undo() {
+        let (_dir, db) = temp_db("watch-policy");
+        let reload = || RuntimeProfile::build(settings(true), &db, &[]).unwrap();
+        let edit = |id| LearnRequest {
+            raw_text: "剑客模式给谁",
+            final_text: "剑客模式给谁",
+            edited_text: "健客模式 给谁",
+            utterance_id: id,
+            app_id: "editor",
+            source: "windows-edit-watch",
+        };
+        let off = RuntimeProfile::build(settings(false), &db, &[]).unwrap();
+        assert!(off.learn_from_post_voice_edit(&edit("off")).is_err());
+        assert!(!_dir.join("x.lexicon.sqlite3").exists());
+        let stale = reload();
+        db.set_app_history_enabled("editor", false).unwrap();
+        assert!(
+            !stale
+                .learn_from_post_voice_edit(&edit("private"))
+                .unwrap()
+                .db_changed
+        );
+        assert!(db.list_events(10).unwrap().is_empty());
+        db.set_app_history_enabled("editor", true).unwrap();
+        let unrelated = LearnRequest {
+            edited_text: "帮我去取快递",
+            ..edit("other")
+        };
+        assert!(
+            !reload()
+                .learn_from_post_voice_edit(&unrelated)
+                .unwrap()
+                .db_changed
+        );
+        for _ in 0..2 {
+            let result = reload().learn_from_post_voice_edit(&edit("one")).unwrap();
+            assert!(result.promoted.is_none());
+            assert!(db.load_corrections().unwrap().is_empty());
+        }
+        assert!(reload()
+            .session_terms_for_app("", "editor")
+            .iter()
+            .any(|t| t == "健客模式"));
+        assert!(reload()
+            .learn_from_post_voice_edit(&edit("two"))
+            .unwrap()
+            .promoted
+            .is_some());
+        let revert = LearnRequest {
+            final_text: "健客模式给谁",
+            edited_text: "剑客模式给谁",
+            ..edit("undo")
+        };
+        assert!(reload()
+            .learn_from_post_voice_edit(&revert)
+            .unwrap()
+            .undone
+            .is_some());
+        for id in ["later1", "later2"] {
+            assert!(reload()
+                .learn_from_post_voice_edit(&edit(id))
+                .unwrap()
+                .promoted
+                .is_none());
+        }
+        assert!(db.load_corrections().unwrap().is_empty());
+        let (_, conflict) = temp_db("competing-reading");
+        for (id, right) in [("a", "健客模式"), ("b", "剑客模试"), ("c", "健客模式")] {
+            assert!(
+                conflict
+                    .observe_edit_pair("剑客模式", right, id, "editor", "test", "", "")
+                    .unwrap()
+                    < 2
+            );
+        }
     }
 
     #[test]

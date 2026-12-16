@@ -243,6 +243,9 @@ pub(crate) mod app {
             })
         });
         let watch = WorkerCommand::EditWatchArmed {
+            session,
+            pid,
+            deadline,
             control: focus.focus,
             final_text: segment,
             raw_text: original,
@@ -271,6 +274,9 @@ pub(crate) mod app {
             formatted: String,
         },
         EditWatchArmed {
+            session: u64,
+            pid: u32,
+            deadline: Instant,
             control: isize,
             final_text: String,
             raw_text: String,
@@ -371,26 +377,42 @@ pub(crate) mod app {
         raw_text: String,
         utterance_id: String,
         app_id: String,
+        pid: u32,
         expires: Instant,
+        change: ld_core::edit_watch::StableEdit,
     }
 
-    /// Arm the edit watch from a decoded `EditWatchArmed` command.
-    fn arm_edit_watch(
-        watch: &mut Option<EditWatchRecord>,
-        control: isize,
-        final_text: String,
-        raw_text: String,
-        utterance_id: String,
-        app_id: String,
-    ) {
-        *watch = Some(EditWatchRecord {
+    fn watch_for_accepted_session(
+        accepted: Option<u64>,
+        command: WorkerCommand,
+        now: Instant,
+    ) -> Option<EditWatchRecord> {
+        let WorkerCommand::EditWatchArmed {
+            session,
+            pid,
+            deadline,
             control,
+            final_text,
+            raw_text,
+            utterance_id,
+            app_id,
+        } = command
+        else {
+            return None;
+        };
+        if accepted != Some(session) || now >= deadline || app_id.trim().is_empty() {
+            return None;
+        }
+        Some(EditWatchRecord {
+            control,
+            pid,
             final_text: final_text.encode_utf16().collect(),
             raw_text,
             utterance_id,
             app_id,
-            expires: Instant::now() + ld_core::edit_watch::EDIT_WATCH_TTL,
-        });
+            expires: deadline,
+            change: ld_core::edit_watch::StableEdit::default(),
+        })
     }
 
     /// Idle-tick check for the armed watch; pure verdict comes from
@@ -402,13 +424,24 @@ pub(crate) mod app {
         profile: &RuntimeProfile,
         pending: &mut Option<WatchRead>,
     ) {
-        let Some(record) = watch.as_ref() else {
+        let Some(record) = watch.as_mut() else { return };
+        // A late read cannot re-arm a watch after leaving this field, a
+        // process change, privacy opt-out or the original delivery deadline.
+        if Instant::now() >= record.expires
+            || !crate::input::focused_target().is_some_and(|t| t.focus == record.control)
+            || win32::window_process_id(record.control) != Some(record.pid)
+            || crate::input::is_native_password_edit(record.control)
+            || !profile.learning_enabled()
+            || !ld_core::settings_write::read_learning_enabled(settings_path).unwrap_or(false)
+            || profile
+                .db()
+                .is_app_history_disabled(&record.app_id)
+                .unwrap_or(true)
+        {
+            *watch = None;
             return;
-        };
-        let expired = Instant::now() >= record.expires;
-        let focused =
-            crate::input::focused_target().is_some_and(|target| target.focus == record.control);
-        let observed = if focused && !expired {
+        }
+        let observed = {
             if let Some(reader) = pending {
                 match reader.try_recv() {
                     Ok((id, result)) => {
@@ -428,52 +461,37 @@ pub(crate) mod app {
                 let (tx, rx) = mpsc::channel();
                 let id = record.utterance_id.clone();
                 let control = record.control;
+                let pid = record.pid;
                 *pending = Some(rx);
                 thread::spawn(move || {
                     let result = crate::input::focused_target()
                         .filter(|t| {
-                            t.focus == control && !crate::input::is_native_password_edit(control)
+                            t.focus == control
+                                && win32::window_process_id(control) == Some(pid)
+                                && !crate::input::is_native_password_edit(control)
                         })
                         .and_then(|_| crate::input::read_document(control).ok());
                     let _ = tx.send((id, result));
                 });
                 return;
             }
-        } else {
-            None
         };
-        let read_failed = focused && observed.is_none();
-        let observed_matches_final = match observed.as_ref() {
-            Some(text) => *text == record.final_text,
-            None => false,
+        let Some(observed) = observed else {
+            *watch = None;
+            return;
         };
-        let action = ld_core::edit_watch::watch_action(
-            observed_matches_final,
-            focused && !read_failed,
-            expired,
-            true,
-        );
-        if action == ld_core::edit_watch::WatchAction::Ignore {
+        let now = Instant::now();
+        if now >= record.expires || observed.len() > 1024 {
+            *watch = None;
             return;
         }
-        let record = record.clone();
-        *watch = None;
-        if action == ld_core::edit_watch::WatchAction::Clear {
+        if !record.change.ready(&record.final_text, &observed, now) {
             return;
         }
+        let Ok(edited_text) = String::from_utf16(&observed) else {
+            return;
+        };
         let final_text = String::from_utf16_lossy(&record.final_text);
-        let edited_text =
-            String::from_utf16_lossy(&observed.unwrap_or_else(|| record.final_text.clone()));
-        if !profile.learning_enabled()
-            || !ld_core::settings_write::read_learning_enabled(settings_path).unwrap_or(false)
-            || profile
-                .db()
-                .is_app_history_disabled(&record.app_id)
-                .unwrap_or(true)
-        {
-            note("diag edit watch learn skipped: learning disabled");
-            return;
-        }
         let request = ld_core::edit_learning::LearnRequest {
             raw_text: &record.raw_text,
             final_text: &final_text,
@@ -484,6 +502,12 @@ pub(crate) mod app {
         };
         match profile.learn_from_post_voice_edit(&request) {
             Ok(outcome) => {
+                // Deletion or an intermediate IME composition can be stable
+                // too. Await a different edit, without reprocessing this one.
+                if !outcome.db_changed {
+                    return;
+                }
+                *watch = None;
                 if ld_core::settings_write::read_boolean_setting(
                     settings_path,
                     "save_eval_cases",
@@ -503,7 +527,10 @@ pub(crate) mod app {
                     outcome.promoted.is_some(),
                 ));
             }
-            Err(error) => note_error(&format!("diag edit watch learn error: {error}")),
+            Err(error) => {
+                *watch = None;
+                note_error(&format!("diag edit watch learn error: {error}"));
+            }
         }
     }
 
@@ -1226,6 +1253,18 @@ pub(crate) mod app {
                                         &error,
                                     );
                                 } else {
+                                    if worker_sender
+                                        .send(WorkerCommand::FinalAccepted {
+                                            session_id,
+                                            formatted: text,
+                                        })
+                                        .is_err()
+                                    {
+                                        window.notify(
+                                            "识别历史未更新",
+                                            "本段已完成，但识别线程未能保存滚动上下文",
+                                        );
+                                    }
                                     // Arm the post-voice-edit learning watch
                                     // (Python `_EditWatch`) for 12 seconds;
                                     // Python only arms it when personal
@@ -1278,7 +1317,8 @@ pub(crate) mod app {
                                                 else {
                                                     return;
                                                 };
-                                                if !profile.learning_enabled()
+                                                if app_id.trim().is_empty()
+                                                    || !profile.learning_enabled()
                                                     || profile
                                                         .db()
                                                         .is_app_history_disabled(&app_id)
@@ -1314,18 +1354,6 @@ pub(crate) mod app {
                                                 }
                                             });
                                         }
-                                    }
-                                    if worker_sender
-                                        .send(WorkerCommand::FinalAccepted {
-                                            session_id,
-                                            formatted: text,
-                                        })
-                                        .is_err()
-                                    {
-                                        window.notify(
-                                            "识别历史未更新",
-                                            "本段已完成，但识别线程未能保存滚动上下文",
-                                        );
                                     }
                                     machine.handle(HotkeyEvent::Finalized { session_id });
                                     note(&format!("diag session end {session_id}"));
@@ -3285,6 +3313,7 @@ pub(crate) mod app {
         let mut pending_read = None;
         let mut rolling_context = RollingContext::new();
         let mut pending_final_acceptance = None;
+        let mut accepted_watch_session = None;
         loop {
             if active.is_none() {
                 let command = match deferred_command.take() {
@@ -3320,6 +3349,8 @@ pub(crate) mod app {
                     }) => match MonoResampler::new(input_rate) {
                         Ok(resampler) if channels > 0 => {
                             edit_watch = None;
+                            accepted_watch_session = None;
+                            pending_final_acceptance = None;
                             if !template {
                                 match load_runtime_profile(settings_path) {
                                     Ok(next) => profile = next,
@@ -3427,21 +3458,15 @@ pub(crate) mod app {
                             }));
                         }
                     },
-                    Ok(WorkerCommand::EditWatchArmed {
-                        control,
-                        final_text,
-                        raw_text,
-                        utterance_id,
-                        app_id,
-                    }) => {
-                        arm_edit_watch(
-                            &mut edit_watch,
-                            control,
-                            final_text,
-                            raw_text,
-                            utterance_id,
-                            app_id,
-                        );
+                    Ok(command @ WorkerCommand::EditWatchArmed { .. }) => {
+                        if let Some(next) = watch_for_accepted_session(
+                            accepted_watch_session,
+                            command,
+                            Instant::now(),
+                        ) {
+                            edit_watch = Some(next);
+                            accepted_watch_session = None;
+                        }
                     }
                     Ok(WorkerCommand::FinalAccepted {
                         session_id,
@@ -3451,6 +3476,7 @@ pub(crate) mod app {
                             continue;
                         }
                         pending_final_acceptance = None;
+                        accepted_watch_session = Some(session_id);
                         if !rolling_context.application().is_some_and(|app| {
                             !profile.db().is_app_history_disabled(app).unwrap_or(true)
                         }) || !ld_core::settings_write::read_learning_enabled(settings_path)
@@ -3505,22 +3531,8 @@ pub(crate) mod app {
                         }
                     }
                     WorkerCommand::Shutdown => return,
-                    WorkerCommand::EditWatchArmed {
-                        control,
-                        final_text,
-                        raw_text,
-                        utterance_id,
-                        app_id,
-                    } => {
-                        arm_edit_watch(
-                            &mut edit_watch,
-                            control,
-                            final_text,
-                            raw_text,
-                            utterance_id,
-                            app_id,
-                        );
-                    }
+                    // Delayed readback from a previous session.
+                    WorkerCommand::EditWatchArmed { .. } => {}
                     start @ WorkerCommand::Start { .. } => {
                         deferred_command = Some(start);
                         break;
@@ -3992,6 +4004,35 @@ pub(crate) mod app {
                 }
             }
             std::fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn delayed_edit_watch_cannot_cross_sessions_or_renew_the_deadline() {
+            let now = Instant::now();
+            let deadline = now + Duration::from_secs(1);
+            let command = |app: &str| {
+                post_final_actions(
+                    7,
+                    FocusTarget {
+                        active: 1,
+                        focus: 2,
+                    },
+                    3,
+                    "final".into(),
+                    "raw".into(),
+                    app.into(),
+                    deadline,
+                    None,
+                )
+                .0
+            };
+            assert!(watch_for_accepted_session(None, command("editor"), now).is_none());
+            assert!(watch_for_accepted_session(Some(8), command("editor"), now).is_none());
+            assert!(watch_for_accepted_session(Some(7), command("editor"), deadline).is_none());
+            assert!(watch_for_accepted_session(Some(7), command(""), now).is_none());
+            let watch = watch_for_accepted_session(Some(7), command("editor"), now).unwrap();
+            assert_eq!(watch.pid, 3);
+            assert_eq!(watch.expires, deadline);
         }
 
         #[test]

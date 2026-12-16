@@ -7,7 +7,35 @@
 //! `RuntimeProfile::learn_from_post_voice_edit`; an expired watch or a lost
 //! focus clears or ignores the watch without learning.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// A deletion and an IME composition are often visible before the actual
+/// replacement. Require two matching samples, separated by a quiet interval.
+/// A rejected candidate may be superseded until the original watch expires.
+#[derive(Clone, Default)]
+pub struct StableEdit {
+    candidate: Vec<u16>,
+    since: Option<Instant>,
+}
+
+impl StableEdit {
+    pub fn ready(&mut self, original: &[u16], observed: &[u16], now: Instant) -> bool {
+        if observed == original || observed.is_empty() {
+            self.candidate.clear();
+            self.since = None;
+        } else if self.candidate != observed {
+            self.candidate = observed.to_owned();
+            self.since = Some(now);
+        } else if self
+            .since
+            .is_some_and(|start| now.saturating_duration_since(start) >= Duration::from_millis(500))
+        {
+            self.since = None;
+            return true;
+        }
+        false
+    }
+}
 
 /// Python arms `edit_watch` with `monotonic() + 12`.
 pub const EDIT_WATCH_TTL: Duration = Duration::from_secs(12);
@@ -42,6 +70,24 @@ pub fn watch_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_needs_two_matching_samples_not_a_deletion_or_composition() {
+        let mut change = StableEdit::default();
+        let start = Instant::now();
+        let mut observe =
+            |ms, text: &[u16]| change.ready(&[1, 2], text, start + Duration::from_millis(ms));
+        assert!(!observe(0, &[]));
+        assert!(!observe(500, &[1]));
+        assert!(!observe(700, &[1, 3]));
+        assert!(!observe(1100, &[1, 3]));
+        assert!(!observe(1200, &[1, 2]));
+        assert!(!observe(1700, &[1, 3]));
+        assert!(observe(2200, &[1, 3]));
+        assert!(!observe(3000, &[1, 3]));
+        assert!(!observe(3100, &[1, 4]));
+        assert!(observe(3700, &[1, 4]));
+    }
 
     #[test]
     fn expired_or_inactive_watch_is_cleared() {

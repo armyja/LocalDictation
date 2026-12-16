@@ -800,6 +800,14 @@ impl SettingsApp {
             .text_sm();
             ui.checkbox(&mut learning_enabled, "启用个人学习（静默）");
             if learning_enabled {
+                ui.text(
+                    "原框全文须与定稿一致。12 秒内手改并停顿，合格词对先作热词，可能影响下一句。",
+                )
+                .text_sm();
+                ui.text(
+                    "两次独立听写改成同一近音词，且无冲突，才可能自动替换。可在词库中编辑或移除。",
+                )
+                .text_sm();
                 ui.checkbox(&mut shortcut, "有候选时允许 Ctrl+Alt+F8 纠正上一句");
                 ui.text("定稿后 12 秒内，在原输入框按快捷键查看候选。仅支持能核对原文的输入框。")
                     .text_sm();
