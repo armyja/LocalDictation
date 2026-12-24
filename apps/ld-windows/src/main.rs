@@ -1682,6 +1682,7 @@ pub(crate) mod app {
                                 pre_roll_frames,
                                 silence_ms: (!template
                                     && voice_settings.mode == DictationMode::Toggle
+                                    && !voice_settings.long_dictation
                                     && voice_settings.toggle_silence_auto_stop)
                                     .then_some(voice_settings.toggle_silence_ms),
                             })
@@ -3464,14 +3465,23 @@ pub(crate) mod app {
                                     temp,
                                 )
                             };
-                            let request_vad = silence_ms.is_some()
-                                && !template
+                            let long = !template
                                 && ld_core::settings_write::read_boolean_setting(
                                     settings_path,
-                                    "speech_stop",
+                                    "long_dictation",
                                     false,
                                 )
                                 .unwrap_or(false);
+                            let silence_ms = if long { None } else { silence_ms };
+                            let request_vad = long
+                                || silence_ms.is_some()
+                                    && !template
+                                    && ld_core::settings_write::read_boolean_setting(
+                                        settings_path,
+                                        "speech_stop",
+                                        false,
+                                    )
+                                    .unwrap_or(false);
                             let mut speech = None;
                             if request_vad {
                                 speech = crate::silence_stop::load_detector();
@@ -3483,6 +3493,11 @@ pub(crate) mod app {
                                 warned_vad = false;
                             }
                             let mut stream = engine.open(&hotwords);
+                            if long {
+                                if let Some(detector) = speech.take() {
+                                    stream = stream.with_natural_pauses(detector);
+                                }
+                            }
                             let stock_desktop = !template
                                 && model_dir_name == ld_windows::model_path::MODEL_DIR_NAME;
                             let align_start = stock_desktop;

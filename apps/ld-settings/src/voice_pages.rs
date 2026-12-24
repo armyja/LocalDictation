@@ -271,11 +271,20 @@ impl SettingsApp {
                                 save_dictation_mode(path, mode)
                             });
                         }
-                        let toggle = self.voice.settings.mode == DictationMode::Toggle;
+                        let mut long = self.voice.settings.long_dictation;
+                        ui.checkbox(&mut long, "长篇听写（按自然停顿分段，手动结束）");
+                        if long != self.voice.settings.long_dictation {
+                            self.save_voice_option("长篇听写选项已保存。", |path| {
+                                save_boolean_setting(path, "long_dictation", long)
+                            });
+                        }
+                        let toggle = self.voice.settings.mode == DictationMode::Toggle && !long;
                         let mut auto_stop = self.voice.settings.toggle_silence_auto_stop;
                         ui.checkbox(&mut auto_stop, "静音后自动结束")
                             .disabled(!toggle);
-                        if !toggle {
+                        if long {
+                            ui.text("短暂停顿继续听写。使用本地 Silero，缺模型时保留普通分段。").text_sm();
+                        } else if !toggle {
                             ui.text("选择「按一次开始，再按一次定稿」后，才能设置自动结束。")
                                 .text_sm();
                         } else {

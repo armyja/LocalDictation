@@ -53,6 +53,7 @@ pub struct VoiceSettings {
     pub toggle_silence_auto_stop: bool,
     pub toggle_silence_ms: u32,
     pub speech_stop: bool,
+    pub long_dictation: bool,
     pub recording_indicator: bool,
     pub recording_indicator_opacity: f64,
     pub join_spaced_uppercase: bool,
@@ -74,6 +75,7 @@ impl Default for VoiceSettings {
             toggle_silence_auto_stop: false,
             toggle_silence_ms: 1200,
             speech_stop: false,
+            long_dictation: false,
             recording_indicator: true,
             recording_indicator_opacity: 0.70,
             join_spaced_uppercase: false,
@@ -131,6 +133,7 @@ struct StoredVoiceSettings {
     toggle_silence_auto_stop: bool,
     toggle_silence_ms: u32,
     speech_stop: bool,
+    long_dictation: bool,
     recording_indicator: bool,
     recording_indicator_opacity: f64,
     join_spaced_uppercase: bool,
@@ -152,6 +155,7 @@ impl Default for StoredVoiceSettings {
             toggle_silence_auto_stop: defaults.toggle_silence_auto_stop,
             toggle_silence_ms: defaults.toggle_silence_ms,
             speech_stop: defaults.speech_stop,
+            long_dictation: defaults.long_dictation,
             recording_indicator: defaults.recording_indicator,
             recording_indicator_opacity: defaults.recording_indicator_opacity,
             join_spaced_uppercase: defaults.join_spaced_uppercase,
@@ -362,6 +366,7 @@ pub fn read_voice_settings(path: &Path) -> Result<VoiceSettings, StoreError> {
         toggle_silence_auto_stop: stored.toggle_silence_auto_stop,
         toggle_silence_ms: stored.toggle_silence_ms,
         speech_stop: stored.speech_stop,
+        long_dictation: stored.long_dictation,
         recording_indicator: stored.recording_indicator,
         recording_indicator_opacity: stored.recording_indicator_opacity,
         join_spaced_uppercase: stored.join_spaced_uppercase,
@@ -654,6 +659,8 @@ mod tests {
         assert!(!read_voice_settings(&path).unwrap().speech_stop);
         crate::save_boolean_setting(&path, "speech_stop", true).unwrap();
         assert!(read_voice_settings(&path).unwrap().speech_stop);
+        crate::save_boolean_setting(&path, "long_dictation", true).unwrap();
+        assert!(read_voice_settings(&path).unwrap().long_dictation);
         save_indicator_opacity(&path, 0.45).unwrap();
         save_snippet_hotkey(&path, Some(DictationBinding::Mouse4)).unwrap();
         assert!(save_snippet_hotkey(&path, Some(DictationBinding::Mouse5)).is_err());

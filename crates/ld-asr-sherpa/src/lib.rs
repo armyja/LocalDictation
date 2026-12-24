@@ -237,6 +237,8 @@ impl XasrEngine {
             previous_tail: String::new(),
             fed_samples: 0,
             desktop_tail: false,
+            pauses: None,
+            segment_start: 0,
             hotword_count,
         }
     }
@@ -337,6 +339,8 @@ pub struct XasrSession<'a> {
     previous_tail: String,
     fed_samples: usize,
     desktop_tail: bool,
+    pauses: Option<speech::Speech>,
+    segment_start: usize,
     hotword_count: usize,
 }
 
@@ -345,6 +349,13 @@ impl<'a> XasrSession<'a> {
     /// hypothesis (short speech or immediately after reset) stays conservative.
     pub fn with_desktop_tail(mut self) -> Self {
         self.desktop_tail = true;
+        self
+    }
+
+    /// Long dictation only. A VAD pause is permission to honor a native
+    /// endpoint, never a reason to drop PCM, pad a live stream or deliver text.
+    pub fn with_natural_pauses(mut self, detector: speech::Speech) -> Self {
+        self.pauses = Some(detector);
         self
     }
 
@@ -375,6 +386,9 @@ impl<'a> XasrSession<'a> {
         let samples: Vec<f32> = pcm.iter().map(|sample| *sample as f32 / 32768.0).collect();
         self.stream.accept_waveform(SAMPLE_RATE, &samples);
         self.fed_samples += pcm.len();
+        if let Some(detector) = &mut self.pauses {
+            detector.push(pcm);
+        }
 
         // A hypothesis only changes after a decode step. Keep endpoint
         // checks on a nonempty tail, and never skip an unconditional read.
@@ -386,7 +400,17 @@ impl<'a> XasrSession<'a> {
         }
         let mut text = self.decode();
         let mut endpoint = None;
-        if self.recognizer.is_endpoint(&self.stream) && !text.is_empty() {
+        if self.recognizer.is_endpoint(&self.stream)
+            && !text.is_empty()
+            && self.pauses.as_ref().is_none_or(|vad| {
+                accept_pause(
+                    self.fed_samples - self.segment_start,
+                    vad.seen,
+                    vad.quiet_ms,
+                )
+            })
+        {
+            self.segment_start = self.fed_samples;
             // Commit the segment and reset, mirroring _XasrStream.feed.
             endpoint = Some(EndpointEvent {
                 audio_time_s: self.fed_samples as f64 / SAMPLE_RATE as f64,
@@ -404,6 +428,22 @@ impl<'a> XasrSession<'a> {
             changes_only,
         )
     }
+}
+
+fn accept_pause(samples: usize, seen: bool, quiet_ms: u32) -> bool {
+    // Permit the recognizer's usual long-segment bound even in steady noise.
+    samples >= 20 * SAMPLE_RATE as usize
+        || (samples >= 8 * SAMPLE_RATE as usize && seen && quiet_ms >= 480)
+}
+
+#[test]
+fn natural_pause_policy_needs_both_conditions_and_a_length_guard() {
+    let sec = SAMPLE_RATE as usize;
+    assert!(!accept_pause(7 * sec, true, 1600));
+    assert!(!accept_pause(8 * sec, true, 479));
+    assert!(!accept_pause(8 * sec, false, 1200));
+    assert!(accept_pause(8 * sec, true, 480));
+    assert!(accept_pause(20 * sec, false, 0));
 }
 
 fn build_update(
@@ -841,5 +881,65 @@ mod tests {
             .map(|term| term.to_string())
             .collect();
         assert_eq!(engine.open(&hotwords).hotword_count(), 2);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires LD_MODEL_DIR and LD_VAD_MODEL"]
+fn natural_pause_replay_preserves_input_and_tail() {
+    let dir = PathBuf::from(std::env::var_os("LD_MODEL_DIR").unwrap());
+    let vad = PathBuf::from(std::env::var_os("LD_VAD_MODEL").unwrap());
+    let bpe = ld_core::bpe_vocab::generate(&std::fs::read(dir.join("bpe.model")).unwrap()).unwrap();
+    let path = std::env::temp_dir().join(format!("ld-pauses-{}.vocab", std::process::id()));
+    std::fs::write(&path, bpe).unwrap();
+    let engine = XasrEngine::new(&EngineConfig {
+        model_dir: dir.clone(),
+        threads: ld_core::DEFAULT_THREADS,
+        hotwords_score: ld_core::DEFAULT_HOTWORD_SCORE,
+        bpe_vocab: Some(path.clone()),
+    })
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let mut pcm = Vec::new();
+    for i in [1, 2, 0, 3, 1] {
+        if !pcm.is_empty() {
+            pcm.extend(std::iter::repeat_n(0, 32000));
+        }
+        pcm.extend(
+            ld_core::load_wav(&dir.join(format!("test_wavs/{i}.wav")))
+                .unwrap()
+                .samples,
+        );
+    }
+    let mut reference: Option<String> = None;
+    for long in [false, true] {
+        let mut stream = engine.open(&[]).with_desktop_tail();
+        if long {
+            stream = stream.with_natural_pauses(speech::Speech::load(&vad).unwrap());
+        }
+        let mut times = vec![];
+        let start = std::time::Instant::now();
+        for block in pcm.chunks(ld_core::CHUNK_BYTES / 2) {
+            if let Some(evt) = stream.feed_changed(block).unwrap().and_then(|u| u.endpoint) {
+                times.push(evt.audio_time_s);
+            }
+        }
+        assert_eq!(stream.fed_samples, pcm.len());
+        let stop = std::time::Instant::now();
+        let result = stream.finish().unwrap();
+        let finish_ms = stop.elapsed().as_millis();
+        let normalized: String = result.chars().filter(|c| c.is_alphanumeric()).collect();
+        println!("long={long} samples={} endpoints={times:?} chars={} elapsed_ms={} finish_ms={finish_ms} same_as_stock={}",pcm.len(),normalized.chars().count(),start.elapsed().as_millis(),reference.as_ref().is_none_or(|x|x==&normalized));
+        assert!(!times.is_empty() && !normalized.is_empty());
+        if let Some(baseline) = reference {
+            assert!(times[0] >= 8.);
+            assert!(normalized
+                .chars()
+                .rev()
+                .take(6)
+                .eq(baseline.chars().rev().take(6)));
+        }
+        reference = Some(normalized);
     }
 }
