@@ -1,3 +1,4 @@
+use ld_core::desktop_status::Status;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -6,7 +7,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::app::UiEvent;
 use ld_windows::tray_menu::{tray_command, tray_menu_event, tray_menu_items, TrayCommand};
@@ -322,7 +323,72 @@ thread_local! {
     static RESIDENT: std::cell::Cell<Option<ld_core::desktop_status::Status>> = const { std::cell::Cell::new(None) };
 }
 
+// The tray needs the latest local state even if the cross-process property
+// could not be set. Only a successful write can suppress future publication.
+#[derive(Default)]
+struct Publication {
+    published: Option<Status>,
+    retry_at: Option<Instant>,
+}
+
+impl Publication {
+    fn update(&mut self, status: Status, now: Instant, write: impl FnOnce() -> bool) {
+        RESIDENT.set(Some(status));
+        if self.published == Some(status) || self.retry_at.is_some_and(|due| now < due) {
+            return;
+        }
+        if write() {
+            self.published = Some(status);
+            self.retry_at = None;
+        } else {
+            // The old property has been removed. Even a return to its value
+            // must be published again. Bound retries on the message loop.
+            self.published = None;
+            self.retry_at = Some(now + Duration::from_secs(1));
+        }
+    }
+}
+
+#[test]
+fn publication_retries_unchanged_state_and_never_loses_the_tray_state() {
+    use ld_core::{
+        desktop_status::Phase, hotkey_binding::DictationBinding, voice_settings::DictationMode,
+    };
+    let ready = Status {
+        phase: Phase::Ready,
+        binding: DictationBinding::Mouse5,
+        mode: DictationMode::Hold,
+        listening: None,
+    };
+    let recording = Status {
+        phase: Phase::Recording,
+        ..ready
+    };
+    let start = Instant::now();
+    let mut p = Publication::default();
+    p.update(ready, start, || false);
+    assert_eq!(p.published, None);
+    assert_eq!(RESIDENT.get(), Some(ready));
+    p.update(ready, start + Duration::from_millis(999), || {
+        panic!("busy retry")
+    });
+    let retry = start + Duration::from_secs(1);
+    p.update(ready, retry, || true);
+    assert_eq!(p.published, Some(ready));
+    p.update(ready, retry, || panic!("duplicate publish"));
+    p.update(recording, retry, || false);
+    assert_eq!(p.published, None);
+    assert_eq!(RESIDENT.get(), Some(recording));
+    p.update(ready, retry, || panic!("retry during backoff"));
+    assert_eq!(RESIDENT.get(), Some(ready));
+    p.update(ready, retry + Duration::from_secs(1), || true);
+    assert_eq!(p.published, Some(ready));
+    assert!(p.retry_at.is_none());
+    RESIDENT.set(None);
+}
+
 pub struct NativeWindow {
+    publication: Publication,
     published_key: Option<Vec<u16>>,
     hwnd: Hwnd,
     data: NotifyIconDataW,
@@ -426,6 +492,7 @@ impl NativeWindow {
             },
             idle_icon,
             recording_icon,
+            publication: Publication::default(),
             published_key: None,
             listening: false,
             correction_key: false,
@@ -498,21 +565,24 @@ impl NativeWindow {
 
     /// Only expose the typed summary. Diagnostics, recognition output and
     /// window titles must never become readable properties.
-    pub fn publish(&mut self, key: &[u16], status: ld_core::desktop_status::Status) {
-        if RESIDENT.get() == Some(status) {
-            return;
-        }
-        RESIDENT.set(Some(status));
-        if unsafe { SetPropW(self.hwnd, key.as_ptr(), status.pack() as isize) } != 0 {
-            if self.published_key.is_none() {
-                self.published_key = Some(key.to_vec());
+    pub fn publish(&mut self, key: &[u16], status: Status) {
+        let first_attempt = self.publication.retry_at.is_none();
+        self.publication.update(status, Instant::now(), || {
+            if unsafe { SetPropW(self.hwnd, key.as_ptr(), status.pack() as isize) } != 0 {
+                if self.published_key.is_none() {
+                    self.published_key = Some(key.to_vec());
+                }
+                true
+            } else {
+                unsafe {
+                    RemovePropW(self.hwnd, key.as_ptr());
+                }
+                if first_attempt {
+                    crate::app::note_error("status property unavailable, retrying");
+                }
+                false
             }
-        } else {
-            unsafe {
-                RemovePropW(self.hwnd, key.as_ptr());
-            }
-            crate::app::note_error("status property unavailable");
-        }
+        });
     }
 
     pub fn set_status(&mut self, text: &str, recording: bool) {
