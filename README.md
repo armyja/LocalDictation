@@ -1,90 +1,47 @@
-# Local Dictation · 按住鼠标侧键，说话就上屏
+# LocalDictation · Windows 离线听写
 
-浏览网页、回消息或写邮件时，把光标放进输入框，**按住鼠标侧键 MOUSE5 说话**。文字边说边出现在光标处，松手后定稿。
+按住听写键，在当前文本框说话，松开定稿。Rust 桌面版在本机 CPU 上运行中英流式识别，可选择个人词库、数字格式和自动停录。
 
-- **本地离线，轻量运行。** Windows x64 上用 CPU 运行一个内置选定的中英模型，模型约 134 MB，开箱就能用。语音和听写文字在本机处理。
-- **一次按住就能输入。** 在当前输入框直接听写，日常不用切窗口、按回车或复制粘贴。
-- **录音状态看得见。** Windows 可在鼠标旁显示半透明脉动麦克风提示；设置页可关闭。
-- **常用人名和术语可以越用越准。** 纠错确认后会记入本机词库。以后遇到同音错写，在纠错候选里能找到正确术语。已确认的多字原词可按原样匹配纠正。
+**[下载 Windows x64 Beta](https://github.com/armyja/LocalDictation/releases/tag/v0.1.0-beta.1)** · [选词和停顿](docs/windows-personal-dictation.md) · [问题反馈](https://github.com/armyja/LocalDictation/issues) · [开发清单](docs/windows-settings-tasklist.md)
 
-## 选择用法
+**English** · Offline Chinese and English dictation for Windows x64. Download the portable ZIP from the pre-release, extract it fully, quit any older copy and run `ld-windows.exe`. Hold mouse button 5 while speaking. Open `ld-settings.exe` to change the shortcut. The ZIP includes CPU models. No Python or cloud account is needed for dictation.
 
-| 场景 | 从这里开始 |
+## 第一次使用
+
+1. 下载附件 `LocalDictation-v0.1.0-beta.1-windows-x64.zip` 和同名 `.sha256`。用 PowerShell 的 `Get-FileHash 文件名.zip -Algorithm SHA256` 对照校验值。GitHub 自动生成的 Source code 压缩包只含源码。
+2. 完整解压到新目录，保留 DLL 和 `models`。退出旧版本，再双击 **ld-windows.exe**。它会在系统托盘常驻。只打开设置不会启动听写。
+3. 在记事本空白页按住 **鼠标侧键 5** 试说一句。没有侧键时打开 **ld-settings.exe → 听写键 → 按键识别**，按下并松开 F1–F12、右 Ctrl 或侧键，保存。已有配置沿用原键。
+4. 若系统缺少 `VCRUNTIME140.dll`，请从[微软](https://aka.ms/vc14/vc_redist.x64.exe)获取 x64 运行库。Beta 尚未签名，遇到安全提示请核对来源、校验值和系统检测结果，保留系统防护。
+
+### 常用操作
+
+| 想做什么 | 在哪里设置 |
 | --- | --- |
-| 公司或单机 Windows 侧键听写 | [Windows 离线便携包](docs/windows-portable.md)，识别、上屏和词库都在本机运行 |
-| 家里用手机 CyIME 听写 | [家庭语音服务](docs/home-service.md) + [CyIME 接入](clients/cyime-lua/README.md)，音频发到你自己的局域网电脑 |
-| 把家里学到的词带到公司 | [导出与离线导入词库](docs/windows-portable.md#从家庭服务导入个人词库) |
+| 不想一直按住 | 在「听写键」选择按一次开始、再按一次结束。长篇听写按停顿分段，手动结束 |
+| 静音后自动结束 | 非长篇的按次模式才可开启。Beta.1 预设 1.2 秒，容易截断思考停顿。可手动设为 3 秒。新版源码只对未指定时长的配置预设 3 秒，自动结束仍默认关闭 |
+| 快速加词 | 开启「个人词库」中的选词快捷键。选中一个词，Ctrl+Alt+F7 保存，Ctrl+Alt+F6 临时使用，下一句生效 |
+| 输入百分比和算式 | 「听写键 → 文字格式」可选保留原文、转换数字和百分比，或同时转换算式 |
+| 少量改口或停顿 | 「通用」中可单独开启[实验性改口整理与停顿试算](docs/windows-speech-repair.md)。请核对人名、金额、日期和否定词 |
 
-## Windows 快速开始
+当前分支含 Beta.1 之后的改动。已发布版设置从「个人词库」开始，服务器设置在「听写键」底部。源码版从「概览」开始，服务器设置已独立。
 
-1. 解压 [Windows 便携包](docs/windows-portable.md)，打开 `LocalDictation.exe`。
-2. 首次启动时，在「设置」的「听写键」页按一下鼠标侧键，确认识别出的键并保存。侧键布局因鼠标而异，也可直接选 MOUSE5。
-3. 把光标放进输入框，按住选定侧键说话，松手定稿。
+## 数据与升级
 
-## Windows 从源码运行
+- 默认数据目录为 `%LOCALAPPDATA%\LocalDictation`，可由 `LD_SETTINGS_DIR` 或指定的设置路径改变。配置、快捷键、模板等在 `settings.toml`，词库、规则和学习证据在同目录的 `settings.lexicon.sqlite3` 及可能存在的 SQLite 辅助文件中。词库导出文件也可能含个人文本。
+- 升级前退出常驻程序和设置窗口，备份**整个数据目录**并保留旧程序。解压到不同位置仍可能共用数据。回退时退出新版，另存新数据后恢复旧程序与对应备份。导入默认合并，勾选替换会清空原词库。
+- 个人学习、上下文热词和选词快捷键可分别关闭。启用学习时会在本机记录符合条件的修改，启动时可能清理过期自动词、降级旧自动规则。关闭学习不会自动删除既有记录。
+- 基础听写无需联网。开启本地 LLM 润色会把桌面定稿发送给本机 Ollama。WebSocket 服务默认关闭，只监听回环，跳过桌面改口与 LLM。跨机使用见 [SSH 隧道说明](docs/rust-asr-tunnel.md)。
+- 平常无需设置录音保存变量。显式指定 `LD_CAPTURE_WAV` 会产生音频文件。调试日志、诊断输出、备份和截图可能含路径或文本，提交问题前请脱敏。
 
-安装 [Git for Windows](https://git-scm.com/install/windows) 和 [Python 3.14 x64](https://www.python.org/downloads/windows/)，保留 Python 的 `pip` 和 Tcl/Tk。以下命令在 PowerShell 中执行。可先切换到任意有写权限的工作盘。
+## 开发与许可
 
-```powershell
-git clone https://github.com/armyja/LocalDictation.git
-Set-Location LocalDictation
-py -3.14 -m venv .venv
-$python = '.\.venv\Scripts\python.exe'
-& $python -m pip install -r requirements-windows.txt
-
-$model = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\download-model.ps1
-& $python -m local_dictation --model $model wav (Join-Path $model 'test_wavs\0.wav') --partials
-```
-
-上面的自检应该打出多行 `partial:` 和一行 `final:`。看到最终稿后，在同一个 PowerShell 窗口启动听写：
+Rust 工作区包含 `ld-core`、`ld-asr-sherpa`、`ld-windows`、`ld-settings` 和 `ld-replay`。在 Windows x64 MSVC 环境安装 Rust 及 C++ 构建工具。构建语音程序需要匹配的 sherpa-onnx 导入库和 DLL，回放另需本地 X-ASR 模型。源码归档不含模型。
 
 ```powershell
-& $python -m local_dictation --model $model live
+cargo test --locked -p ld-settings -p ld-core
+cargo build --release --locked -p ld-windows -p ld-settings -p ld-replay
 ```
 
-源码启动后默认用 **MOUSE5** 听写。打字、点击或切换焦点会中止本轮上屏。安装依赖和首次下载模型需要联网。要使用 MyGo 听写键窗口，可在仓库根目录用 Go 1.27.3 或更新版本执行：
+详见[识别回放与测量](docs/rust-dictation-benchmarks.md)。[历史 Python / Go 文档](README-legacy.md)仅适用于旧版。
 
-```powershell
-Push-Location gui
-go build -ldflags '-H windowsgui' -o LocalDictationSettings.exe .
-Pop-Location
-```
-
-### 更换按住说话的键
-
-右键托盘打开「设置」，用侧边栏切换听写键、个人词库、改字建议和数据配置。程序运行时会拦截选定的侧键，避免浏览器或资源管理器同时执行导航。也可以改 `settings.toml` 中的 `hotkey`，或用 `live --hotkey F8` 临时覆盖。详见 [Windows 听写交互](docs/windows-dictation.md)。
-
-### 本地纠错、上下文与模板
-
-日常遇到重复错词，可选中错词按 **F9**。在托盘「设置」的个人词库页，可以批量添加变体、设置缩写或试句预览。经常输入的段落可以配置成语音模板，模板键可选用 F10。[个人词库用法](docs/tray-and-settings.md#在个人词库里编辑词汇和缩写) · [个性化和模板说明](docs/offline-personalization.md) · [产品路线图](docs/mouse-first.md)
-
-英文缩写默认会被拼回去：说「我用 H T M L 写页面」得到 `我用 HTML 写页面`，缩写表同时交给解码器，多数情况直接就不拆。想一律拼接把 `join_letters` 设为 `"always"`，想自己补充缩写用 `letter_words`。见 [英文缩写](docs/english-letters.md)。
-
-数字默认已经转成阿拉伯写法：说「一百加三等于一百零三」得到 `100+3=103`，说「百分之七十六」得到 `76%`，说「一九二点一六八点一点一」或「幺九二点幺六八点幺点幺」都得到 `192.168.1.1`，说「幺三八零零幺三八零零零」得到 `13800138000`。想保留汉字就把 `number_style` 设为 `"off"`，只转数字而保留「加」「等于」就设为 `"arabic"`。规则和边界见 [数字与算式转写](docs/numbers.md)。
-
-## 模型与源码目录
-
-脚本从 Sherpa-ONNX 的发布页下载带标点的中英 **X-ASR 480 ms INT8 流式模型**（约 134 MB），验证 SHA-256 后解压到 `models/`。也可直接下载同一归档，在本地解压，然后把 `--model` 指向包含 `tokens.txt`、`encoder.int8.onnx`、`decoder.onnx`、`joiner.int8.onnx` 和 `bpe.model` 的目录。`bpe.model` 是热词和英文缩写表切分词元用的，缺了会启动失败。样例音频随归档提供。[模型说明](https://k2-fsa.github.io/sherpa/onnx/x-asr/index.html#streaming-models) · [官方归档](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2)
-
-| 路径 | 用途 |
-| --- | --- |
-| [`local_dictation/core.py`](local_dictation/core.py) | 平台无关的 PCM 会话、流式预览和定稿事件 |
-| [`local_dictation/provider.py`](local_dictation/provider.py) | 可插拔 ASR Provider 契约、X-ASR 与上游兼容适配器 |
-| [`local_dictation/lexicon.py`](local_dictation/lexicon.py) | SQLite 个人语言库、不可变纠错事件、导入导出与隐私控制 |
-| [`local_dictation/server.py`](local_dictation/server.py) | OpenAI `/v1/audio/transcriptions` 兼容网关与纠错学习 HTTP 接口 |
-| [`local_dictation/sherpa_cpu.py`](local_dictation/sherpa_cpu.py) | X-ASR 的本机 CPU 解码 |
-| [`clients/cyime-lua/`](clients/cyime-lua/README.md) | CyIME 原生 Lua 纠错助手与个人语音插件源码 |
-| [`docs/home-service.md`](docs/home-service.md) | 家庭服务部署、安全设置和可选 Mac 豆包对照 |
-| [`docs/mobile-first-roadmap.md`](docs/mobile-first-roadmap.md) | 手机优先路线图、实测与待验收范围 |
-| [`local_dictation/windows.py`](local_dictation/windows.py) | Windows 录音、听写状态和差分上屏的协调 |
-| [`local_dictation/tail.py`](local_dictation/tail.py) | 松手后的补录时长与安静判断 |
-| [`local_dictation/numbers.py`](local_dictation/numbers.py) | 把汉字数字、百分比、地址和算式转成阿拉伯写法 |
-| [`local_dictation/letters.py`](local_dictation/letters.py) | 缩写表，拼接被拆开的英文单字母 |
-| [`local_dictation/personalization.py`](local_dictation/personalization.py) | 纠错规则、本场热词候选、模板匹配和 text 转写入口 |
-| [`local_dictation/settings.py`](local_dictation/settings.py) | 带注释的配置读写、旧 JSON 迁移和变更检测 |
-| [`local_dictation/win32.py`](local_dictation/win32.py) | Windows 热键、焦点检查和模拟键盘输入 |
-| [`scripts/download-model.ps1`](scripts/download-model.ps1) | 下载、校验、解压固定版本模型 |
-| [`docs/design-decisions.md`](docs/design-decisions.md) | 顶层四层管线设计、踩坑复盘、业界对照与小模型消歧权衡 |
-| [`docs/architecture.md`](docs/architecture.md) | Mermaid 架构、技术参考和验证记录 |
-
-运行单元测试可执行 `& $python -m unittest discover -s tests`。`--model`、`--settings`、`--threads` 是全局参数，要写在 `wav` 或 `live` 之前。自己的 WAV 需为 16 kHz、单声道 PCM16。模型、音频、运行时和构建产物保存在本地，仓库只跟踪源码与文档。可选的打包流程见 [Windows 便携包](docs/windows-portable.md)。
+本仓库自有代码采用 [MIT](LICENSE) 许可。X-ASR、Silero VAD、sherpa-onnx、ONNX Runtime 与其他第三方组件保留各自许可，详见发布包中的 `licenses/` 和 [X-ASR 许可](packaging/windows/licenses/X-ASR.txt)。
