@@ -10,6 +10,7 @@ const WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Stages {
+    pause: [usize; 3],
     packet: Option<Instant>,
     first_text: Option<Instant>,
     finish: Option<Instant>,
@@ -104,6 +105,10 @@ impl Probe {
         self.stages.decoded = Some(Instant::now());
     }
 
+    pub(super) fn pause(&mut self, counts: [usize; 3]) {
+        self.stages.pause = counts;
+    }
+
     pub(super) fn formatted(&mut self) {
         self.stages.formatted = Some(Instant::now());
     }
@@ -116,6 +121,7 @@ impl Drop for Probe {
 }
 
 struct Worker {
+    app: String,
     commands: mpsc::Sender<WorkerCommand>,
     events: Receiver<UiEvent>,
     handle: Option<JoinHandle<()>>,
@@ -137,6 +143,7 @@ impl Worker {
         let start = Instant::now();
         let (commands, handle) = spawn_recognizer(model.to_owned(), settings, tx);
         let mut worker = Self {
+            app: String::new(),
             commands,
             events,
             handle: Some(handle),
@@ -301,7 +308,7 @@ fn replay_with_startup(
             channels: 1,
             context: String::new(),
             temporary: vec![],
-            process_name: String::new(),
+            process_name: worker.app.clone(),
             template: false,
             silence_ms: None,
             pre_roll_frames: 0,
@@ -394,6 +401,7 @@ fn replay_with_startup(
     let delivery_latency = (sink.missed == 0).then_some(delivered - release);
     let row = json!({
         "session":id,"clock":"simulated_trigger_ms","sink":"memory","samples":sent,
+        "pause":t.pause,
         "queued":mode.queued,"omit":mode.omit,"endpoints":t.endpoints.len(),
         "samples_after_finish":sent-t.samples_at_finish,"eligible":t.eligible,
         "preview_sent_after_finish":t.sent,"preview_work_us":t.preview_time.as_micros() as u64,

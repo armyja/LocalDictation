@@ -37,6 +37,7 @@ pub const BOOLEAN_SETTING_KEYS: &[&str] = &[
     "long_dictation",
     "live_output",
     "polish_enabled",
+    "pause_precompute",
 ];
 
 fn store_error(message: &str) -> StoreError {

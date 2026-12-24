@@ -73,7 +73,7 @@ fn cancel_during_first_packet(worker: &Worker, pcm: &[i16]) {
             channels: 1,
             context: String::new(),
             temporary: vec![],
-            process_name: String::new(),
+            process_name: worker.app.clone(),
             template: false,
             silence_ms: None,
             pre_roll_frames: 0,
@@ -299,5 +299,71 @@ fn finish_abba() {
                 json!({"queued":queued,"omit":arm==1,"affected":affected,"metrics":summarize(runs)})
             );
         }
+    }
+}
+
+#[test]
+#[ignore = "paced desktop pause/restart comparison with stock model, memory sink"]
+fn pause_replay() {
+    let model = PathBuf::from(std::env::var_os("LD_MODEL_DIR").unwrap());
+    let mut worker = Worker::new(&model);
+    worker.app = "offline-fixture.exe".into();
+    let configure = |on: bool| {
+        std::fs::write(
+            worker.directory.join("settings.toml"),
+            format!("learning_enabled = false\npause_precompute = {on}\n"),
+        )
+        .unwrap()
+    };
+    let clip = |i| {
+        ld_core::load_wav(&model.join(format!("test_wavs/{i}.wav")))
+            .unwrap()
+            .samples
+    };
+    let mode = Mode {
+        audit: true,
+        ..Mode::default()
+    };
+    let mut restart = clip(1);
+    restart.resize(restart.len() + RATE, 0);
+    restart.extend(clip(2));
+    configure(true);
+    cancel_during_first_packet(&worker, &restart);
+    let b = replay(&worker, 2, &restart, mode);
+    configure(false);
+    let a = replay(&worker, 3, &restart, mode);
+    assert!(a.result == b.result && a.endpoints == b.endpoints);
+    assert!(b.row["pause"][1].as_u64().unwrap() > 0);
+    eprintln!("pause_restart={}", b.row);
+    let mut runs = [vec![], vec![]];
+    let mut id = 3;
+    let rounds = std::env::var("LD_PAUSE_ROUNDS")
+        .map(|s| s.parse::<usize>().unwrap())
+        .unwrap_or(1);
+    assert!((1..=5).contains(&rounds));
+    for round in 0..rounds {
+        for i in 0..4 {
+            let mut pcm = clip(i);
+            let ms = [0, 480, 800, 1200, 800][(round + i) % 5];
+            pcm.resize(pcm.len() + ms * 16, 0);
+            for idx in [(round + i) % 2, 1 - (round + i) % 2] {
+                id += 1;
+                configure(idx == 1);
+                let run = replay(&worker, id, &pcm, mode);
+                assert!(!run.result.0.is_empty() && run.row["missed"] == 0);
+                eprintln!(
+                    "pause_run={}",
+                    json!({"i":i,"round":round,"enabled":idx==1,"silence_ms":ms,"data":run.row})
+                );
+                runs[idx].push(run);
+            }
+            let a = runs[0].last().unwrap();
+            let b = runs[1].last().unwrap();
+            assert!(a.result == b.result && a.endpoints == b.endpoints);
+        }
+    }
+    assert!(runs[1].iter().any(|v| v.row["pause"][2] == 1));
+    for arm in runs {
+        eprintln!("pause_summary={}", summarize(&arm));
     }
 }

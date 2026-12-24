@@ -88,6 +88,7 @@ pub struct GeneralState {
     pub live_output: bool,
     pub live_output_status: String,
     pub polish_enabled: bool,
+    pub pause_precompute: bool,
     pub polish_status: String,
     /// Raw text of the binding input box.
     pub binding_input: String,
@@ -214,6 +215,9 @@ impl SettingsApp {
                 self.general.polish_status = format!("润色设置读取失败：{error}");
             }
         }
+        self.general.pause_precompute =
+            ld_core::settings_write::read_boolean_setting(path, "pause_precompute", false)
+                .unwrap_or(false);
         match ld_core::settings_write::read_boolean_setting(path, "live_output", true) {
             Ok(enabled) => self.general.live_output = enabled,
             Err(error) => {
@@ -1230,11 +1234,14 @@ impl SettingsApp {
 
     fn general_page(&mut self, ui: &mut Ui<'_>) {
         let mut polish = self.general.polish_enabled;
+        let mut pause = self.general.pause_precompute;
         let mut live_output = self.general.live_output;
         ui.column().p(16).gap(10).children(|ui| {
             ui.heading("通用");
             ui.card().children(|ui| {
                 ui.column().gap(6).children(|ui| {
+                    ui.checkbox(&mut pause, "停顿时提前整理（实验）");
+                    ui.text("在本机试算文字格式。继续说话会作废，松键仍会识别尾音。不会提前写入或请求大模型。").text_sm();
                     ui.checkbox(&mut polish, "本地 LLM 润色");
                     ui.text("仅桌面定稿，交给本机 Ollama 已加载的模型调整中文标点。无可用模型或超时保留原文。WS 和语音模板跳过。").text_sm();
                     if !self.general.polish_status.is_empty() {
@@ -1248,6 +1255,16 @@ impl SettingsApp {
                 });
             });
         });
+        if pause != self.general.pause_precompute {
+            if let Some(path) = self.settings_path.as_deref() {
+                match ld_core::save_boolean_setting(path, "pause_precompute", pause) {
+                    Ok(()) => self.general.pause_precompute = pause,
+                    Err(error) => self.general.polish_status = format!("停顿选项保存失败：{error}"),
+                }
+            } else {
+                self.general.polish_status = "没有设置文件路径，未保存。".into();
+            }
+        }
         if polish != self.general.polish_enabled {
             self.set_polish(polish);
         }
@@ -2224,6 +2241,18 @@ mod tests {
             .any(|(_, node)| node.label() == Some("查看结果")));
         click("收起试句预览", &mut context, &mut screen, &mut app);
         assert!(!app.preview.expanded);
+        click("通用", &mut context, &mut screen, &mut app);
+        assert_eq!(app.page, Page::General);
+        assert!(!app.general.pause_precompute);
+        click(
+            "停顿时提前整理（实验）",
+            &mut context,
+            &mut screen,
+            &mut app,
+        );
+        app.refresh_general();
+        assert!(app.general.pause_precompute);
+        assert!(!app.general.polish_enabled);
         click("听写键", &mut context, &mut screen, &mut app);
         assert_eq!(app.page, Page::DictationKeys);
         let keys_tree = context.accessibility();

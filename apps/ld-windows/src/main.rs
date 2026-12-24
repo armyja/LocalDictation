@@ -26,6 +26,7 @@ fn main() {
 
 #[cfg(windows)]
 pub(crate) mod app {
+    mod pause;
     mod polish;
     #[cfg(test)]
     mod stream_probe;
@@ -636,6 +637,7 @@ pub(crate) mod app {
         probe: Option<Box<stream_probe::Probe>>,
         session_id: u64,
         dictation: Dictation<XasrSession<'a>>,
+        pause: Option<pause::Pause>,
         audio: Receiver<CapturePacket>,
         resampler: MonoResampler,
         channels: usize,
@@ -3570,6 +3572,14 @@ pub(crate) mod app {
                                 probe,
                                 session_id,
                                 dictation,
+                                pause: (eligible
+                                    && ld_core::settings_write::read_boolean_setting(
+                                        settings_path,
+                                        "pause_precompute",
+                                        false,
+                                    )
+                                    .unwrap_or(false))
+                                .then(pause::Pause::default),
                                 audio,
                                 resampler,
                                 channels,
@@ -3968,6 +3978,18 @@ pub(crate) mod app {
             if let Some(probe) = &mut active.probe {
                 probe.endpoint(active.dictation.drain_endpoint());
             }
+            if let Some(state) = &mut active.pause {
+                let raw = active.dictation.preview_text();
+                let history = rolling_context.as_slice();
+                state.observe(
+                    &block,
+                    update.is_some(),
+                    raw,
+                    history.len(),
+                    active.finalizing || active.silent_auto_stop,
+                    || pause::Draft::build(profile, raw, &active.process_name, history),
+                );
+            }
             if let Some(update) = update {
                 #[cfg(test)]
                 if let Some(probe) = &mut active.probe {
@@ -4034,10 +4056,14 @@ pub(crate) mod app {
             if let Some(probe) = &mut active.probe {
                 probe.block(&tail);
             }
-            active
+            let changed = active
                 .dictation
                 .feed(&tail)
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| error.to_string())?
+                .is_some();
+            if let Some(state) = &mut active.pause {
+                state.observe(&tail, changed, "", 0, true, || unreachable!());
+            }
             #[cfg(test)]
             if let Some(probe) = &mut active.probe {
                 probe.endpoint(active.dictation.drain_endpoint());
@@ -4055,16 +4081,19 @@ pub(crate) mod app {
         if active.template {
             return Ok((raw_text, String::new()));
         }
-        let scene_hint = scene_hint_for(true, Some(&active.process_name));
-        let (formatted, _) = finalize_text(
-            profile,
-            &raw_text,
-            true,
-            None,
-            None,
-            rolling_context.as_slice(),
-            &scene_hint,
-        );
+        let history = rolling_context.as_slice();
+        let draft = active
+            .pause
+            .as_mut()
+            .and_then(|state| state.take(&raw_text, history.len()))
+            .unwrap_or_else(|| {
+                pause::Draft::build(profile, &raw_text, &active.process_name, history)
+            });
+        let formatted = draft.text;
+        #[cfg(test)]
+        if let (Some(probe), Some(state)) = (&mut active.probe, &active.pause) {
+            probe.pause(state.counts);
+        }
         #[cfg(test)]
         if let Some(probe) = &mut active.probe {
             probe.formatted();

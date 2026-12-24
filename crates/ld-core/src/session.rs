@@ -143,6 +143,11 @@ impl<S: RecognizerStream> Dictation<S> {
         }))
     }
 
+    /// Borrow the current hypothesis without changing the final fallback.
+    pub fn preview_text(&self) -> &str {
+        &self.preview
+    }
+
     /// Drain the endpoint event reported by the backend during the most
     /// recent `feed` call. Purely for logging; it never affects transcript
     /// semantics.
