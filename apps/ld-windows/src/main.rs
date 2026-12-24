@@ -39,6 +39,7 @@ pub(crate) mod app {
     use std::time::{Duration, Instant, SystemTime};
 
     use ld_asr_sherpa::{EngineConfig, XasrEngine, XasrSession};
+    use ld_core::edit_watch::DictatedSpan;
     use ld_core::hotkey::{HoldHotkeyMachine, HotkeyAction, HotkeyEvent};
     use ld_core::read_runtime_settings;
     use ld_core::{
@@ -232,6 +233,7 @@ pub(crate) mod app {
         focus: FocusTarget,
         pid: u32,
         segment: String,
+        span: DictatedSpan,
         original: String,
         app: String,
         deadline: Instant,
@@ -253,6 +255,7 @@ pub(crate) mod app {
             deadline,
             control: focus.focus,
             final_text: segment,
+            span,
             raw_text: original,
             utterance_id: ld_core::utterance_store::next_uuid_hex(),
             app_id: app,
@@ -284,6 +287,7 @@ pub(crate) mod app {
             pid: u32,
             deadline: Instant,
             control: isize,
+            span: DictatedSpan,
             final_text: String,
             raw_text: String,
             utterance_id: String,
@@ -379,6 +383,7 @@ pub(crate) mod app {
     #[derive(Clone)]
     struct EditWatchRecord {
         control: isize,
+        span: DictatedSpan,
         final_text: Vec<u16>,
         raw_text: String,
         utterance_id: String,
@@ -398,6 +403,7 @@ pub(crate) mod app {
             pid,
             deadline,
             control,
+            span,
             final_text,
             raw_text,
             utterance_id,
@@ -412,6 +418,7 @@ pub(crate) mod app {
         Some(EditWatchRecord {
             control,
             pid,
+            span,
             final_text: final_text.encode_utf16().collect(),
             raw_text,
             utterance_id,
@@ -497,6 +504,10 @@ pub(crate) mod app {
         now: Instant,
     ) {
         let Some(record) = watch.as_mut() else { return };
+        let Some(observed) = record.span.extract(observed) else {
+            *watch = None;
+            return;
+        };
         if now >= record.expires || observed.len() > 1024 {
             *watch = None;
             return;
@@ -1307,17 +1318,14 @@ pub(crate) mod app {
                                             "本段已完成，但识别线程未能保存滚动上下文",
                                         );
                                     }
-                                    // Arm the post-voice-edit learning watch
-                                    // (Python `_EditWatch`) for 12 seconds;
-                                    // Python only arms it when personal
-                                    // learning is on and the text is <= 512
-                                    // characters.
+                                    // Observe only verified, unpolished output in this field.
                                     if !polished
                                         && ld_core::settings_write::read_learning_enabled(
                                             &settings_path,
                                         )
                                         .unwrap_or(false)
                                         && !segment.is_empty()
+                                        && live.written == segment
                                         && segment.chars().count() <= 512
                                     {
                                         let focus = live.output_focus.filter(|(focus, _)| {
@@ -1327,8 +1335,7 @@ pub(crate) mod app {
                                             let app_id =
                                                 win32::foreground_process_name(focus.active)
                                                     .unwrap_or_default();
-                                            // Generic injection has no trustworthy document
-                                            // offset. Offer only after exact, native readback.
+                                            // Anchor at the native caret after exact readback.
                                             let settings = settings_path.clone();
                                             let sender = worker_sender.clone();
                                             let expected = live.output_focus;
@@ -1347,15 +1354,15 @@ pub(crate) mod app {
                                                     || crate::input::is_native_password_edit(
                                                         focus.focus,
                                                     )
-                                                    || !crate::input::read_document(focus.focus)
-                                                        .is_ok_and(|doc| {
-                                                            doc.iter()
-                                                                .copied()
-                                                                .eq(segment.encode_utf16())
-                                                        })
                                                 {
                                                     return;
                                                 }
+                                                let Some(span) = crate::input::delivered_span(
+                                                    focus.focus,
+                                                    &segment,
+                                                ) else {
+                                                    return;
+                                                };
                                                 let Ok(profile) = load_runtime_profile(&settings)
                                                 else {
                                                     return;
@@ -1370,12 +1377,17 @@ pub(crate) mod app {
                                                 {
                                                     return;
                                                 }
-                                                let candidate = shortcut_candidate(
-                                                    &settings,
-                                                    &segment,
-                                                    &candidate_hint,
-                                                    &profile,
-                                                );
+                                                // The correction bar still expects whole-field offsets.
+                                                let candidate = if span.entire() {
+                                                    shortcut_candidate(
+                                                        &settings,
+                                                        &segment,
+                                                        &candidate_hint,
+                                                        &profile,
+                                                    )
+                                                } else {
+                                                    None
+                                                };
                                                 let Some(pid) = pid else {
                                                     return;
                                                 };
@@ -1387,8 +1399,8 @@ pub(crate) mod app {
                                                     return;
                                                 }
                                                 let (watch, pending) = post_final_actions(
-                                                    session_id, focus, pid, segment, original,
-                                                    app_id, deadline, candidate,
+                                                    session_id, focus, pid, segment, span,
+                                                    original, app_id, deadline, candidate,
                                                 );
                                                 let _ = sender.send(watch);
                                                 if let Some(pending) = pending {
@@ -4136,6 +4148,13 @@ pub(crate) mod app {
                     },
                     3,
                     "剑客模式给谁".into(),
+                    DictatedSpan::locate(
+                        &"前剑客模式给谁后".encode_utf16().collect::<Vec<_>>(),
+                        7,
+                        7,
+                        "剑客模式给谁",
+                    )
+                    .unwrap(),
                     "剑客模式给谁".into(),
                     "test-editor".into(),
                     start + ld_core::edit_watch::EDIT_WATCH_TTL,
@@ -4154,7 +4173,7 @@ pub(crate) mod app {
                         &settings,
                         &mut watch,
                         &profile,
-                        &value.encode_utf16().collect::<Vec<_>>(),
+                        &format!("前{value}后").encode_utf16().collect::<Vec<_>>(),
                         start + Duration::from_millis(ms),
                     );
                     assert_eq!(watch.is_some(), ms < 1500);
@@ -4196,6 +4215,7 @@ pub(crate) mod app {
                     },
                     3,
                     "final".into(),
+                    DictatedSpan::default(),
                     "raw".into(),
                     app.into(),
                     deadline,
@@ -4235,6 +4255,7 @@ pub(crate) mod app {
                     focus,
                     3,
                     CORR_FIXTURE_TEXT.into(),
+                    DictatedSpan::default(),
                     CORR_FIXTURE_TEXT.into(),
                     "test-app".into(),
                     deadline,
@@ -4254,6 +4275,7 @@ pub(crate) mod app {
                 focus,
                 3,
                 CORR_FIXTURE_TEXT.into(),
+                DictatedSpan::default(),
                 CORR_FIXTURE_TEXT.into(),
                 "test-app".into(),
                 deadline,
@@ -4274,6 +4296,7 @@ pub(crate) mod app {
                     focus,
                     3,
                     "剑客模式给谁".into(),
+                    DictatedSpan::default(),
                     "剑客模式给谁".into(),
                     "test-app".into(),
                     deadline,

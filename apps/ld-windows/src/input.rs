@@ -117,6 +117,17 @@ pub fn selected_word(control: isize, pid: u32) -> Option<String> {
     String::from_utf16(text.get(a..b)?).ok()
 }
 
+pub fn delivered_span(control: isize, text: &str) -> Option<ld_core::edit_watch::DictatedSpan> {
+    let class = win32::window_class(control).ok()?;
+    with_readable_edit_snapshot(&class, win32::window_style(control), || {
+        snapshot_bounded(control).and_then(|(doc, start, end)| {
+            ld_core::edit_watch::DictatedSpan::locate(&doc, start, end, text)
+                .ok_or_else(|| "未能确认刚写入的片段".to_owned())
+        })
+    })
+    .ok()
+}
+
 pub fn read_document(control: isize) -> Result<Vec<u16>, String> {
     let class = win32::window_class(control)?;
     with_readable_edit_snapshot(&class, win32::window_style(control), || {

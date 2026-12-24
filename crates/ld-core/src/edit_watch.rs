@@ -9,6 +9,74 @@
 
 use std::time::{Duration, Instant};
 
+/// Preserve only lengths and per-watch keyed fingerprints of the surrounding
+/// document. Never feed those characters to the learner or to the database.
+#[derive(Clone, Default)]
+pub struct DictatedSpan {
+    key: std::collections::hash_map::RandomState,
+    edges: Option<(usize, u64, usize, u64)>,
+}
+impl DictatedSpan {
+    pub fn locate(doc: &[u16], start: usize, end: usize, text: &str) -> Option<Self> {
+        use std::hash::BuildHasher;
+        let word: Vec<_> = text.encode_utf16().collect();
+        if word.is_empty() || end != start || end > doc.len() {
+            return None;
+        }
+        let offset = end.checked_sub(word.len())?;
+        if doc[offset..end] != word
+            || doc
+                .windows(word.len())
+                .filter(|w| *w == word)
+                .take(2)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        let mut span = Self::default();
+        if offset != 0 || end != doc.len() {
+            span.edges = Some((
+                offset,
+                span.key.hash_one(&doc[..offset]),
+                doc.len() - end,
+                span.key.hash_one(&doc[end..]),
+            ));
+        }
+        Some(span)
+    }
+    pub fn entire(&self) -> bool {
+        self.edges.is_none()
+    }
+    pub fn extract<'a>(&self, doc: &'a [u16]) -> Option<&'a [u16]> {
+        use std::hash::BuildHasher;
+        let Some((left, a, right, b)) = self.edges else {
+            return Some(doc);
+        };
+        let end = doc.len().checked_sub(right)?;
+        let middle = doc.get(left..end)?;
+        if self.key.hash_one(&doc[..left]) != a || self.key.hash_one(&doc[end..]) != b {
+            return None;
+        }
+        Some(middle)
+    }
+}
+#[test]
+fn dictated_span_rejects_drift_duplicates_and_selected_text() {
+    let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+    let doc = units("🙂前剑客模式后");
+    let span = DictatedSpan::locate(&doc, 7, 7, "剑客模式").unwrap();
+    assert!(!span.entire());
+    assert_eq!(span.extract(&units("🙂前Redis后")).unwrap(), units("Redis"));
+    assert_eq!(span.extract(&units("🙂前后")).unwrap(), &[] as &[u16]);
+    for s in ["🙂换剑客模式后", "🙂前剑客模式改", "短"] {
+        assert!(span.extract(&units(s)).is_none());
+    }
+    assert!(DictatedSpan::locate(&doc, 6, 6, "剑客模式").is_none());
+    assert!(DictatedSpan::locate(&doc, 3, 7, "剑客模式").is_none());
+    assert!(DictatedSpan::locate(&units("剑客剑客"), 4, 4, "剑客").is_none());
+}
+
 /// A deletion and an IME composition are often visible before the actual
 /// replacement. Require two matching samples, separated by a quiet interval.
 /// A rejected candidate may be superseded until the original watch expires.

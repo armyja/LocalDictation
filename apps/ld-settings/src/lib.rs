@@ -822,7 +822,7 @@ impl SettingsApp {
             ui.checkbox(&mut learning_enabled, "启用个人学习（静默）");
             if learning_enabled {
                 ui.text(
-                    "原框全文须与定稿一致。12 秒内手改并停顿，合格词对先作热词，可能影响下一句。",
+                    "在原框 12 秒内改正刚听写的文字，保持前后文不变。合格词对先作热词。",
                 )
                 .text_sm();
                 ui.text(
