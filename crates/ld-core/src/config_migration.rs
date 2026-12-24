@@ -59,7 +59,7 @@ recording_indicator_opacity = 0.70
 dictation_mode = "hold"
 # 开关听写模式下，连续静音达到设定时长后自动结束；默认关闭。
 toggle_silence_auto_stop = false
-# 自动结束静音阈值，范围 800–10000 毫秒；默认 1200 毫秒。
+# 自动结束静音阈值，范围 800–10000 毫秒，默认 3000 毫秒。
 toggle_silence_ms = 3000
 # 选中错词后按此键；默认留空关闭，改为定稿候选条与手改自动学候选。可设为如 "F9"。
 correct_hotkey = ""

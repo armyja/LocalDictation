@@ -154,11 +154,50 @@ impl SettingsApp {
         }
     }
 
+    pub(super) fn live_status(&self) -> Option<Status> {
+        match self.monitor.as_ref()?.latest? {
+            Observation::Active(s) => Some(s),
+            _ => None,
+        }
+    }
+
     /// Never advertise the next configured port as an active endpoint.
     pub(super) fn active_port(&self) -> Option<u16> {
-        match self.monitor.as_ref()?.latest? {
-            Observation::Active(s) => s.listening,
-            _ => None,
+        self.live_status()?.listening
+    }
+
+    pub(super) fn overview_hint(&self) -> (&'static str, &'static str) {
+        use ld_core::desktop_status::Phase;
+        match self.monitor.as_ref().and_then(|m| m.latest) {
+            Some(Observation::Active(s)) => match s.phase {
+                Phase::Ready => (
+                    "在文本框里试一试",
+                    "打开记事本，在空白行用当前听写键说一句话，核对定稿。",
+                ),
+                Phase::Loading => (
+                    "正在准备听写",
+                    "模型加载完成后，就可以在文本框里使用听写键了。",
+                ),
+                Phase::Recording => ("正在听写", "请保持原输入位置，结束录音后核对定稿。"),
+                Phase::Finishing => ("正在定稿", "请先等待本句写入，再开始下一句。"),
+                Phase::Unavailable => ("暂时无法听写", "请检查托盘提示，确认模型和音频设备可用。"),
+            },
+            Some(Observation::Absent) => (
+                "开始听写",
+                "启动后打开记事本，在空白行用听写键说一句话，核对定稿。",
+            ),
+            Some(Observation::TimedOut) => (
+                "等待常驻程序响应",
+                "可先查看托盘状态。恢复响应后，本页会自动更新。",
+            ),
+            Some(Observation::Other) => (
+                "核对当前配置",
+                "请从正在使用的常驻程序的托盘菜单中打开设置。",
+            ),
+            None => (
+                "使用听写键",
+                "在文本框内试用前，请先确认系统托盘中的听写状态。",
+            ),
         }
     }
 
@@ -178,10 +217,7 @@ impl SettingsApp {
             Some(Observation::Active(s)) => {
                 let cfg = &self.voice.settings;
                 if s.binding != cfg.hotkey || s.mode != cfg.mode {
-                    format!(
-                        "当前生效 · {}。与下方配置不同，请以当前状态为准。",
-                        s.summary()
-                    )
+                    format!("当前生效 · {}。与已保存的设置不同。", s.summary())
                 } else {
                     format!("当前生效 · {}", s.summary())
                 }
@@ -219,6 +255,17 @@ mod tests {
         assert!(app.runtime_label(false).contains("不同"));
         assert_eq!(app.active_port(), Some(23456));
         assert!(app.runtime_label(true).contains("127.0.0.1:23456"));
+        assert_eq!(app.overview_hint().0, "在文本框里试一试");
+        for (phase, label) in [
+            (Phase::Loading, "正在准备听写"),
+            (Phase::Recording, "正在听写"),
+            (Phase::Finishing, "正在定稿"),
+            (Phase::Unavailable, "暂时无法听写"),
+        ] {
+            app.monitor.as_mut().unwrap().latest = Some(Observation::Active(Status { phase, ..s }));
+            assert_eq!(app.overview_hint().0, label);
+            assert!(!app.overview_hint().1.contains("启动"));
+        }
         s.listening = None;
         for (item, text) in [
             (Observation::Active(s), "没有监听"),
@@ -230,6 +277,13 @@ mod tests {
             assert!(app.runtime_label(true).contains(text));
             assert!(!app.runtime_label(true).contains("23456"));
             assert!(app.active_port().is_none());
+            assert_eq!(
+                app.overview_hint().1.contains("启动"),
+                item == Observation::Absent
+            );
+            if !matches!(item, Observation::Active(_)) {
+                assert!(app.live_status().is_none());
+            }
         }
         assert!(!dir.exists());
     }

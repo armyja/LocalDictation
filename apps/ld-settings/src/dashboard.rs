@@ -44,10 +44,17 @@ impl SettingsApp {
 
     pub(super) fn overview(&mut self, ui: &mut Ui<'_>) {
         let cfg = &self.voice.settings;
-        let key = super::voice_pages::binding_label(cfg.hotkey);
-        let action = match cfg.mode {
+        let saved = (cfg.hotkey, cfg.mode);
+        let live = self.live_status();
+        let (binding, mode) = live.map(|s| (s.binding, s.mode)).unwrap_or(saved);
+        let differs = (binding, mode) != saved;
+        let key = super::voice_pages::binding_label(binding);
+        let (guide, tip) = self.overview_hint();
+        let action = match mode {
             DictationMode::Hold => "按住说话，松开定稿".to_owned(),
-            DictationMode::Toggle if cfg.toggle_silence_auto_stop && !cfg.long_dictation => {
+            DictationMode::Toggle
+                if !differs && cfg.toggle_silence_auto_stop && !cfg.long_dictation =>
+            {
                 format!(
                     "按一次开始，静音 {} 秒后自动定稿",
                     cfg.toggle_silence_ms as f64 / 1000.
@@ -61,9 +68,26 @@ impl SettingsApp {
                 ui.text(self.runtime_label(false));
                 ui.card().children(|ui| {
                     ui.column().w_fill().gap(10).children(|ui| {
-                        ui.text("已保存的听写键").muted().text_sm();
+                        ui.text(if live.is_some() {
+                            "当前生效的听写键"
+                        } else {
+                            "已保存的听写键"
+                        })
+                        .muted()
+                        .text_sm();
                         ui.heading(&key).text_size(25);
                         ui.text(&action);
+                        if differs {
+                            let saved_mode = match saved.1 {
+                                DictationMode::Hold => "按住",
+                                DictationMode::Toggle => "按次",
+                            };
+                            ui.text(format!(
+                                "已保存 {saved_mode} {}，尚未生效。",
+                                saved.0.canonical()
+                            ))
+                            .text_sm();
+                        }
                         ui.row().gap(8).items_center().children(|ui| {
                             if ui
                                 .button("更改听写键")
@@ -79,8 +103,8 @@ impl SettingsApp {
                         });
                     });
                 });
-                ui.heading("在文本框里试一试").text_size(17);
-                ui.text("启动 ld-windows.exe 后，打开记事本，在空白行用听写键说一句话，核对定稿。");
+                ui.heading(guide).text_size(17);
+                ui.text(tip);
                 ui.card().children(|ui| {
                     ui.column().w_fill().gap(10).children(|ui| {
                         for (label, help, page, icon) in [
@@ -116,7 +140,7 @@ impl SettingsApp {
         });
     }
 
-    pub(super) fn about_page(&self, ui: &mut Ui<'_>) {
+    pub(super) fn about_page(&mut self, ui: &mut Ui<'_>) {
         ui.scroll().fill().children(|ui|{
             ui.column().w_fill().p(24).gap(12).children(|ui| {
                 ui.heading("LocalDictation");
@@ -128,7 +152,17 @@ impl SettingsApp {
                 ui.heading("数据与备份").text_size(17);
                 ui.text("配置、个人词库与学习记录保存在本机。升级前请退出程序并备份整个数据目录。导出文件可能含个人内容。");
                 if let Some(parent)=self.settings_path.as_deref().and_then(Path::parent) {
-                    ui.text(format_args!("数据目录  {}",parent.display())).text_sm().muted();
+                    let dir = std::path::absolute(parent).unwrap_or_else(|_| parent.to_owned());
+                    ui.text(format_args!("数据目录  {}",dir.display())).text_sm().muted();
+                    #[cfg(windows)]
+                    if ui.button("打开数据目录").outline().clicked() {
+                        self.folder_error = self.settings_path.as_deref().and_then(|path| {
+                            ld_core::desktop_folder::open(path).err()
+                        });
+                    }
+                    if let Some(error) = self.folder_error {
+                        ui.text(error).text_sm();
+                    }
                 }
                 ui.heading("帮助与反馈").text_size(17);
                 ui.text(env!("CARGO_PKG_REPOSITORY")).mono();
@@ -189,6 +223,8 @@ mod tests {
             click("删除", &mut app);
             click("确认删除", &mut app);
             assert_eq!(app.db.dictionary_counts().unwrap().1, 0);
+            click("关于", &mut app);
+            assert_eq!(app.page, Page::About);
             click("本机服务", &mut app);
             assert_eq!(app.page, Page::Server);
             click("听写键", &mut app);

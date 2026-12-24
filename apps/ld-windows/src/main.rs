@@ -1238,23 +1238,8 @@ pub(crate) mod app {
                         }
                     }
                     UiEvent::DataFolder => {
-                        if let (Some(dir), Some(root)) = (
-                            settings_path
-                                .parent()
-                                .filter(|d| d.is_absolute() && d.is_dir()),
-                            std::env::var_os("SystemRoot")
-                                .map(PathBuf::from)
-                                .filter(|p| p.is_absolute()),
-                        ) {
-                            if std::process::Command::new(root.join("explorer.exe"))
-                                .arg(dir)
-                                .spawn()
-                                .is_err()
-                            {
-                                window.notify("无法打开数据目录", "请在设置的关于页查看位置。");
-                            }
-                        } else {
-                            window.notify("数据目录尚未创建", "首次保存设置后再试。");
+                        if let Err(message) = ld_core::desktop_folder::open(&settings_path) {
+                            window.notify("无法打开数据目录", message);
                         }
                     }
                     UiEvent::OpenSettings => {

@@ -14,6 +14,8 @@ pub mod config_migration;
 pub mod corpus_workbench;
 pub mod correction_protocol;
 pub mod debug_log;
+#[cfg(windows)]
+pub mod desktop_folder;
 pub mod desktop_status;
 pub mod edit_learning;
 pub mod edit_watch;
