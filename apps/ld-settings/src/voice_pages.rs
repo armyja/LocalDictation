@@ -5,7 +5,7 @@ use cpui::Ui;
 use ld_core::hotkey_binding::DictationBinding;
 use ld_core::voice_settings::{
     read_voice_settings, save_dictation_mode, save_indicator_opacity, save_number_style,
-    save_snippet_hotkey, save_toggle_silence, save_voice_template, update_server, DictationMode,
+    save_silence_duration, save_snippet_hotkey, save_voice_template, update_server, DictationMode,
     NumberStyle, VoiceSettings,
 };
 use ld_core::{save_boolean_setting, StoreError};
@@ -122,7 +122,7 @@ impl SettingsApp {
         self.voice.saved_until = None;
     }
 
-    fn render_voice_feedback(&mut self, ui: &mut Ui<'_>) {
+    pub(super) fn render_voice_feedback(&mut self, ui: &mut Ui<'_>) {
         if let Some(deadline) = self.voice.saved_until {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -136,16 +136,77 @@ impl SettingsApp {
         }
     }
 
-    pub(super) fn reload_voice(&mut self) {
-        if let Some(path) = self.settings_path.as_deref() {
-            match read_voice_settings(path) {
-                Ok(settings) => {
-                    self.voice.server_port_input = settings.server_port.to_string();
-                    self.voice.idle_input = settings.server_idle_seconds.to_string();
-                    self.voice.settings = settings;
-                }
-                Err(error) => self.voice.status = format!("读取设置失败：{error}"),
+    pub(super) fn voice_error(&self) -> &str {
+        &self.voice.status
+    }
+
+    // Sync fields which still match their old value. Preserve unsaved drafts.
+    pub(super) fn reload_voice(&mut self) -> bool {
+        let Some(path) = self.settings_path.as_deref() else {
+            return false;
+        };
+        let settings = match read_voice_settings(path) {
+            Ok(v) => v,
+            Err(error) => {
+                self.voice.status = format!("读取设置失败：{error}");
+                self.voice.saved_until = None;
+                return false;
             }
+        };
+        fn sync<T: PartialEq>(input: &mut T, old: T, new: T) {
+            if *input == old {
+                *input = new;
+            }
+        }
+        let old = &self.voice.settings;
+        let ms = |t: u32| (f64::from(t) / 1000.0).to_string();
+        let opacity = |x: f64| (x * 100.0).round() as u32;
+        let snippet = |s: Option<DictationBinding>| s.map(|v| v.canonical()).unwrap_or_default();
+        sync(
+            &mut self.voice.server_port_input,
+            old.server_port.to_string(),
+            settings.server_port.to_string(),
+        );
+        sync(
+            &mut self.voice.idle_input,
+            old.server_idle_seconds.to_string(),
+            settings.server_idle_seconds.to_string(),
+        );
+        sync(
+            &mut self.voice.silence_seconds,
+            ms(old.toggle_silence_ms),
+            ms(settings.toggle_silence_ms),
+        );
+        sync(
+            &mut self.voice.opacity_percent,
+            opacity(old.recording_indicator_opacity),
+            opacity(settings.recording_indicator_opacity),
+        );
+        sync(
+            &mut self.voice.snippet_binding_input,
+            snippet(old.snippet_hotkey),
+            snippet(settings.snippet_hotkey),
+        );
+        sync(
+            &mut self.general.binding_input,
+            old.hotkey.canonical(),
+            settings.hotkey.canonical(),
+        );
+        self.general.current = settings.hotkey.canonical();
+        self.voice.settings = settings;
+        true
+    }
+
+    fn save_idle(&mut self) {
+        let Ok(seconds) = self.voice.idle_input.trim().parse::<u64>() else {
+            self.voice.saved_until = None;
+            self.voice.status = "空闲卸载时间应为 1 到 86400 秒的整数。".into();
+            return;
+        };
+        if self.save_voice_option("空闲卸载时间已保存。", |path| {
+            ld_core::voice_settings::save_server_idle_seconds(path, seconds)
+        }) {
+            self.voice.idle_input = self.voice.settings.server_idle_seconds.to_string();
         }
     }
 
@@ -166,8 +227,7 @@ impl SettingsApp {
             Ok(()) => {
                 self.voice.status = success.into();
                 self.voice.saved_until = Some(Instant::now() + Duration::from_secs(3));
-                self.reload_voice();
-                true
+                self.reload_voice()
             }
             Err(error) => {
                 self.voice.status = format!("保存失败：{error}");
@@ -244,12 +304,9 @@ impl SettingsApp {
                                 .disabled(self.voice.detection.is_some())
                                 .clicked()
                             {
-                                self.save_hotkey();
-                                self.voice.status = self.general.status.clone();
-                                self.voice.saved_until = self
-                                    .voice
-                                    .status
-                                    .starts_with("听写键已保存")
+                                let saved=self.save_hotkey();
+                                self.voice.status=self.general.status.clone();
+                                self.voice.saved_until=saved
                                     .then(|| Instant::now() + Duration::from_secs(3));
                             }
                         });
@@ -314,34 +371,23 @@ impl SettingsApp {
                                     .w(180)
                                     .placeholder("0.8–10 秒，例如 3")
                                     .disabled(!toggle);
-                                if ui.button("保存时长").disabled(!toggle).clicked() {
-                                    match silence_milliseconds(&self.voice.silence_seconds) {
-                                        Some(ms) => {
-                                            self.save_voice_option(
-                                                "静音设置已保存。",
-                                                |path| save_toggle_silence(path, auto_stop, ms),
-                                            );
+                                let save=ui.button("保存时长").disabled(!toggle).clicked();
+                                let recommend=toggle && auto_stop && self.voice.settings.speech_stop
+                                    && ui.button("用推荐的 3 秒").clicked();
+                                if auto_stop != self.voice.settings.toggle_silence_auto_stop {
+                                    self.save_voice_option("静音设置已保存。", |path|
+                                        save_boolean_setting(path,"toggle_silence_auto_stop",auto_stop));
+                                }
+                                if recommend || save {
+                                    let ms=if recommend {Some(3000)} else {silence_milliseconds(&self.voice.silence_seconds)};
+                                    if let Some(ms)=ms {
+                                        if self.save_voice_option("静音时长已保存。",|path| save_silence_duration(path,ms)){
+                                            self.voice.silence_seconds=(f64::from(self.voice.settings.toggle_silence_ms)/1000.).to_string();
                                         }
-                                        None => {
-                                            self.voice.saved_until = None;
-                                            self.voice.status =
-                                                "请输入 0.8 到 10 秒之间的时长。".into();
-                                        }
+                                    } else {
+                                        self.voice.saved_until=None;
+                                        self.voice.status="请输入 0.8 到 10 秒之间的时长。".into();
                                     }
-                                } else if toggle && auto_stop && self.voice.settings.speech_stop
-                                    && ui.button("用推荐的 3 秒").clicked()
-                                {
-                                    if self.save_voice_option("静音时长已设为 3 秒。", |path| {
-                                        save_toggle_silence(path, true, 3000)
-                                    }) {
-                                        self.voice.silence_seconds = "3".into();
-                                    }
-                                } else if auto_stop != self.voice.settings.toggle_silence_auto_stop
-                                {
-                                    let ms = self.voice.settings.toggle_silence_ms;
-                                    self.save_voice_option("静音设置已保存。", |path| {
-                                        save_toggle_silence(path, auto_stop, ms)
-                                    });
                                 }
                             });
                         if toggle {
@@ -428,12 +474,9 @@ impl SettingsApp {
                                 if ui.button("保存端口").clicked() {
                                     match server_port(&self.voice.server_port_input) {
                                         Some(port) => {
-                                            self.save_voice_option(
-                                                "服务器端口已保存，空闲时生效。",
-                                                |path| {
-                                                    update_server(path, None, Some(port))
-                                                },
-                                            );
+                                            if self.save_voice_option("服务器端口已保存，空闲时生效。", |path| update_server(path,None,Some(port))) {
+                                        self.voice.server_port_input=self.voice.settings.server_port.to_string();
+                                    }
                                         }
                                         None => {
                                             self.voice.saved_until = None;
@@ -447,10 +490,7 @@ impl SettingsApp {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             ui.text_input(&mut self.voice.idle_input).w(110).placeholder("默认 300");
                             if ui.button("保存空闲秒数").clicked() {
-                                let seconds = self.voice.idle_input.trim().parse().unwrap_or(0);
-                                self.save_voice_option("空闲卸载时间已保存。", |path| {
-                                    ld_core::voice_settings::save_server_idle_seconds(path, seconds)
-                                });
+                                self.save_idle();
                             }
                         });
                         ui.text("服务器仅监听本机。连接地址为 ws://127.0.0.1:<端口>/v1/realtime，不在局域网开放。跨机请在客户端启用 SSH 本地转发，见 docs/rust-asr-tunnel.md。")
@@ -467,7 +507,6 @@ impl SettingsApp {
                             .text_sm();
                     });
                 });
-                self.render_voice_feedback(ui);
             });
         });
     }
@@ -538,7 +577,6 @@ impl SettingsApp {
                         });
                     });
                 });
-                self.render_voice_feedback(ui);
                 ui.row()
                     .w_fill()
                     .gap(8)
@@ -791,4 +829,39 @@ mod detect {
             Ok(None)
         }
     }
+}
+
+#[test]
+fn unrelated_save_preserves_drafts_and_invalid_idle_is_not_written() {
+    let root = std::env::temp_dir().join(format!(
+        "ld-drafts-{}",
+        ld_core::utterance_store::next_uuid_hex()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("settings.toml");
+    let mut app = SettingsApp::open_with_settings(root.join("db.sqlite3"), &path);
+    app.voice.server_port_input = "8822".into();
+    app.voice.idle_input = "400".into();
+    app.voice.silence_seconds = "2.3".into();
+    app.voice.snippet_binding_input = "F4".into();
+    app.general.binding_input = "F10".into();
+    save_indicator_opacity(&path, 0.5).unwrap();
+    assert!(app.save_voice_option("ok", |p| save_boolean_setting(p, "speech_stop", true)));
+    assert_eq!(app.voice.opacity_percent, 50);
+    assert_eq!(app.voice.server_port_input, "8822");
+    assert_eq!(app.voice.idle_input, "400");
+    assert_eq!(app.voice.silence_seconds, "2.3");
+    assert_eq!(app.voice.snippet_binding_input, "F4");
+    assert_eq!(app.general.binding_input, "F10");
+    app.save_idle();
+    let original = std::fs::read(&path).unwrap();
+    for invalid in ["abc", "", "0", "86401"] {
+        app.voice.idle_input = invalid.into();
+        app.save_idle();
+        assert!(app.voice.saved_until.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    assert_eq!(read_voice_settings(&path).unwrap().server_idle_seconds, 400);
+    assert_eq!(app.voice.server_port_input, "8822");
+    std::fs::remove_dir_all(root).unwrap();
 }

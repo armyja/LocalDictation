@@ -1119,6 +1119,30 @@ impl LexiconDb {
         Ok(rows)
     }
 
+    /// Import preview only needs counts, both from the same read transaction.
+    pub fn dictionary_counts(&self) -> Result<(usize, usize), StoreError> {
+        if !self.path.try_exists()? {
+            return Ok((0, 0));
+        }
+        let mut conn = self.connect(false)?;
+        let db = conn.transaction()?;
+        let rules = if has_table(&db, "corrections")? {
+            db.query_row("SELECT COUNT(*) FROM corrections", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+        } else {
+            0
+        };
+        let terms = if has_table(&db, "personal_entries")? {
+            db.query_row("SELECT COUNT(*) FROM personal_entries", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+        } else {
+            0
+        };
+        Ok((rules as usize, terms as usize))
+    }
+
     /// `list_entries` (frequency DESC, last_used_at DESC, term).
     pub fn list_entries(&self) -> Result<Vec<EntryRow>, StoreError> {
         if !self.exists() {
@@ -2374,14 +2398,13 @@ fn first_non_empty<'a>(first: &'a str, second: &'a str) -> &'a str {
 }
 
 fn has_table(database: &Connection, name: &str) -> Result<bool, StoreError> {
-    let found: Option<i64> = database
-        .query_row(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?",
-            params![name],
-            |row| row.get(0),
-        )
-        .ok();
-    Ok(found.is_some())
+    // A missing table is normal in an older database. I/O, lock and schema
+    // errors must propagate, otherwise callers can display or export an empty dictionary.
+    Ok(database.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+        params![name],
+        |row| row.get(0),
+    )?)
 }
 
 /// Count distinct utterances, grouping only complete, identical readings.
@@ -2678,6 +2701,18 @@ mod tests {
         drop(writer);
         let _ = std::fs::remove_file(dir);
     }
+    #[test]
+    fn unreadable_schema_is_not_a_missing_dictionary() {
+        let path = std::env::temp_dir().join(crate::utterance_store::next_uuid_hex());
+        let db = LexiconDb::new(&path);
+        assert_eq!(db.dictionary_counts().unwrap(), (0, 0));
+        std::fs::write(&path, b"not a sqlite database").unwrap();
+        assert!(db.dictionary_counts().is_err());
+        assert!(db.list_entries().is_err());
+        assert!(db.load_corrections().is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn schema_creation_and_version() {
         let (db, path) = temp_db("schema");

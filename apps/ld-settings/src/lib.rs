@@ -21,6 +21,9 @@ use std::path::{Path, PathBuf};
 pub mod correction;
 mod literal_rules_editor;
 mod multiline;
+#[cfg(test)]
+mod view_benchmark;
+mod vocabulary;
 mod voice_pages;
 
 use cpui::{App, FileDialog, Ui};
@@ -102,6 +105,7 @@ pub struct GeneralState {
 /// The settings application: one window, sidebar navigation, lexicon page.
 pub struct SettingsApp {
     pub db: LexiconDb,
+    view: vocabulary::ViewCache,
     pub page: Page,
     pub lexicon: LexiconState,
     pub preview: PreviewState,
@@ -138,6 +142,7 @@ impl SettingsApp {
         let settings_path = settings_path.into();
         let mut app = Self {
             db,
+            view: Default::default(),
             page: Page::Lexicon,
             lexicon: LexiconState::default(),
             preview: PreviewState::default(),
@@ -245,11 +250,11 @@ impl SettingsApp {
 
     /// Validate and persist the binding input; on success the file is updated
     /// in canonical form and the displayed binding refreshes.
-    pub fn save_hotkey(&mut self) {
+    pub fn save_hotkey(&mut self) -> bool {
         let raw = self.general.binding_input.trim().to_string();
         let Some(path) = self.settings_path.clone() else {
             self.general.status = "没有设置文件路径，无法保存听写键。".to_string();
-            return;
+            return false;
         };
         match ld_core::save_hotkey_setting(&path, &raw) {
             Ok(()) => {
@@ -257,50 +262,21 @@ impl SettingsApp {
                     "INFO",
                     &format!("settings save hotkey ok path={}", path.display()),
                 );
-                self.general.status = match ld_core::read_hotkey_binding(&path) {
-                    Ok(binding) => format!("听写键已保存：{}", binding.canonical()),
-                    Err(error) => format!("保存后读取失败：{error}"),
-                };
-                self.refresh_general();
-                self.reload_voice();
+                if !self.reload_voice() {
+                    self.general.status = self.voice_error().to_owned();
+                    return false;
+                }
+                self.general.binding_input = self.general.current.clone();
+                self.general.status = format!("听写键已保存：{}", self.general.current);
+                true
             }
             Err(error) => {
                 self.debug_log
                     .log("ERROR", &format!("settings save hotkey failed: {error}"));
                 self.general.status = format!("{error}");
+                false
             }
         }
-    }
-
-    /// Reload the entry list and re-apply the search filter.
-    pub fn refresh(&mut self) {
-        self.lexicon.entries = self
-            .db
-            .list_entries()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|entry| self.matches_query(entry))
-            .collect();
-        if let Some(term) = &self.lexicon.saved_group {
-            if let Some(index) = self.lexicon.entries.iter().position(|e| &e.term == term) {
-                self.lexicon.entries[..=index].rotate_right(1);
-            }
-        }
-        // The window is clamped after every mutation because refresh is the
-        // single place all list changes funnel through.
-        self.clamp_lexicon_page();
-    }
-
-    fn matches_query(&self, entry: &EntryRow) -> bool {
-        let query = self.lexicon.query.trim().to_lowercase();
-        if query.is_empty() {
-            return true;
-        }
-        entry.term.to_lowercase().contains(&query)
-            || entry
-                .aliases
-                .iter()
-                .any(|alias| alias.to_lowercase().contains(&query))
     }
 
     /// Add one term (no aliases) through `add_hotword`.
@@ -613,10 +589,7 @@ impl SettingsApp {
     }
 
     pub fn current_counts(&self) -> Result<(usize, usize), StoreError> {
-        Ok((
-            self.db.load_corrections()?.len(),
-            self.db.list_entries()?.len(),
-        ))
+        self.db.dictionary_counts()
     }
 
     /// `export_bundle` -> JSON file (pretty-printed; any valid JSON parses
@@ -660,13 +633,14 @@ impl SettingsApp {
             context_evidence: section_len(&bundle, "context_evidence"),
             candidate_suppression: section_len(&bundle, "candidate_suppression"),
         };
+        let counts = self.import_counts()?;
         self.transfer.import_status = format!(
             "待确认导入 {}：纠正 {} 条、词条 {} 个（当前 {} 条、{} 个；默认合并，不静默覆盖）。",
             path.display(),
             summary.corrections,
             summary.personal_entries,
-            self.current_counts()?.0,
-            self.current_counts()?.1,
+            counts.0,
+            counts.1,
         );
         self.transfer.pending = Some(PendingImport {
             path: path.to_path_buf(),
@@ -729,15 +703,20 @@ impl App for SettingsApp {
                 self.voice_page_changed();
             }
             self.poll_binding_detection(ui);
-            match self.page {
-                Page::Lexicon => self.lexicon_page(ui),
-                Page::LiteralRules => self.literal_rules_page(ui),
-                Page::Transfer => self.transfer_page(ui),
-                Page::General => self.general_page(ui),
-                Page::DictationKeys => self.dictation_keys_page(ui),
-                Page::VoiceTemplates => self.voice_templates_page(ui),
-                Page::About => self.about_page(ui),
-            };
+            ui.column().fill().children(|ui| {
+                if matches!(self.page, Page::DictationKeys | Page::VoiceTemplates) {
+                    self.render_voice_feedback(ui);
+                }
+                match self.page {
+                    Page::Lexicon => self.lexicon_page(ui),
+                    Page::LiteralRules => self.literal_rules_page(ui),
+                    Page::Transfer => self.transfer_page(ui),
+                    Page::General => self.general_page(ui),
+                    Page::DictationKeys => self.dictation_keys_page(ui),
+                    Page::VoiceTemplates => self.voice_templates_page(ui),
+                    Page::About => self.about_page(ui),
+                };
+            });
         });
     }
 }
@@ -771,8 +750,7 @@ impl SettingsApp {
         };
         let abbreviation = self.lexicon.edit_abbreviation;
         let existing: Vec<String> = self
-            .lexicon
-            .entries
+            .all_entries()
             .iter()
             .filter(|entry| entry.term != term)
             .map(|entry| entry.term.clone())
@@ -815,6 +793,7 @@ impl SettingsApp {
             return;
         }
 
+        self.check_vocabulary(ui);
         let mut query = self.lexicon.query.clone();
         let mut new_term = self.lexicon.new_term.clone();
         let mut learning_enabled = self.lexicon.learning_enabled;
@@ -871,8 +850,9 @@ impl SettingsApp {
                 self.lexicon.query = query;
                 self.lexicon.saved_group = None;
                 self.lexicon.page = 0;
-                self.refresh();
+                self.filter_rows();
             }
+            if let Some(error) = &self.view.error { ui.text(error).text_sm(); }
             let total = self.lexicon.entries.len();
             let (start, end) = self.lexicon_window();
             let mut page_changed = false;
@@ -973,7 +953,6 @@ impl SettingsApp {
                 }
             }
         }
-        self.refresh();
     }
 
     fn lexicon_preview(&mut self, ui: &mut Ui<'_>) {
@@ -1006,6 +985,7 @@ impl SettingsApp {
     }
 
     fn lexicon_editor(&mut self, ui: &mut Ui<'_>) {
+        let mut valid = false;
         let term = self
             .lexicon
             .editing
@@ -1049,6 +1029,7 @@ impl SettingsApp {
                         );
                     }
                     let issues = self.edit_card_issues();
+                    valid = issues.is_empty();
                     for issue in issues
                         .term
                         .iter()
@@ -1060,7 +1041,6 @@ impl SettingsApp {
                     }
                 });
             });
-            let valid = self.edit_card_issues().is_empty();
             ui.row().w_fill().gap(8).children(|ui| {
                 save = ui.button("保存编辑").disabled(!valid).clicked();
                 cancel = ui.button("取消并返回词库").clicked();
@@ -1090,7 +1070,7 @@ impl SettingsApp {
         let export_status = self.transfer.export_status.clone();
         let import_status = self.transfer.import_status.clone();
         let migration_status = self.transfer.migration_status.clone();
-        let current = self.current_counts().unwrap_or((0, 0));
+        let current = pending_summary.as_ref().map(|_| self.import_counts());
 
         ui.column().p(16).gap(10).children(|ui| {
             ui.heading("导入/导出");
@@ -1141,12 +1121,13 @@ impl SettingsApp {
                             summary.context_evidence,
                             summary.candidate_suppression,
                         ));
-                        ui.text(format_args!(
-                            "当前词库：纠正 {} 条、词条 {} 个。",
-                            current.0, current.1
-                        ));
+                        match &current {
+                            Some(Ok((rules, words)))=> {ui.text(format_args!("当前词库：纠正 {rules} 条、词条 {words} 个。"));}
+                            Some(Err(e))=> {ui.text(format_args!("无法读取当前词库：{e}"));}
+                            None => {}
+                        }
                         ui.checkbox(&mut replace_flag, "替换现有词库（先清空再导入）");
-                        if ui.button("确认导入").clicked() {
+                        if ui.button("确认导入").disabled(!matches!(current, Some(Ok(_)))).clicked() {
                             confirm_clicked = true;
                         }
                         if ui.button("取消").clicked() {
@@ -1207,7 +1188,9 @@ impl SettingsApp {
         } {
             match event {
                 DialogEvent::Chosen(path) => {
-                    let _ = self.begin_import(&path);
+                    if let Err(error) = self.begin_import(&path) {
+                        self.transfer.import_status = format!("导入失败：{error}");
+                    }
                 }
                 DialogEvent::Unavailable => {
                     self.transfer.import_status = "系统文件对话框不可用。".to_string();
@@ -1215,7 +1198,9 @@ impl SettingsApp {
             }
         }
         if confirm_clicked {
-            let _ = self.confirm_import();
+            if let Err(error) = self.confirm_import() {
+                self.transfer.import_status = format!("导入失败：{error}");
+            }
         }
         if cancel_clicked {
             self.cancel_import();

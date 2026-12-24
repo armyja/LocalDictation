@@ -74,7 +74,7 @@ impl Default for VoiceSettings {
             snippet_hotkey: None,
             mode: DictationMode::Hold,
             toggle_silence_auto_stop: false,
-            toggle_silence_ms: 1200,
+            toggle_silence_ms: 3000,
             speech_stop: false,
             word_shortcuts: false,
             long_dictation: false,
@@ -445,6 +445,14 @@ pub fn save_number_style(path: &Path, style: NumberStyle) -> Result<(), StoreErr
     update(path, |document| document.set("number_style", json!(style)))
 }
 
+/// A duration edit must not replay a stale auto-stop checkbox from another window.
+pub fn save_silence_duration(path: &Path, milliseconds: u32) -> Result<(), StoreError> {
+    validate_silence_ms(milliseconds)?;
+    update(path, |document| {
+        document.set("toggle_silence_ms", json!(milliseconds))
+    })
+}
+
 pub fn save_toggle_silence(
     path: &Path,
     enabled: bool,
@@ -622,6 +630,24 @@ mod tests {
         std::fs::write(&path, "number_style = 'roman'\n").unwrap();
         assert!(read_voice_settings(&path).is_err());
         assert!(crate::read_runtime_settings(&path).is_err());
+    }
+
+    #[test]
+    fn silence_defaults_and_independent_edits_preserve_legacy_values() {
+        let scratch = Scratch::new();
+        for name in ["settings.toml", "settings.json"] {
+            let p = scratch.0.join(name);
+            let cfg = read_voice_settings(&p).unwrap();
+            assert_eq!(cfg.toggle_silence_ms, 3000);
+            assert!(!cfg.toggle_silence_auto_stop && cfg.mode == DictationMode::Hold);
+            save_toggle_silence(&p, false, 1200).unwrap();
+            crate::save_boolean_setting(&p, "toggle_silence_auto_stop", true).unwrap();
+            assert_eq!(read_voice_settings(&p).unwrap().toggle_silence_ms, 1200);
+            save_silence_duration(&p, 2500).unwrap();
+            let updated = read_voice_settings(&p).unwrap();
+            assert!(updated.toggle_silence_auto_stop);
+            assert_eq!(updated.toggle_silence_ms, 2500);
+        }
     }
 
     #[test]
