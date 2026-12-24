@@ -40,7 +40,7 @@ pub struct CorrectionApp {
     anchor: Option<[i32; 4]>,
     retries: u8,
     timeout: Option<Duration>,
-    first_draw: Option<Instant>,
+    counting_since: Option<Instant>,
     incoming: Receiver<String>,
     outgoing: Sender<String>,
 }
@@ -49,8 +49,15 @@ impl CorrectionApp {
     /// gate39: candidate selection is its own method so the binding is
     /// testable without the immediate-mode UI.
     pub fn select_candidate(&mut self, candidate: &str) {
-        self.timeout = None;
-        self.right = candidate.to_string();
+        if self.is_alternative(candidate) {
+            self.timeout = None;
+            self.right = candidate.to_string();
+        }
+    }
+
+    fn is_alternative(&self, word: &str) -> bool {
+        let trimmed = word.trim();
+        !trimmed.is_empty() && trimmed != self.wrong.trim()
     }
 
     pub fn new(
@@ -75,19 +82,26 @@ impl CorrectionApp {
             retries: 3,
             timeout: (init.auto_dismiss_ms > 0)
                 .then(|| Duration::from_millis(init.auto_dismiss_ms.min(600_000) as u64)),
-            first_draw: None,
+            counting_since: None,
             incoming,
             outgoing,
         }
     }
 
-    fn remaining(&mut self, now: Instant, interacted: bool) -> Option<Duration> {
+    // Count only time outside the bar. Editing or selecting a suggestion
+    // disables automatic dismissal for the rest of this correction.
+    fn remaining(&mut self, now: Instant, interacted: bool, hovering: bool) -> Option<Duration> {
         if interacted {
             self.timeout = None;
         }
-        let timeout = self.timeout?;
-        let start = *self.first_draw.get_or_insert(now);
-        Some(timeout.saturating_sub(now.saturating_duration_since(start)))
+        let left = self.timeout.as_mut()?;
+        if let Some(start) = self.counting_since.take() {
+            *left = left.saturating_sub(now.saturating_duration_since(start));
+        }
+        if !hovering {
+            self.counting_since = Some(now);
+        }
+        Some(*left)
     }
 
     fn send(&self, action: &str, remember: bool) {
@@ -137,6 +151,7 @@ impl App for CorrectionApp {
             }
         }
         let input = ui.input();
+        let hovering = input.pointer.is_some() && !input.touch;
         let active = input.pressed
             || input.down
             || !input.keys.is_empty()
@@ -146,14 +161,17 @@ impl App for CorrectionApp {
             ui.quit();
             return;
         }
-        if let Some(left) = self.remaining(Instant::now(), active) {
+        if let Some(left) = self.remaining(Instant::now(), active, hovering) {
             // Closing an untouched offer is deliberately silent. The explicit
             // Cancel button has different learning semantics in the resident.
-            if left.is_zero() {
+            if !hovering && left.is_zero() {
                 ui.quit();
                 return;
             }
-            ui.request_repaint_after(left);
+            // cpui can coalesce movement over empty space and skip a
+            // redraw on leave. Sample only while auto-dismiss is armed.
+            let poll = Duration::from_millis(200);
+            ui.request_repaint_after(if hovering { poll } else { left.min(poll) });
         }
         ui.scroll().fill().children(|ui| {
             ui.column().w_fill().p(12).gap(8).children(|ui| {
@@ -183,7 +201,9 @@ impl App for CorrectionApp {
                 });
                 let mut chosen = None;
                 ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
-                    for word in &self.candidates {
+                    // The original can be edited and the resident may send
+                    // replacement lists. Compare against the current text.
+                    for word in self.candidates.iter().filter(|w| self.is_alternative(w)) {
                         let button = ui.button(word);
                         let button = if self.personal.contains(word) {
                             button.icon(cpui::IconName::Star)
@@ -201,16 +221,15 @@ impl App for CorrectionApp {
                 if !self.status.is_empty() {
                     ui.text(&self.status).text_sm();
                 }
-                let invalid = self.right.trim().is_empty()
-                    || self.wrong.trim().is_empty()
-                    || self.right == self.wrong;
+                let invalid = self.wrong.trim().is_empty() || !self.is_alternative(&self.right);
                 ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
-                    if ui
-                        .button("应用并记住")
-                        .primary()
-                        .disabled(invalid)
-                        .clicked()
-                    {
+                    let apply = ui.button("应用并记住");
+                    let apply = if invalid {
+                        apply.outline()
+                    } else {
+                        apply.primary()
+                    };
+                    if apply.disabled(invalid).clicked() {
                         self.send("apply", true);
                     }
                     if ui.button("仅应用").disabled(invalid).clicked() {
@@ -223,9 +242,13 @@ impl App for CorrectionApp {
                         self.send("cancel", false);
                     }
                 });
-                ui.text("记住读法和附近的搭配，供以后推荐候选。")
-                    .text_sm()
-                    .muted();
+                ui.text(if invalid {
+                    "选择候选或输入与原词不同的正确词。"
+                } else {
+                    "记住读法和附近的搭配，供以后推荐候选。"
+                })
+                .text_sm()
+                .muted();
             });
         });
     }
@@ -246,7 +269,12 @@ pub fn run_correction(
 fn correction_options() -> cpui::Options {
     // Opening a suggestion must leave the current typing target active.
     // Only clicking into the editor explicitly takes keyboard focus.
+    let theme = |mut theme: cpui::Theme| {
+        theme.disabled_opacity = 0.72;
+        theme.with_accent(cpui::Color::hex(0x116b62))
+    };
     cpui::Options::new("纠正上一句")
+        .themes(theme(cpui::Theme::light()), theme(cpui::Theme::dark()))
         .size(500, 255)
         .min_size(370, 190)
         .focused(false)
@@ -282,20 +310,25 @@ mod tests {
         let (outgoing_tx, _outgoing) = mpsc::channel();
         let mut app = CorrectionApp::new(&init, incoming, outgoing_tx);
         let now = Instant::now();
-        assert_eq!(app.remaining(now, false), Some(Duration::from_millis(4500)));
         assert_eq!(
-            app.remaining(now + Duration::from_secs(5), false),
+            app.remaining(now, false, false),
+            Some(Duration::from_millis(4500))
+        );
+        assert_eq!(
+            app.remaining(now + Duration::from_secs(5), false, false),
             Some(Duration::ZERO)
         );
         assert!(_outgoing.try_recv().is_err());
         app.select_candidate("礼拜二");
-        assert!(app.remaining(now + Duration::from_secs(8), false).is_none());
+        assert!(app
+            .remaining(now + Duration::from_secs(8), false, false)
+            .is_none());
         let (_tx, rx) = mpsc::channel();
         let (tx, _rx) = mpsc::channel();
         let mut typing = CorrectionApp::new(&init, rx, tx);
-        assert!(typing.remaining(now, true).is_none());
+        assert!(typing.remaining(now, true, false).is_none());
         assert!(typing
-            .remaining(now + Duration::from_secs(5), false)
+            .remaining(now + Duration::from_secs(5), false, false)
             .is_none());
         assert_eq!(app.right, "礼拜二");
     }
@@ -304,6 +337,88 @@ mod tests {
 
     use super::*;
     use ld_core::correction_protocol::CorrectionInit;
+
+    fn sample_offer() -> CorrectionInit {
+        CorrectionInit {
+            wrong: "瑞迪斯".into(),
+            right: String::new(),
+            candidates: vec!["Redis".into(), "瑞迪斯".into()],
+            personal_terms: vec![],
+            notice: String::new(),
+            replace_mode: "native".into(),
+            title_prefix: String::new(),
+            hide_expand: true,
+            auto_dismiss_ms: 4500,
+            rect: None,
+            has_rect: false,
+        }
+    }
+
+    #[test]
+    fn hover_pauses_and_leave_resumes_only_the_unused_time() {
+        let init = sample_offer();
+        let (_tx, rx) = mpsc::channel();
+        let (send, output) = mpsc::channel();
+        let mut app = CorrectionApp::new(&init, rx, send);
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        for (tick, hover, left) in [
+            (0, false, 4500),
+            (1500, true, 3000),
+            (7000, true, 3000),
+            (8000, false, 3000),
+            (8500, true, 2500),
+            (12000, false, 2500),
+            (14499, false, 1),
+            (14500, false, 0),
+        ] {
+            assert_eq!(
+                app.remaining(start + ms(tick), false, hover),
+                Some(ms(left))
+            );
+        }
+        assert!(output.try_recv().is_err());
+        app.select_candidate(" 瑞迪斯 ");
+        assert!(app.right.is_empty() && app.timeout.is_some());
+        app.wrong = "Redis".into();
+        assert!(!app.is_alternative("Redis"));
+        assert!(app.is_alternative("瑞迪斯"));
+        assert!(!app.is_alternative(" "));
+    }
+
+    #[test]
+    fn pointer_in_the_rendered_bar_holds_it_until_leave_without_a_click() {
+        let mut offer = sample_offer();
+        offer.auto_dismiss_ms = 100;
+        let (_tx, rx) = mpsc::channel();
+        let (send, output) = mpsc::channel();
+        let mut app = CorrectionApp::new(&offer, rx, send);
+        let mut screen = cpui::Offscreen::new(500., 255., 1.).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.input.pointer = Some((54., 98.));
+        ctx.frame(&mut screen, &mut app);
+        std::thread::sleep(Duration::from_millis(150));
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.counting_since.is_none());
+        assert_eq!(app.timeout, Some(Duration::from_millis(100)));
+        assert!(ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("Redis")));
+        assert!(!ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("瑞迪斯")));
+        ctx.input.pointer = None;
+        ctx.frame(&mut screen, &mut app);
+        assert!(app.counting_since.is_some());
+        std::thread::sleep(Duration::from_millis(150));
+        ctx.frame(&mut screen, &mut app);
+        assert_eq!(app.timeout, Some(Duration::ZERO));
+        assert!(output.try_recv().is_err());
+    }
 
     /// Headless smoke: the bar declares two frames and processes one reply
     /// line (which closes it) without panicking.
