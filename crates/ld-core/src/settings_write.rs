@@ -31,6 +31,7 @@ pub const BOOLEAN_SETTING_KEYS: &[&str] = &[
     "recording_indicator",
     "learning_enabled",
     "correction_shortcut",
+    "word_shortcuts",
     "live_output",
     "polish_enabled",
 ];

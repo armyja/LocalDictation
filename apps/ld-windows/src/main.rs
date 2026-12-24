@@ -29,6 +29,7 @@ pub(crate) mod app {
     mod polish;
     #[cfg(test)]
     mod stream_probe;
+    pub mod words;
 
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
@@ -73,6 +74,8 @@ pub(crate) mod app {
         OpenSettings,
         CorrectionReady(Box<PendingCorrection>),
         CorrectLast,
+        WordKey(words::Action),
+        WordResult(Result<words::Receipt, &'static str>),
         SettingsLaunchFinished(Result<(), String>),
         ExplorerRestart,
         Worker(WorkerEvent),
@@ -266,6 +269,7 @@ pub(crate) mod app {
             input_rate: u32,
             channels: usize,
             context: String,
+            temporary: Vec<String>,
             process_name: String,
             template: bool,
             silence_ms: Option<u32>,
@@ -937,6 +941,8 @@ pub(crate) mod app {
         let mut settings_launcher: Option<mpsc::SyncSender<()>> = None;
         let mut settings_launch_gate = SettingsLaunchGate::default();
         let templates = crate::template_job::TemplateLane::default();
+        let mut words = words::Words::default();
+        window.word_keys(words::enabled(&settings_path));
         let mut silence_finish = None;
         let mut quit = false;
         let mut loop_error = None;
@@ -979,6 +985,15 @@ pub(crate) mod app {
                     finish_watch.acknowledge(reply);
                 }
                 match event {
+                    UiEvent::WordKey(action) => {
+                        if session.is_none() {
+                            words.start(action, settings_path.clone(), ui_sender.clone());
+                        }
+                    }
+                    UiEvent::WordResult(result) => {
+                        let message = words.complete(result, Instant::now());
+                        window.notify("选词", message);
+                    }
                     UiEvent::CorrectionReady(pending) => {
                         if session.is_none() && pending.still_current(correction_session) {
                             if window.correction_key(true) {
@@ -1061,6 +1076,11 @@ pub(crate) mod app {
                         // session with a hook restart.
                         if session.is_none() && last_poll.elapsed() >= SETTINGS_POLL {
                             last_poll = Instant::now();
+                            let keys = words::enabled(&settings_path);
+                            window.word_keys(keys);
+                            if !keys {
+                                words.active("", Instant::now());
+                            }
                             reload_voice_settings_if_changed(
                                 &settings_path,
                                 &mut settings_reload,
@@ -1625,6 +1645,7 @@ pub(crate) mod app {
                                 audio: packets,
                                 input_rate: format.sample_rate,
                                 channels: format.channels,
+                                temporary: words.active(&process_name, Instant::now()),
                                 context: if !template
                                     && ld_core::settings_write::read_boolean_setting(
                                         &settings_path,
@@ -3163,6 +3184,7 @@ pub(crate) mod app {
                     input_rate: 16000,
                     channels: 1,
                     context: String::new(),
+                    temporary: vec![],
                     process_name: String::new(),
                     template: false,
                     silence_ms: None,
@@ -3371,6 +3393,7 @@ pub(crate) mod app {
                         input_rate,
                         channels,
                         context,
+                        temporary,
                         process_name,
                         template,
                         silence_ms,
@@ -3402,7 +3425,19 @@ pub(crate) mod app {
                             let hotwords = if template {
                                 Vec::new()
                             } else {
-                                profile.session_terms_for_app(&context, &process_name)
+                                let mut terms =
+                                    profile.session_terms_for_app(&context, &process_name);
+                                if !temporary.is_empty()
+                                    && words::enabled(settings_path)
+                                    && !profile
+                                        .db()
+                                        .is_app_history_disabled(&process_name)
+                                        .unwrap_or(true)
+                                {
+                                    terms.retain(|s| !temporary.contains(s));
+                                    terms.splice(0..0, temporary);
+                                }
+                                terms
                             };
                             let mut stream = engine.open(&hotwords);
                             let stock_desktop = !template
@@ -4583,6 +4618,7 @@ hotword_score = 2.25
                         input_rate: 16_000,
                         channels: 1,
                         context: context.clone(),
+                        temporary: vec![],
                         process_name: process_name.clone(),
                         template: false,
                         silence_ms: None,

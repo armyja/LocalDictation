@@ -72,6 +72,7 @@ fn cancel_during_first_packet(worker: &Worker, pcm: &[i16]) {
             input_rate: RATE as u32,
             channels: 1,
             context: String::new(),
+            temporary: vec![],
             process_name: String::new(),
             template: false,
             silence_ms: None,

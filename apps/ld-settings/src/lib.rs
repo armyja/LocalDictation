@@ -57,6 +57,7 @@ pub struct LexiconState {
     /// Persisted personal-learning choice, which defaults to off.
     pub learning_enabled: bool,
     correction_shortcut: bool,
+    word_shortcuts: bool,
     pub learning_status: String,
     reveal_saved: bool,
     saved_group: Option<String>,
@@ -155,6 +156,9 @@ impl SettingsApp {
             false,
         )
         .unwrap_or(false);
+        app.lexicon.word_shortcuts =
+            ld_core::settings_write::read_boolean_setting(&settings_path, "word_shortcuts", false)
+                .unwrap_or(false);
         // Load the saved learning choice.
         match ld_core::read_learning_enabled(&settings_path) {
             Ok(value) => app.lexicon.learning_enabled = value,
@@ -799,6 +803,7 @@ impl SettingsApp {
         let mut query = self.lexicon.query.clone();
         let mut new_term = self.lexicon.new_term.clone();
         let mut learning_enabled = self.lexicon.learning_enabled;
+        let mut word_keys = self.lexicon.word_shortcuts;
         let mut shortcut = self.lexicon.correction_shortcut;
         let mut add = false;
         let mut edit = None;
@@ -810,6 +815,10 @@ impl SettingsApp {
                 "让听写更容易识别姓名、专有词和缩写。要改写已经识别出来的文字，请用「文本替换」。",
             )
             .text_sm();
+            ui.checkbox(&mut word_keys, "选中短词后用 Ctrl+Alt+F7 加入个人词库");
+            if word_keys {
+                ui.text("Ctrl+Alt+F6 仅本次应用使用，切换听写应用或 30 分钟后失效。Ctrl+Alt+F5 忘记快捷添加的词。").text_sm();
+            }
             ui.checkbox(&mut learning_enabled, "启用个人学习（静默）");
             if learning_enabled {
                 ui.text(
@@ -919,6 +928,14 @@ impl SettingsApp {
         }
         if learning_enabled != self.lexicon.learning_enabled {
             self.set_learning_enabled(learning_enabled);
+        }
+        if word_keys != self.lexicon.word_shortcuts {
+            if let Some(path) = &self.settings_path {
+                match ld_core::save_boolean_setting(path, "word_shortcuts", word_keys) {
+                    Ok(()) => self.lexicon.word_shortcuts = word_keys,
+                    Err(e) => self.lexicon.learning_status = format!("选词快捷键保存失败：{e}"),
+                }
+            }
         }
         if shortcut != self.lexicon.correction_shortcut {
             if let Some(path) = &self.settings_path {

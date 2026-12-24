@@ -98,6 +98,25 @@ pub fn replace_span_via_control(
     Ok(())
 }
 
+pub fn selected_word(control: isize, pid: u32) -> Option<String> {
+    let class = win32::window_class(control).ok()?;
+    if !ld_core::text_target::is_native_edit_class(&class) {
+        return crate::uia_metadata::selected_short_word(pid);
+    }
+    if win32::window_style(control) & ES_PASSWORD != 0 {
+        return None;
+    }
+    let (start, end) = win32::get_selection(control).ok()?;
+    if !(2..=64).contains(&end.checked_sub(start)?) {
+        return None;
+    }
+    let (text, a, b) = snapshot_bounded(control).ok()?;
+    if (a, b) != (start, end) {
+        return None;
+    }
+    String::from_utf16(text.get(a..b)?).ok()
+}
+
 pub fn read_document(control: isize) -> Result<Vec<u16>, String> {
     let class = win32::window_class(control)?;
     with_readable_edit_snapshot(&class, win32::window_style(control), || {

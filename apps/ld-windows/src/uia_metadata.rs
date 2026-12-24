@@ -1438,3 +1438,33 @@ pub fn observe_focused() -> Option<UiaObservation> {
         value_readable,
     })
 }
+
+/// Read a single explicit selection, never the clipboard or the document.
+pub fn selected_short_word(pid: u32) -> Option<String> {
+    let automation = automation().ok()?;
+    unsafe {
+        let focused = automation.GetFocusedElement().ok()?;
+        if focused.CurrentProcessId().ok()? as u32 != pid
+            || focused.CurrentIsPassword().ok()?.as_bool()
+        {
+            return None;
+        }
+        let pattern = focused
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .ok()?;
+        let ranges = pattern.GetSelection().ok()?;
+        if ranges.Length().ok()? != 1 {
+            return None;
+        }
+        let word = ranges.GetElement(0).ok()?.GetText(65).ok()?;
+        if word.len() > 64
+            || !automation
+                .CompareElements(&focused, &automation.GetFocusedElement().ok()?)
+                .ok()?
+                .as_bool()
+        {
+            return None;
+        }
+        String::from_utf16(&word).ok()
+    }
+}

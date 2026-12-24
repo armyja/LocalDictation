@@ -300,6 +300,7 @@ fn replay_with_startup(
             input_rate: RATE as u32,
             channels: 1,
             context: String::new(),
+            temporary: vec![],
             process_name: String::new(),
             template: false,
             silence_ms: None,

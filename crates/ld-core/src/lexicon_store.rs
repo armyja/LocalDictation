@@ -331,6 +331,32 @@ impl LexiconDb {
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
+    /// Only standalone words created by this shortcut can be deleted here.
+    /// Editor-managed groups, learned variants and substitutions are protected.
+    pub fn selected_word(&self, word: &str, app: &str, forget: bool) -> Result<bool, StoreError> {
+        if !is_short_word(word) || app.is_empty() {
+            return Err(StoreError("请选择单个短词".into()));
+        }
+        let mut db = self.connect(true)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if is_app_ignored(&tx, app)? {
+            return Err(StoreError("当前应用不记录词条".into()));
+        }
+        let now = time_ns();
+        let changed = if forget {
+            tx.execute("DELETE FROM personal_entries WHERE term=?1 AND domain='shortcut' AND source='manual'
+                 AND aliases_json='[]' AND NOT EXISTS(SELECT 1 FROM corrections WHERE original=?1 OR replacement=?1)",params![word])?
+        } else {
+            tx.execute("INSERT INTO personal_entries(term,aliases_json,domain,source,frequency,last_used_at,created_at,disabled)
+               VALUES(?1,'[]','shortcut','manual',1,?2,?2,0) ON CONFLICT(term) DO NOTHING",params![word,now])?
+        };
+        if changed > 0 {
+            tx.execute("INSERT INTO correction_events(event_type,original,revised,wrong_span,right_span,app_id,source,created_at)
+                        VALUES(?1,?2,?2,'',?2,'','manual',?3)",params![if forget {"remove_term"}else{"hotword"},word,now])?;
+        }
+        tx.commit()?;
+        Ok(changed > 0)
+    }
 
     /// `add_hotword`.
     #[allow(clippy::too_many_arguments)]
@@ -2197,6 +2223,20 @@ pub fn fake_time_calls() -> i64 {
     TIME_CALLS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Explicit selection only. Never save a sentence, URL, address, number or token.
+pub fn is_short_word(word: &str) -> bool {
+    (2..=32).contains(&word.chars().count())
+        && word.starts_with(char::is_alphabetic)
+        && word.ends_with(char::is_alphanumeric)
+        && word
+            .chars()
+            .all(|c| c.is_alphabetic() || c.is_ascii_digit() || matches!(c, '-' | '\''))
+        && !word
+            .as_bytes()
+            .windows(5)
+            .any(|w| w.iter().all(u8::is_ascii_digit))
+}
+
 fn time_ns() -> i64 {
     let start = TIME_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst);
     if start != 0 {
@@ -2583,6 +2623,34 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[test]
+    fn selected_word_protects_rules_and_is_visible_with_learning_off() {
+        let (db, _) = temp_db("selected");
+        for s in ["术语", "Qwen3-ASR", "Silero"] {
+            assert!(is_short_word(s));
+        }
+        for s in [
+            "",
+            "hello world",
+            "a@b",
+            "A12345",
+            "9",
+            "a.b",
+            "C:\\foo",
+            "hi\\n",
+        ] {
+            assert!(!is_short_word(s));
+        }
+        assert!(db.selected_word("Qwen3-ASR", "editor", false).unwrap());
+        assert!(!db.selected_word("Qwen3-ASR", "editor", false).unwrap());
+        assert_eq!(db.manual_lexicon().unwrap().1.len(), 1);
+        assert!(db.selected_word("Qwen3-ASR", "editor", true).unwrap());
+        assert!(db.manual_lexicon().unwrap().1.is_empty());
+        db.confirm("瑞迪斯", "Redis", "editor", "manual", "", "", "")
+            .unwrap();
+        assert!(!db.selected_word("Redis", "editor", true).unwrap());
+        assert_eq!(db.load_corrections().unwrap().len(), 1);
+    }
     #[test]
     fn add_hotword_and_confirm_crud() {
         let (db, path) = temp_db("crud");

@@ -321,6 +321,7 @@ pub struct NativeWindow {
     recording_icon: Hicon,
     listening: bool,
     correction_key: bool,
+    word_keys: bool,
 }
 
 impl NativeWindow {
@@ -418,6 +419,7 @@ impl NativeWindow {
             recording_icon,
             listening: false,
             correction_key: false,
+            word_keys: false,
         };
         if !this.add_tray_icon() {
             this.close();
@@ -456,6 +458,32 @@ impl NativeWindow {
             };
         }
         self.correction_key
+    }
+
+    pub fn word_keys(&mut self, enabled: bool) {
+        if self.word_keys == enabled {
+            return;
+        }
+        self.word_keys = enabled;
+        let mut failed = false;
+        for key in 0x74..=0x76 {
+            let id = 0x5100 + key;
+            if enabled {
+                failed |= unsafe {
+                    RegisterHotKey(self.hwnd, id, CORRECT_MODS | MOD_NOREPEAT, key as u32) == 0
+                };
+            } else {
+                unsafe {
+                    UnregisterHotKey(self.hwnd, id);
+                }
+            }
+        }
+        if failed {
+            self.notify(
+                "选词快捷键冲突",
+                "有快捷键被占用。请释放 Ctrl+Alt+F5 至 F7 后重新开启选词。",
+            );
+        }
     }
 
     pub fn set_status(&mut self, text: &str, recording: bool) {
@@ -524,6 +552,7 @@ impl NativeWindow {
 
     pub fn close(&mut self) {
         if self.hwnd != 0 {
+            self.word_keys(false);
             self.correction_key(false);
             unsafe {
                 Shell_NotifyIconW(NIM_DELETE, &self.data);
@@ -680,6 +709,17 @@ unsafe extern "system" fn window_proc(
                 post_event(UiEvent::Cancel);
                 show_menu(hwnd);
             }
+            return 0;
+        }
+        if message == WM_HOTKEY
+            && (0x5174..=0x5176).contains(&w_param)
+            && l_param as u32 == (((w_param as u32 - 0x5100) << 16) | CORRECT_MODS)
+        {
+            post_event(UiEvent::WordKey(match w_param {
+                0x5174 => crate::app::words::Action::Forget,
+                0x5175 => crate::app::words::Action::Temporary,
+                _ => crate::app::words::Action::Remember,
+            }));
             return 0;
         }
         if message == WM_HOTKEY
