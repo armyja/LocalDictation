@@ -23,7 +23,7 @@
 | 输入百分比和算式 | 「听写键 → 文字格式」可选保留原文、转换数字和百分比，或同时转换算式 |
 | 少量改口或停顿 | 「通用」中可单独开启[实验性改口整理与停顿试算](docs/windows-speech-repair.md)。请核对人名、金额、日期和否定词 |
 
-当前分支含 Beta.1 之后的改动。已发布版设置从「个人词库」开始，服务器设置在「听写键」底部。源码版从「概览」开始，服务器设置已独立。
+当前分支含 Beta.1 之后的改动。已发布版设置从「个人词库」开始，服务器设置在「听写键」底部。源码版从「概览」开始。选词快捷键在「个人词库 → 学习与快捷键」，服务器设置在「本机服务」。托盘菜单可在听写空闲时切换录音方式，或打开数据目录。
 
 ## 数据与升级
 
@@ -44,4 +44,4 @@ cargo build --release --locked -p ld-windows -p ld-settings -p ld-replay
 
 详见[识别回放与测量](docs/rust-dictation-benchmarks.md)。[历史 Python / Go 文档](README-legacy.md)仅适用于旧版。
 
-本仓库自有代码采用 [MIT](LICENSE) 许可。X-ASR、Silero VAD、sherpa-onnx、ONNX Runtime 与其他第三方组件保留各自许可，详见发布包中的 `licenses/` 和 [X-ASR 许可](packaging/windows/licenses/X-ASR.txt)。
+Rust 工作区的自有代码采用 [MIT](LICENSE) 许可。X-ASR、Silero VAD、sherpa-onnx、ONNX Runtime 与其他第三方组件保留各自许可，详见发布包中的 `licenses/` 和 [X-ASR 许可](packaging/windows/licenses/X-ASR.txt)。

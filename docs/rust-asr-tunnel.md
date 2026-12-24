@@ -10,6 +10,17 @@ Rust 内置服务只绑定 IPv4 回环。以前直接访问服务器局域网地
 
 并发连接共享服务端识别器，每条流单独保存识别状态。最后一条语音连接断开后默认等待 300 秒释放服务端模型，可在设置中保存空闲秒数（`server_idle_seconds`，1 到 86400）。保留连接会保留模型，断开后再次冷启动需要重新加载。本机听写的识别器独立运行。
 
+## 本机服务和协议
+
+在 Beta.1 的「听写键」底部或后续源码的「本机服务」开启。后续源码会分别显示常驻程序报告的实际监听地址和设置里保存的端口。两者不同时优先用实际地址。显示未监听或无法确认状态时，可用同机的 `GET /health` 或 `GET /healthz` 核对。`GET /v1/models` 和 `GET /models` 可查询模型标识。服务跳过桌面词库、改口整理和 LLM 润色。
+
+WebSocket 使用 JSON 文本帧。按以下顺序发送一条语音。
+
+1. 发送 `{"type":"session.update","session":{"audio":{"input":{"format":{"rate":16000}}}}}`，等待 `session.updated`。缺省为 16000 Hz，支持 8000 到 192000 Hz 的整数采样率，服务端重采样到 16000 Hz。
+2. 分块发送 `input_audio_buffer.append`。`audio` 为单声道小端 PCM16 裸数据的 Base64，不含 WAV 头。收到 `conversation.item.input_audio_transcription.delta` 时，可用 `snapshot` 替换当前预览以反映回改。
+3. 一句结束发送 `input_audio_buffer.commit`。`input_audio_buffer.committed` 表示已提交，`conversation.item.input_audio_transcription.completed` 的 `transcript` 才是该句定稿。
+4. 不再继续听写时发送 `session.finish` 并等待 `session.finished`。
+
 ## 另一台 Windows 客户端
 
 前提是服务器已允许该账户通过 SSH 做本地转发，客户端已有可用公钥身份和经核验的主机密钥记录。脚本使用系统 OpenSSH，跳过继承的 SSH 配置，要求已知主机和非交互式公钥登录。不会自动接受新密钥，不使用密码，不转发认证代理。需要自定义跳板、非默认身份或其他策略时，请继续用管理员已配置的隧道，确认两端的 ASR 监听地址均为 127.0.0.1。
