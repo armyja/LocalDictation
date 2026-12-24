@@ -954,7 +954,7 @@ pub(crate) mod app {
         let mut settings_launch_gate = SettingsLaunchGate::default();
         let templates = crate::template_job::TemplateLane::default();
         let mut words = words::Words::default();
-        window.word_keys(words::enabled(&settings_path));
+        configure_word_keys(&voice_settings, &mut window);
         let mut silence_finish = None;
         let mut quit = false;
         let mut loop_error = None;
@@ -1092,11 +1092,6 @@ pub(crate) mod app {
                         // session with a hook restart.
                         if session.is_none() && last_poll.elapsed() >= SETTINGS_POLL {
                             last_poll = Instant::now();
-                            let keys = words::enabled(&settings_path);
-                            window.word_keys(keys);
-                            if !keys {
-                                words.active("", Instant::now());
-                            }
                             reload_voice_settings_if_changed(
                                 &settings_path,
                                 &mut settings_reload,
@@ -1108,6 +1103,7 @@ pub(crate) mod app {
                                 &mut ws_server,
                                 &server_model_dir,
                             );
+                            words.expire(voice_settings.word_shortcuts, Instant::now());
                         }
                         let fault = if session.as_ref().is_some_and(|live| !live.finalizing) {
                             capture.as_ref().and_then(Router::fault)
@@ -2238,8 +2234,20 @@ pub(crate) mod app {
             server.set_idle_seconds(next.server_idle_seconds);
         }
         reload.commit(mtime);
+        configure_word_keys(&next, window);
         *current = next;
         window.set_status(&ready_status(current), false);
+    }
+
+    fn configure_word_keys(settings: &VoiceSettings, window: &mut NativeWindow) {
+        let conflict = settings.word_shortcuts && words::shortcut_conflict(settings);
+        window.word_keys(settings.word_shortcuts && !conflict);
+        if conflict {
+            window.notify(
+                "选词快捷键未启用",
+                "听写键或模板键已占用 F5 至 F7 中的按键，请先更换。",
+            );
+        }
     }
 
     fn preview_target(

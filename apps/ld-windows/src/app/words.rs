@@ -17,6 +17,23 @@ pub struct Receipt {
 }
 type Reply = Result<Receipt, &'static str>;
 
+pub fn shortcut_conflict(settings: &VoiceSettings) -> bool {
+    std::iter::once(&settings.hotkey)
+        .chain(settings.snippet_hotkey.iter())
+        .any(|binding| matches!(binding.vk_code(), Some(0x74..=0x76)))
+}
+#[test]
+fn word_shortcuts_yield_to_dictation_bindings() {
+    use ld_core::hotkey_binding::DictationBinding;
+    let mut settings = VoiceSettings::default();
+    assert!(!shortcut_conflict(&settings));
+    settings.snippet_hotkey = Some(DictationBinding::FunctionKey(6));
+    assert!(shortcut_conflict(&settings));
+    settings.snippet_hotkey = None;
+    settings.hotkey = DictationBinding::FunctionKey(7);
+    assert!(shortcut_conflict(&settings));
+}
+
 pub fn enabled(path: &Path) -> bool {
     ld_core::settings_write::read_boolean_setting(path, "word_shortcuts", false).unwrap_or(false)
 }
@@ -132,6 +149,12 @@ impl Words {
             Action::Forget => "已检查临时词，未删除个人词库中的其他词条",
             Action::Remember if changed => "已加入个人词库，下一次听写可用",
             Action::Remember => "已有同名词条，未覆盖",
+        }
+    }
+    pub fn expire(&mut self, enabled: bool, now: Instant) {
+        self.terms.retain(|(_, end)| enabled && *end > now);
+        if self.terms.is_empty() {
+            self.app.clear();
         }
     }
     pub fn active(&mut self, app: &str, now: Instant) -> Vec<String> {

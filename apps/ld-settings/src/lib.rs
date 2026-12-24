@@ -2287,6 +2287,18 @@ mod tests {
                 .unwrap()
                 .speech_stop
         );
+        // Enabling the detector must not silently change a custom duration.
+        let saved = || ld_core::voice_settings::read_voice_settings(&settings_path).unwrap();
+        assert_eq!(saved().toggle_silence_ms, 2500);
+        click("用推荐的 3 秒", &mut context, &mut screen, &mut app);
+        let after = saved();
+        assert!(after.speech_stop && after.toggle_silence_auto_stop);
+        assert_eq!(after.toggle_silence_ms, 3000);
+        assert!(context
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some("3")));
         click(
             "长篇听写（按自然停顿分段，手动结束）",
             &mut context,

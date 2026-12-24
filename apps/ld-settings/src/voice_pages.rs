@@ -288,7 +288,7 @@ impl SettingsApp {
                             ui.text("选择「按一次开始，再按一次定稿」后，才能设置自动结束。")
                                 .text_sm();
                         } else {
-                            ui.text("开始录音后即计时；检测到说话会重新计算静音。")
+                            ui.text("从开始录音计时，检测到说话会重新计算静音。")
                                 .text_sm();
                         }
                         if toggle && auto_stop {
@@ -300,7 +300,7 @@ impl SettingsApp {
                                 });
                             }
                             if speech {
-                                ui.text("建议先试 3 秒。加载失败时使用音量判断，思考停顿较长时可关闭自动结束。").text_sm();
+                                ui.text("时长太短可能截断下一句。未开口时前 3 秒不会自动结束。模型不可用时按音量判断。").text_sm();
                             }
                         }
                         ui.text("静音时长（秒）");
@@ -327,6 +327,14 @@ impl SettingsApp {
                                             self.voice.status =
                                                 "请输入 0.8 到 10 秒之间的时长。".into();
                                         }
+                                    }
+                                } else if toggle && auto_stop && self.voice.settings.speech_stop
+                                    && ui.button("用推荐的 3 秒").clicked()
+                                {
+                                    if self.save_voice_option("静音时长已设为 3 秒。", |path| {
+                                        save_toggle_silence(path, true, 3000)
+                                    }) {
+                                        self.voice.silence_seconds = "3".into();
                                     }
                                 } else if auto_stop != self.voice.settings.toggle_silence_auto_stop
                                 {
