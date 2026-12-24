@@ -716,6 +716,46 @@ pub fn is_safe_auto_promote_pair(wrong: &str, right: &str) -> bool {
     min_syllable_similarity(wrong, right) >= 0.75
 }
 
+/// Unknown cross-script names have no phonetic proof. Admit a single, isolated
+/// change only as pending evidence. Do not learn user identifiers or numbers.
+fn new_name_edit(original: &str, edited: &str) -> Option<(String, String)> {
+    let a = original.trim();
+    let b = edited.trim();
+    if a.chars().count() > 512 || b.chars().count() > 512 {
+        return None;
+    }
+    let prefix = common_prefix_len(a, b);
+    let a: Vec<_> = a.chars().skip(prefix).collect();
+    let b: Vec<_> = b.chars().skip(prefix).collect();
+    let tail = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let wrong: String = a[..a.len() - tail].iter().collect();
+    let right: String = b[..b.len() - tail].iter().collect();
+    if !(2..=8).contains(&wrong.chars().count())
+        || !han_fullmatch(&wrong)
+        || meaning_search(&wrong)
+        || wrong.chars().any(is_function_char)
+        || !(3..=18).contains(&right.len())
+        || !right.as_bytes()[0].is_ascii_uppercase()
+        || !right.chars().all(|c| c.is_ascii_alphabetic())
+        || edited
+            .trim()
+            .chars()
+            .nth(prefix.saturating_sub(1))
+            .is_some_and(|c| prefix != 0 && (c.is_ascii_alphanumeric() || "@_./-".contains(c)))
+        || b.get(b.len() - tail)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || "@_./-".contains(*c))
+        || original.matches(&wrong).count() != 1
+    {
+        return None;
+    }
+    Some((wrong, right))
+}
+
 /// `edit_learning.infer_commit_correction`: infer a safe phonetic correction
 /// when a short keyboard commit amends a recent voice utterance.
 ///
@@ -1100,6 +1140,30 @@ impl RuntimeProfile {
         let Some((wrong, right)) =
             infer_commit_correction(req.final_text, req.edited_text, Some(self.pronunciations()))
         else {
+            if req.source == "windows-edit-watch"
+                && !req.utterance_id.is_empty()
+                && !req.app_id.is_empty()
+            {
+                if let Some((wrong, right)) = new_name_edit(req.final_text, req.edited_text) {
+                    if self
+                        .learned_pairs()
+                        .iter()
+                        .chain(self.alias_pairs().iter())
+                        .any(|(w, _)| w == &wrong)
+                    {
+                        return Ok(outcome);
+                    }
+                    if self
+                        .db
+                        .observe_name(&wrong, &right, req.utterance_id, req.app_id)
+                        .map_err(|e| e.to_string())?
+                    {
+                        outcome.learned = Some((wrong, right));
+                    }
+                    // An observation consumes this watch, even before it qualifies.
+                    outcome.db_changed = true;
+                }
+            }
             return Ok(outcome);
         };
 
@@ -1503,6 +1567,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn new_names_need_two_same_app_edits_and_never_become_rules() {
+        for text in [
+            "正在用Silero2测试",
+            "正在用a@b测试",
+            "正在用Silero.io测试",
+            "正在用我的Silero测试",
+            "正在用Silero模型",
+        ] {
+            assert!(new_name_edit("正在用希罗测试", text).is_none(), "{text}");
+        }
+        let (_dir, db) = temp_db("newnames");
+        let run = |id: &str, app: &str, right: &str| {
+            RuntimeProfile::build(settings(true), &db, &[])
+                .unwrap()
+                .learn_from_post_voice_edit(&LearnRequest {
+                    raw_text: "正在用希罗测试",
+                    final_text: "正在用希罗测试",
+                    edited_text: right,
+                    utterance_id: id,
+                    app_id: app,
+                    source: "windows-edit-watch",
+                })
+                .unwrap()
+        };
+        for (id, app) in [("1", "a"), ("1", "a"), ("2", "b")] {
+            assert!(run(id, app, "正在用Silero测试").learned.is_none());
+        }
+        assert!(db.list_entries().unwrap().is_empty());
+        let result = run("3", "a", "正在用Silero测试");
+        assert_eq!(result.learned, Some(("希罗".into(), "Silero".into())));
+        assert!(result.promoted.is_none());
+        assert!(db.load_corrections().unwrap().is_empty());
+        let p = RuntimeProfile::build(settings(true), &db, &[]).unwrap();
+        assert!(p.alias_pairs().contains(&("希罗".into(), "Silero".into())));
+        assert!(!crate::finalize::Profile::contextual_aliases(&p).contains_key("希罗"));
+        assert!(p.session_terms_for_app("", "a").contains(&"Silero".into()));
+        assert!(!db.observe_name("灰克", "Hive", "4", "a").unwrap());
+        assert!(!db.observe_name("灰克", "Hike", "5", "a").unwrap());
+        assert!(!db.observe_name("灰克", "Hive", "6", "a").unwrap());
+    }
     #[test]
     fn learn_observed_edit_promotes_only_on_second_observation() {
         let (_dir, db) = temp_db("promote");

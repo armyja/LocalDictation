@@ -576,7 +576,8 @@ impl RuntimeProfile {
             .map(|(w, _)| w.clone())
             .collect();
         for entry in &entries {
-            if entry.disabled != 0 {
+            // Inferred brand readings may rank suggestions, never rewrite text.
+            if entry.disabled != 0 || entry.domain == "pronunciation-only" {
                 continue;
             }
             let term = entry.term.trim().to_string();
