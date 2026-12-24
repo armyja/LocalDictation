@@ -29,7 +29,7 @@ fn main() -> Result<(), cpui::Error> {
     }
     let db_path = ld_core::lexicon_path(&settings_path);
     cpui::run(
-        cpui::Options::default(),
+        ld_settings::window_options(),
         SettingsApp::open_with_settings(db_path, settings_path),
     )
 }

@@ -1,10 +1,4 @@
-//! CPUI settings app for LocalDictation (P3 slice, Lead assignment
-//! 2026-12-08): one unified settings window with sidebar navigation; the
-//! first page is the personal lexicon (list / add / edit / delete) backed by
-//! [`ld_core::LexiconDb`] (offline SQLite). No WebView/Python/Node, no cloud
-//! dependency, and nothing from the dictation runtime (audio/hotkey/tray) is
-//! bound into the UI event loop — closing settings does not stop dictation
-//! because dictation lives in a separate process.
+//! Native settings for the Rust desktop app. Closing settings never stops the resident.
 //!
 //! The pure actions (`refresh`, `add_term`, `begin_edit`, `save_edit`,
 //! `remove_term`) are window-free and unit-tested; `impl App` only renders
@@ -19,6 +13,8 @@
 use std::path::{Path, PathBuf};
 
 pub mod correction;
+mod dashboard;
+pub use dashboard::window_options;
 mod literal_rules_editor;
 mod multiline;
 #[cfg(test)]
@@ -30,10 +26,11 @@ use cpui::{App, FileDialog, Ui};
 use ld_core::lexicon_store::EntryRow;
 use ld_core::{EditGroup, LexiconDb, RuntimeProfile, SaveOutcome, SaveRequest, StoreError};
 
-/// Sidebar pages. Only the lexicon page is implemented; `About` keeps the
-/// unified-window + sidebar structure honest until more pages migrate.
+/// Group daily actions separately from advanced options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    Overview,
+    Server,
     Lexicon,
     LiteralRules,
     Transfer,
@@ -63,6 +60,8 @@ pub struct LexiconState {
     word_shortcuts: bool,
     context_hotwords: bool,
     pub learning_status: String,
+    show_options: bool,
+    pending_removal: Option<String>,
     reveal_saved: bool,
     saved_group: Option<String>,
     /// First page index of the windowed lexicon list (large-lexicon node).
@@ -143,7 +142,7 @@ impl SettingsApp {
         let mut app = Self {
             db,
             view: Default::default(),
-            page: Page::Lexicon,
+            page: Page::Overview,
             lexicon: LexiconState::default(),
             preview: PreviewState::default(),
             transfer: TransferState::default(),
@@ -689,25 +688,28 @@ impl App for SettingsApp {
         ui.set_title("LocalDictation 设置");
         let previous_page = self.page;
         ui.row().fill().children(|ui| {
-            ui.column().w(180).h_fill().p(8).gap(2).children(|ui| {
-                ui.sidebar_label("LocalDictation");
-                ui.sidebar_item(&mut self.page, Page::Lexicon, "个人词库");
-                ui.sidebar_item(&mut self.page, Page::LiteralRules, "文本替换");
-                ui.sidebar_item(&mut self.page, Page::DictationKeys, "听写键");
-                ui.sidebar_item(&mut self.page, Page::VoiceTemplates, "语音模板");
-                ui.sidebar_item(&mut self.page, Page::Transfer, "导入/导出");
-                ui.sidebar_item(&mut self.page, Page::General, "通用");
-                ui.sidebar_item(&mut self.page, Page::About, "关于");
-            });
+            self.sidebar(ui);
             if previous_page != self.page {
+                self.lexicon.pending_removal = None;
                 self.voice_page_changed();
+                if matches!(
+                    self.page,
+                    Page::DictationKeys | Page::VoiceTemplates | Page::Server | Page::Overview
+                ) {
+                    self.reload_voice();
+                }
             }
             self.poll_binding_detection(ui);
             ui.column().fill().children(|ui| {
-                if matches!(self.page, Page::DictationKeys | Page::VoiceTemplates) {
+                if matches!(
+                    self.page,
+                    Page::DictationKeys | Page::VoiceTemplates | Page::Server
+                ) {
                     self.render_voice_feedback(ui);
                 }
                 match self.page {
+                    Page::Overview => self.overview(ui),
+                    Page::Server => self.server_page(ui),
                     Page::Lexicon => self.lexicon_page(ui),
                     Page::LiteralRules => self.literal_rules_page(ui),
                     Page::Transfer => self.transfer_page(ui),
@@ -805,12 +807,17 @@ impl SettingsApp {
         let mut remove = None;
 
         ui.column().fill().p(16).gap(8).children(|ui| {
-            ui.heading("个人词库");
-            ui.text(
-                "让听写更容易识别姓名、专有词和缩写。要改写已经识别出来的文字，请用「文本替换」。",
-            )
-            .text_sm();
-            ui.checkbox(&mut context_words, "按光标附近内容和当前应用的近期听写优先选词");
+            ui.row().w_fill().items_center().gap(8).children(|ui|{
+                ui.heading("个人词库").w_fill();
+                if ui.button(if self.lexicon.show_options {"收起偏好"} else {"学习与快捷键"}).icon(cpui::IconName::Settings).outline().clicked(){
+                    self.lexicon.show_options=!self.lexicon.show_options;
+                }
+                if ui.button("刷新").ghost().clicked(){self.refresh();}
+            });
+            if self.lexicon.show_options {
+            ui.card().children(|ui|{
+            ui.column().w_fill().gap(6).children(|ui|{
+                        ui.checkbox(&mut context_words, "按光标附近内容和当前应用的近期听写优先选词");
             if context_words {
                 ui.text("在支持的输入框本地取词。近期两句仅启用个人学习时使用，切换听写应用清空。").text_sm();
             }
@@ -832,8 +839,9 @@ impl SettingsApp {
                 ui.text("定稿后 12 秒内，在原输入框按快捷键查看候选。仅支持能核对原文的输入框。")
                     .text_sm();
             }
-            ui.text("关闭学习后，手动词条和文本替换仍生效。每组只显示一行，点击编辑查看变体。")
-                .text_sm();
+            });
+            });
+            }
             if !self.lexicon.learning_status.is_empty() {
                 ui.text(&self.lexicon.learning_status).text_sm();
             }
@@ -847,6 +855,7 @@ impl SettingsApp {
 
             let query_changed = query != self.lexicon.query;
             if query_changed {
+                self.lexicon.pending_removal=None;
                 self.lexicon.query = query;
                 self.lexicon.saved_group = None;
                 self.lexicon.page = 0;
@@ -878,7 +887,33 @@ impl SettingsApp {
                 }
             });
             let (start, end) = self.lexicon_window();
+            if page_changed {self.lexicon.pending_removal=None;}
+            if let Some(term)=self.lexicon.pending_removal.clone(){
+                ui.card().children(|ui| {
+                    ui.column().w_fill().gap(6).children(|ui|{
+                        ui.text(format_args!("删除「{term}」及其关联纠正规则？此操作无法撤销。"));
+                        ui.row().gap(8).children(|ui|{
+                            if ui.button("保留词条").clicked(){self.lexicon.pending_removal=None;}
+                            if ui.button("确认删除").danger().disabled(self.view.error.is_some()).clicked(){remove=self.lexicon.pending_removal.take();}
+                        });
+                    });
+                });
+            }
             let entries = &self.lexicon.entries[start..end];
+            if entries.is_empty(){
+                ui.card().children(|ui| {
+                    ui.column().w_fill().p(12).gap(6).children(|ui|{
+                        if self.view.error.is_some() {
+                            ui.text("暂时无法显示词库，请稍后刷新。");
+                        } else if self.lexicon.query.trim().is_empty(){
+                            ui.heading("从一个常用词开始").text_size(17);
+                            ui.text("在上方添加人名、品牌或缩写。也可在「学习与快捷键」开启选词加词，无需启用自动学习。").muted();
+                        }else{ui.text("试试更短的关键词，或清空搜索框。");}
+                    });
+                });
+            }
+
+            if !entries.is_empty(){
             let list = ui
                 .list(entries.len())
                 .row_height(46)
@@ -894,13 +929,14 @@ impl SettingsApp {
                         if ui.button("编辑").clicked() {
                             edit = Some(entry.term.clone());
                         }
-                        if ui.button("删除").clicked() {
-                            remove = Some(entry.term.clone());
+                        if ui.button("删除").ghost().disabled(self.view.error.is_some()).clicked() {
+                            self.lexicon.pending_removal = Some(entry.term.clone());
                         }
                     });
                 });
             if std::mem::take(&mut self.lexicon.reveal_saved) || query_changed || page_changed {
                 ui.set_scroll_offset(&list, 0);
+            }
             }
 
             if !self.lexicon.status.is_empty() {
@@ -911,12 +947,14 @@ impl SettingsApp {
 
         self.lexicon.new_term = new_term;
         if add {
+            self.lexicon.pending_removal = None;
             let term = self.lexicon.new_term.clone();
             if let Err(error) = self.add_term(&term) {
                 self.lexicon.status = format!("新增失败：{error}");
             }
         }
         if let Some(term) = edit {
+            self.lexicon.pending_removal = None;
             if let Err(error) = self.begin_edit(&term) {
                 self.lexicon.status = format!("无法打开词条：{error}");
             }
@@ -1072,7 +1110,8 @@ impl SettingsApp {
         let migration_status = self.transfer.migration_status.clone();
         let current = pending_summary.as_ref().map(|_| self.import_counts());
 
-        ui.column().p(16).gap(10).children(|ui| {
+        ui.scroll().fill().children(|ui| {
+        ui.column().w_fill().p(20).gap(12).children(|ui| {
             ui.heading("导入/导出");
             ui.text("备份个人词库，或把词库带到另一台电脑。文件保存在本地。");
             ui.card().children(|ui| {
@@ -1127,7 +1166,9 @@ impl SettingsApp {
                             None => {}
                         }
                         ui.checkbox(&mut replace_flag, "替换现有词库（先清空再导入）");
-                        if ui.button("确认导入").disabled(!matches!(current, Some(Ok(_)))).clicked() {
+                        if replace_flag {ui.text("替换会移除当前词库与学习记录。建议先导出备份。");}
+                        let button=ui.button(if replace_flag {"确认替换词库"}else{"确认导入"});
+                        if (if replace_flag {button.danger()}else{button.primary()}).disabled(!matches!(current, Some(Ok(_)))).clicked() {
                             confirm_clicked = true;
                         }
                         if ui.button("取消").clicked() {
@@ -1138,6 +1179,7 @@ impl SettingsApp {
             }
         });
 
+        });
         self.transfer.replace_existing = replace_flag;
         if migrate_clicked {
             self.migrate_old_config();
@@ -1226,25 +1268,32 @@ impl SettingsApp {
         let mut pause = self.general.pause_precompute;
         let mut repair = self.general.speech_repair;
         let mut live_output = self.general.live_output;
-        ui.column().p(16).gap(10).children(|ui| {
-            ui.heading("通用");
-            ui.card().children(|ui| {
-                ui.column().gap(6).children(|ui| {
-                    ui.checkbox(&mut repair, "本地口误和改口整理（实验）");
-                    ui.text("只在桌面定稿时删除明确撤回的内容，例如「周一，不对，周二」保留周二。遇到否定或歧义尽量保留原句。重要信息请核对。").text_sm();
-                    ui.checkbox(&mut pause, "停顿时提前整理（实验）");
-                    ui.text("在本机试算文字格式和已开启的改口整理。继续说话会作废，松键仍会识别尾音。试算不会写入或请求大模型。").text_sm();
-                    ui.checkbox(&mut polish, "本地 LLM 润色");
-                    ui.text("仅桌面定稿，交给本机 Ollama 已加载的模型调整中文标点。无可用模型或超时保留原文。WS 和语音模板跳过。").text_sm();
-                    if !self.general.polish_status.is_empty() {
-                        ui.text(&self.general.polish_status);
-                    }
-                    ui.checkbox(&mut live_output, "实时上屏");
-                    ui.text("开启后，记事本、浏览器地址栏等支持的输入框会边说边显示文字。关闭后，录音结束才写入。");
-                    if !self.general.live_output_status.is_empty() {
-                        ui.text(&self.general.live_output_status);
-                    }
+        ui.scroll().fill().children(|ui|{
+            ui.column().w_fill().p(20).gap(12).children(|ui|{
+                ui.heading("通用");
+                ui.card().children(|ui| {
+                    ui.column().w_fill().gap(6).children(|ui|{
+                        ui.checkbox(&mut live_output,"实时上屏");
+                        ui.text("在支持的输入框边说边显示文字。关闭后只写入定稿。").muted().text_sm();
+                        if !self.general.live_output_status.is_empty(){ui.text(&self.general.live_output_status);}
+                    });
                 });
+                ui.card().children(|ui| {
+                    ui.column().w_fill().gap(6).children(|ui|{
+                        ui.checkbox(&mut polish,"本地 LLM 润色");
+                        ui.text("用本机 Ollama 已加载的模型调整中文标点。超时保留原文。语音模板和 WebSocket 跳过。").muted().text_sm();
+                    });
+                });
+                ui.heading("实验功能").text_size(17);
+                ui.card().children(|ui| {
+                    ui.column().w_fill().gap(8).children(|ui|{
+                        ui.checkbox(&mut repair,"本地口误和改口整理（实验）");
+                        ui.text("如「周一，不对，周二」保留周二。请核对人名、金额、日期和否定关系。").text_sm().muted();
+                        ui.checkbox(&mut pause,"停顿时提前整理（实验）");
+                        ui.text("继续说话会作废草稿，松键仍识别尾音。试算不写入、不请求大模型，暂未证实稳定提速。").text_sm().muted();
+                    });
+                });
+                if !self.general.polish_status.is_empty(){ui.text(&self.general.polish_status);}
             });
         });
         for (key, value, saved) in [
@@ -1288,14 +1337,6 @@ impl SettingsApp {
             }
         }
     }
-
-    fn about_page(&mut self, ui: &mut Ui<'_>) {
-        ui.column().p(16).gap(8).children(|ui| {
-            ui.heading("关于");
-            ui.text("LocalDictation 是在本机运行的听写工具。");
-            ui.text("关闭设置后仍可听写。要退出程序，请打开系统托盘里的 LocalDictation 菜单。");
-        });
-    }
 }
 
 /// Default settings location: `$LD_SETTINGS_DIR` when set, else the platform
@@ -1320,7 +1361,9 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
-        (SettingsApp::open(&path), path)
+        let mut app = SettingsApp::open(&path);
+        app.page = Page::Lexicon;
+        (app, path)
     }
 
     #[test]
@@ -2043,6 +2086,7 @@ mod tests {
             "preview-render",
             Some("learning_enabled = true\n\n[corrections]\n\"瑞迪斯\" = \"Redis\"\n"),
         );
+        app.page = Page::Lexicon;
         app.preview.input = "用瑞迪斯测试".to_string();
         app.run_preview();
         // Render two frames offscreen: the card shows the output + 命中 label.
@@ -2225,6 +2269,9 @@ mod tests {
 
         context.frame(&mut screen, &mut app);
         context.frame(&mut screen, &mut app);
+        assert_eq!(app.page, Page::Overview);
+        click("个人词库", &mut context, &mut screen, &mut app);
+        click("学习与快捷键", &mut context, &mut screen, &mut app);
         for (label, key) in [
             ("选中短词后用 Ctrl+Alt+F7 加入个人词库", "word_shortcuts"),
             (

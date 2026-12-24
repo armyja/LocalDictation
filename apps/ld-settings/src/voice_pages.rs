@@ -48,7 +48,7 @@ fn server_port_accepts_valid_ports_and_rejects_invalid() {
     assert_eq!(server_port("abc"), None);
 }
 
-fn binding_label(binding: DictationBinding) -> String {
+pub(super) fn binding_label(binding: DictationBinding) -> String {
     match binding {
         DictationBinding::Mouse4 => "鼠标侧键 4（MOUSE4）".into(),
         DictationBinding::Mouse5 => "鼠标侧键 5（MOUSE5）".into(),
@@ -80,7 +80,7 @@ struct TemplateDraft {
 }
 
 pub(super) struct VoicePages {
-    settings: VoiceSettings,
+    pub(super) settings: VoiceSettings,
     status: String,
     saved_until: Option<Instant>,
     snippet_binding_input: String,
@@ -286,6 +286,7 @@ impl SettingsApp {
         ui.scroll().fill().children(|ui| {
             ui.column().w_fill().p(16).gap(12).children(|ui| {
                 ui.heading("听写键");
+                ui.text("选项即时保存。改动按键、时长或滑块后，请点对应的保存按钮。").text_sm().muted();
                 ui.card().children(|ui| {
                     ui.column().gap(8).children(|ui| {
                         ui.heading("快捷键").text_size(17);
@@ -360,7 +361,11 @@ impl SettingsApp {
                                 ui.text("时长太短可能截断下一句。未开口时前 3 秒不会自动结束。模型不可用时按音量判断。").text_sm();
                             }
                         }
-                        ui.text("静音时长（秒）");
+                                if auto_stop != self.voice.settings.toggle_silence_auto_stop {
+                                    self.save_voice_option("静音设置已保存。", |path|
+                                        save_boolean_setting(path,"toggle_silence_auto_stop",auto_stop));
+                                }
+                        if toggle && auto_stop { ui.text("静音时长（秒）");
                         ui.row()
                             .w_fill()
                             .flex_wrap()
@@ -374,10 +379,6 @@ impl SettingsApp {
                                 let save=ui.button("保存时长").disabled(!toggle).clicked();
                                 let recommend=toggle && auto_stop && self.voice.settings.speech_stop
                                     && ui.button("用推荐的 3 秒").clicked();
-                                if auto_stop != self.voice.settings.toggle_silence_auto_stop {
-                                    self.save_voice_option("静音设置已保存。", |path|
-                                        save_boolean_setting(path,"toggle_silence_auto_stop",auto_stop));
-                                }
                                 if recommend || save {
                                     let ms=if recommend {Some(3000)} else {silence_milliseconds(&self.voice.silence_seconds)};
                                     if let Some(ms)=ms {
@@ -390,7 +391,8 @@ impl SettingsApp {
                                     }
                                 }
                             });
-                        if toggle {
+                        }
+                        if toggle && auto_stop {
                             ui.text("可直接输入秒数，例如 3 或 2.5，再点保存时长。")
                                 .text_sm();
                         }
@@ -451,6 +453,15 @@ impl SettingsApp {
                     });
                 });
 
+            });
+        });
+    }
+
+    pub(super) fn server_page(&mut self, ui: &mut Ui<'_>) {
+        ui.scroll().fill().children(|ui| {
+            ui.column().w_fill().p(20).gap(12).children(|ui|{
+                ui.heading("本机服务");
+                ui.text("供其他应用调用离线语音识别。日常桌面听写无需开启。");
                 ui.card().children(|ui| {
                     ui.column().gap(8).children(|ui| {
                         ui.heading("服务器模式").text_size(17);
@@ -493,20 +504,12 @@ impl SettingsApp {
                                 self.save_idle();
                             }
                         });
-                        ui.text("服务器仅监听本机。连接地址为 ws://127.0.0.1:<端口>/v1/realtime，不在局域网开放。跨机请在客户端启用 SSH 本地转发，见 docs/rust-asr-tunnel.md。")
-                            .text_sm();
-                        ui.text("发送（JSON 文本帧）：session.update 设置采样率；input_audio_buffer.append 发音频，audio 字段是 base64 的 PCM16 小端裸音频，可多帧连发；input_audio_buffer.commit 表示一句说完；session.finish 结束。")
-                            .text_sm();
-                        ui.text("音频：PCM16，原始采样率 16000Hz；session.update 里填8000–192000 Hz 时会自动重采样到 16k，缺省按 16000。")
-                            .text_sm();
-                        ui.text("返回（JSON 文本帧）：session.updated 会话已创建；conversation.item.input_audio_transcription.delta 是增量结果（delta 新增字、snapshot 当前全文）；input_audio_buffer.committed 与 conversation.item.input_audio_transcription.completed 表示定稿（transcript 全文）；session.finished 表示结束。")
-                            .text_sm();
-                        ui.text("另有网页小接口：GET /health、GET /v1/models（模型 localdictation-x-asr-480ms）。")
-                            .text_sm();
-                        ui.text("注意：默认端口 8766 与 Python 版相同，同一时刻只能开一个；端口被占用时每 5 秒重试，原因会写入诊断日志。")
-                            .text_sm();
                     });
                 });
+                ui.heading("连接方式").text_size(17);
+                ui.text(format_args!("ws://127.0.0.1:{}/v1/realtime",self.voice.settings.server_port)).mono();
+                ui.text("仅监听本机，跨机请使用 SSH 隧道。服务跳过桌面词库、改口整理与 LLM 润色。").muted();
+                ui.text("以上为已保存的配置。端口被占用时会重试。协议与跨机示例见 docs/rust-asr-tunnel.md。").text_sm().muted();
             });
         });
     }

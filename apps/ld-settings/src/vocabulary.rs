@@ -51,6 +51,9 @@ impl SettingsApp {
             });
         match loaded {
             Ok((before, rows)) => {
+                if self.view.loaded != Some(before) {
+                    self.lexicon.pending_removal = None;
+                }
                 self.view.loaded = Some(before);
                 self.view.error = None;
                 self.view.all = None;
