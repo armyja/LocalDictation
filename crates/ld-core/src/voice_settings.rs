@@ -52,6 +52,7 @@ pub struct VoiceSettings {
     pub mode: DictationMode,
     pub toggle_silence_auto_stop: bool,
     pub toggle_silence_ms: u32,
+    pub speech_stop: bool,
     pub recording_indicator: bool,
     pub recording_indicator_opacity: f64,
     pub join_spaced_uppercase: bool,
@@ -72,6 +73,7 @@ impl Default for VoiceSettings {
             mode: DictationMode::Hold,
             toggle_silence_auto_stop: false,
             toggle_silence_ms: 1200,
+            speech_stop: false,
             recording_indicator: true,
             recording_indicator_opacity: 0.70,
             join_spaced_uppercase: false,
@@ -128,6 +130,7 @@ struct StoredVoiceSettings {
     dictation_mode: DictationMode,
     toggle_silence_auto_stop: bool,
     toggle_silence_ms: u32,
+    speech_stop: bool,
     recording_indicator: bool,
     recording_indicator_opacity: f64,
     join_spaced_uppercase: bool,
@@ -148,6 +151,7 @@ impl Default for StoredVoiceSettings {
             dictation_mode: defaults.mode,
             toggle_silence_auto_stop: defaults.toggle_silence_auto_stop,
             toggle_silence_ms: defaults.toggle_silence_ms,
+            speech_stop: defaults.speech_stop,
             recording_indicator: defaults.recording_indicator,
             recording_indicator_opacity: defaults.recording_indicator_opacity,
             join_spaced_uppercase: defaults.join_spaced_uppercase,
@@ -357,6 +361,7 @@ pub fn read_voice_settings(path: &Path) -> Result<VoiceSettings, StoreError> {
         mode: stored.dictation_mode,
         toggle_silence_auto_stop: stored.toggle_silence_auto_stop,
         toggle_silence_ms: stored.toggle_silence_ms,
+        speech_stop: stored.speech_stop,
         recording_indicator: stored.recording_indicator,
         recording_indicator_opacity: stored.recording_indicator_opacity,
         join_spaced_uppercase: stored.join_spaced_uppercase,
@@ -646,6 +651,9 @@ mod tests {
         assert_eq!(settings.server_port, DEFAULT_SERVER_PORT);
         save_dictation_mode(&path, DictationMode::Toggle).unwrap();
         save_toggle_silence(&path, true, 10_000).unwrap();
+        assert!(!read_voice_settings(&path).unwrap().speech_stop);
+        crate::save_boolean_setting(&path, "speech_stop", true).unwrap();
+        assert!(read_voice_settings(&path).unwrap().speech_stop);
         save_indicator_opacity(&path, 0.45).unwrap();
         save_snippet_hotkey(&path, Some(DictationBinding::Mouse4)).unwrap();
         assert!(save_snippet_hotkey(&path, Some(DictationBinding::Mouse5)).is_err());

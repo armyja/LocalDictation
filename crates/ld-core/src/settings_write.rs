@@ -33,6 +33,7 @@ pub const BOOLEAN_SETTING_KEYS: &[&str] = &[
     "correction_shortcut",
     "word_shortcuts",
     "context_hotwords",
+    "speech_stop",
     "live_output",
     "polish_enabled",
 ];

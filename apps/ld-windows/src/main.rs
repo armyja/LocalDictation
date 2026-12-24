@@ -75,6 +75,7 @@ pub(crate) mod app {
         OpenSettings,
         CorrectionReady(Box<PendingCorrection>),
         CorrectLast,
+        VadUnavailable,
         WordKey(words::Action),
         WordResult(Result<words::Receipt, &'static str>),
         SettingsLaunchFinished(Result<(), String>),
@@ -996,6 +997,10 @@ pub(crate) mod app {
                     finish_watch.acknowledge(reply);
                 }
                 match event {
+                    UiEvent::VadUnavailable => window.notify(
+                        "人声检测不可用",
+                        "请检查本地 silero_vad.onnx。已保留原有音量和分段方式。",
+                    ),
                     UiEvent::WordKey(action) => {
                         if session.is_none() {
                             words.start(action, settings_path.clone(), ui_sender.clone());
@@ -3374,6 +3379,7 @@ pub(crate) mod app {
         let mut deferred_command: Option<WorkerCommand> = None;
         let mut edit_watch: Option<EditWatchRecord> = None;
         let mut pending_read = None;
+        let mut warned_vad = false;
         let mut rolling_context = RollingContext::new();
         let mut pending_final_acceptance = None;
         let mut accepted_watch_session = None;
@@ -3458,6 +3464,24 @@ pub(crate) mod app {
                                     temp,
                                 )
                             };
+                            let request_vad = silence_ms.is_some()
+                                && !template
+                                && ld_core::settings_write::read_boolean_setting(
+                                    settings_path,
+                                    "speech_stop",
+                                    false,
+                                )
+                                .unwrap_or(false);
+                            let mut speech = None;
+                            if request_vad {
+                                speech = crate::silence_stop::load_detector();
+                                if speech.is_none() && !warned_vad {
+                                    let _ = ui.send(UiEvent::VadUnavailable);
+                                }
+                                warned_vad = speech.is_none();
+                            } else {
+                                warned_vad = false;
+                            }
                             let mut stream = engine.open(&hotwords);
                             let stock_desktop = !template
                                 && model_dir_name == ld_windows::model_path::MODEL_DIR_NAME;
@@ -3529,7 +3553,13 @@ pub(crate) mod app {
                                 pending: Vec::with_capacity(CHUNK_SAMPLES * 2),
                                 startup_remaining: if align_start { STARTUP_SAMPLES } else { 0 },
                                 template,
-                                silence: silence_ms.map(SilenceAutoStop::new),
+                                silence: silence_ms.map(|ms| {
+                                    let gate = SilenceAutoStop::new(ms);
+                                    match speech {
+                                        Some(vad) => gate.with_speech(vad),
+                                        None => gate,
+                                    }
+                                }),
                                 silence_skip_samples: pre_roll_frames.saturating_mul(16_000)
                                     / input_rate as usize,
                                 silent_auto_stop: false,

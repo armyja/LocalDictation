@@ -48,6 +48,7 @@ use std::path::{Path, PathBuf};
 // Re-exported so downstream crates (the replay CLI) can report the exact
 // runtime versions without taking their own dependency on sherpa-onnx.
 pub use sherpa_onnx;
+pub mod speech;
 
 use ld_core::{
     AsrError, EndpointEvent, RecognizerStream, StreamUpdate, FINAL_SILENCE_SAMPLES, SAMPLE_RATE,

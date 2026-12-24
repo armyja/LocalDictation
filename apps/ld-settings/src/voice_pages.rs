@@ -282,6 +282,18 @@ impl SettingsApp {
                             ui.text("开始录音后即计时；检测到说话会重新计算静音。")
                                 .text_sm();
                         }
+                        if toggle && auto_stop {
+                            let mut speech = self.voice.settings.speech_stop;
+                            ui.checkbox(&mut speech, "使用 CPU 人声检测（Silero）");
+                            if speech != self.voice.settings.speech_stop {
+                                self.save_voice_option("人声检测选项已保存。", |path| {
+                                    save_boolean_setting(path, "speech_stop", speech)
+                                });
+                            }
+                            if speech {
+                                ui.text("建议先试 3 秒。加载失败时使用音量判断，思考停顿较长时可关闭自动结束。").text_sm();
+                            }
+                        }
                         ui.text("静音时长（秒）");
                         ui.row()
                             .w_fill()
