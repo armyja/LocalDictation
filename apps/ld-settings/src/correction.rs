@@ -10,6 +10,8 @@
 
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+mod placement;
 
 use cpui::{App, AppControl, Ui, Waker};
 use ld_core::correction_protocol::{
@@ -34,6 +36,11 @@ pub struct CorrectionApp {
     pub candidates: Vec<String>,
     pub notice: String,
     pub status: String,
+    personal: Vec<String>,
+    anchor: Option<[i32; 4]>,
+    retries: u8,
+    timeout: Option<Duration>,
+    first_draw: Option<Instant>,
     incoming: Receiver<String>,
     outgoing: Sender<String>,
 }
@@ -42,6 +49,7 @@ impl CorrectionApp {
     /// gate39: candidate selection is its own method so the binding is
     /// testable without the immediate-mode UI.
     pub fn select_candidate(&mut self, candidate: &str) {
+        self.timeout = None;
         self.right = candidate.to_string();
     }
 
@@ -62,9 +70,24 @@ impl CorrectionApp {
             candidates: init.candidates.clone(),
             notice: init.notice.clone(),
             status: String::new(),
+            personal: init.personal_terms.clone(),
+            anchor: init.rect.filter(|_| init.has_rect),
+            retries: 3,
+            timeout: (init.auto_dismiss_ms > 0)
+                .then(|| Duration::from_millis(init.auto_dismiss_ms.min(600_000) as u64)),
+            first_draw: None,
             incoming,
             outgoing,
         }
+    }
+
+    fn remaining(&mut self, now: Instant, interacted: bool) -> Option<Duration> {
+        if interacted {
+            self.timeout = None;
+        }
+        let timeout = self.timeout?;
+        let start = *self.first_draw.get_or_insert(now);
+        Some(timeout.saturating_sub(now.saturating_duration_since(start)))
     }
 
     fn send(&self, action: &str, remember: bool) {
@@ -76,6 +99,12 @@ impl CorrectionApp {
 
 impl App for CorrectionApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
+        // Overriding App::update also overrides cpui's default last-window
+        // shutdown. The title-bar X must release both processes' IPC handles.
+        if app.windows().is_empty() {
+            app.quit();
+            return;
+        }
         let _ = WAKER.set(app.waker());
         while let Ok(line) = self.incoming.try_recv() {
             match parse_correction_reply(&line) {
@@ -99,35 +128,105 @@ impl App for CorrectionApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        ui.column().p(16).gap(10).children(|ui| {
-            ui.heading(format_args!("{}", self.title));
-            if !self.notice.is_empty() {
-                ui.text(format_args!("{}", self.notice));
+        if let Some(anchor) = self.anchor {
+            if placement::move_bar(anchor) || self.retries == 0 {
+                self.anchor = None;
+            } else {
+                self.retries -= 1;
+                ui.request_repaint_after(Duration::from_millis(50));
             }
-            ui.text_input(&mut self.wrong).placeholder("原词");
-            ui.text_input(&mut self.right).placeholder("正确词");
-            let candidates = self.candidates.clone();
-            for candidate in candidates {
-                if ui.button(format_args!("{candidate}")).clicked() {
-                    self.select_candidate(&candidate);
+        }
+        let input = ui.input();
+        let active = input.pressed
+            || input.down
+            || !input.keys.is_empty()
+            || !input.text.is_empty()
+            || !input.preedit.is_empty();
+        if ui.key_pressed(cpui::Key::Escape) {
+            ui.quit();
+            return;
+        }
+        if let Some(left) = self.remaining(Instant::now(), active) {
+            // Closing an untouched offer is deliberately silent. The explicit
+            // Cancel button has different learning semantics in the resident.
+            if left.is_zero() {
+                ui.quit();
+                return;
+            }
+            ui.request_repaint_after(left);
+        }
+        ui.scroll().fill().children(|ui| {
+            ui.column().w_fill().p(12).gap(8).children(|ui| {
+                ui.heading(&self.title).text_size(16);
+                if !self.notice.is_empty() {
+                    ui.text(&self.notice).text_sm();
                 }
-            }
-            ui.text("记住读法和附近的搭配，供以后推荐候选。");
-            if ui.button("应用并记住").clicked() {
-                self.send("apply", true);
-            }
-            if ui.button("仅应用").clicked() {
-                self.send("apply", false);
-            }
-            if ui.button("仅记住").clicked() {
-                self.send("remember_only", false);
-            }
-            if ui.button("取消").clicked() {
-                let _ = self.outgoing.send(format_request("cancel", "", "", false));
-            }
-            if !self.status.is_empty() {
-                ui.text(format_args!("{}", self.status));
-            }
+                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                    let original = ui
+                        .text_input(&mut self.wrong)
+                        .w_fill()
+                        .placeholder("原词")
+                        .response();
+                    ui.text("→");
+                    let revised = ui
+                        .text_input(&mut self.right)
+                        .w_fill()
+                        .placeholder("正确词")
+                        .response();
+                    if original.focused()
+                        || revised.focused()
+                        || original.changed()
+                        || revised.changed()
+                    {
+                        self.timeout = None;
+                    }
+                });
+                let mut chosen = None;
+                ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
+                    for word in &self.candidates {
+                        let button = ui.button(word);
+                        let button = if self.personal.contains(word) {
+                            button.icon(cpui::IconName::Star)
+                        } else {
+                            button
+                        };
+                        if button.clicked() {
+                            chosen = Some(word.clone());
+                        }
+                    }
+                });
+                if let Some(word) = chosen {
+                    self.select_candidate(&word);
+                }
+                if !self.status.is_empty() {
+                    ui.text(&self.status).text_sm();
+                }
+                let invalid = self.right.trim().is_empty()
+                    || self.wrong.trim().is_empty()
+                    || self.right == self.wrong;
+                ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
+                    if ui
+                        .button("应用并记住")
+                        .primary()
+                        .disabled(invalid)
+                        .clicked()
+                    {
+                        self.send("apply", true);
+                    }
+                    if ui.button("仅应用").disabled(invalid).clicked() {
+                        self.send("apply", false);
+                    }
+                    if ui.button("仅记住").disabled(invalid).clicked() {
+                        self.send("remember_only", false);
+                    }
+                    if ui.button("取消").ghost().clicked() {
+                        self.send("cancel", false);
+                    }
+                });
+                ui.text("记住读法和附近的搭配，供以后推荐候选。")
+                    .text_sm()
+                    .muted();
+            });
         });
     }
 }
@@ -148,6 +247,8 @@ fn correction_options() -> cpui::Options {
     // Opening a suggestion must leave the current typing target active.
     // Only clicking into the editor explicitly takes keyboard focus.
     cpui::Options::new("纠正上一句")
+        .size(500, 255)
+        .min_size(370, 190)
         .focused(false)
         .always_on_top(true)
 }
@@ -180,7 +281,22 @@ mod tests {
         let (_incoming_tx, incoming) = mpsc::channel();
         let (outgoing_tx, _outgoing) = mpsc::channel();
         let mut app = CorrectionApp::new(&init, incoming, outgoing_tx);
+        let now = Instant::now();
+        assert_eq!(app.remaining(now, false), Some(Duration::from_millis(4500)));
+        assert_eq!(
+            app.remaining(now + Duration::from_secs(5), false),
+            Some(Duration::ZERO)
+        );
+        assert!(_outgoing.try_recv().is_err());
         app.select_candidate("礼拜二");
+        assert!(app.remaining(now + Duration::from_secs(8), false).is_none());
+        let (_tx, rx) = mpsc::channel();
+        let (tx, _rx) = mpsc::channel();
+        let mut typing = CorrectionApp::new(&init, rx, tx);
+        assert!(typing.remaining(now, true).is_none());
+        assert!(typing
+            .remaining(now + Duration::from_secs(5), false)
+            .is_none());
         assert_eq!(app.right, "礼拜二");
     }
 

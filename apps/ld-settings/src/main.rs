@@ -28,10 +28,9 @@ fn main() -> Result<(), cpui::Error> {
         let _ = std::fs::create_dir_all(parent);
     }
     let db_path = ld_core::lexicon_path(&settings_path);
-    cpui::run(
-        ld_settings::window_options(),
-        SettingsApp::open_with_settings(db_path, settings_path),
-    )
+    let mut settings = SettingsApp::open_with_settings(db_path, settings_path);
+    settings.start_monitor();
+    cpui::run(ld_settings::window_options(), settings)
 }
 
 /// `--correction`: one `init` line on stdin, request lines on stdout, reply
@@ -60,12 +59,18 @@ fn run_correction_mode() -> Result<(), cpui::Error> {
     let (outgoing_tx, outgoing_rx) = mpsc::channel::<String>();
     {
         std::thread::spawn(move || {
-            let mut reader = std::io::stdin();
+            let reader = std::io::stdin();
             let mut line = String::new();
             loop {
                 line.clear();
                 match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => {
+                        // Never keep a stale correction surface after losing the
+                        // only process which can verify and apply this session.
+                        let _ = incoming_tx.send(String::from(r#"{"action":"close"}"#));
+                        ld_settings::correction::wake_ui();
+                        break;
+                    }
                     Ok(_) => {
                         let trimmed = line.trim().to_string();
                         if !trimmed.is_empty() {
@@ -79,8 +84,10 @@ fn run_correction_mode() -> Result<(), cpui::Error> {
     }
     std::thread::spawn(move || {
         let stdout = std::io::stdout();
-        let mut handle = stdout.lock();
+        // An idle reader must not hold the runtime stdout lock at window
+        // shutdown. Take it only for a single reply, including the flush.
         for line in outgoing_rx.iter() {
+            let mut handle = stdout.lock();
             let _ = writeln!(handle, "{line}");
             let _ = handle.flush();
         }

@@ -16,6 +16,7 @@ pub mod correction;
 mod dashboard;
 pub use dashboard::window_options;
 mod literal_rules_editor;
+mod monitor;
 mod multiline;
 #[cfg(test)]
 mod view_benchmark;
@@ -105,6 +106,7 @@ pub struct GeneralState {
 pub struct SettingsApp {
     pub db: LexiconDb,
     view: vocabulary::ViewCache,
+    monitor: Option<monitor::Monitor>,
     pub page: Page,
     pub lexicon: LexiconState,
     pub preview: PreviewState,
@@ -142,6 +144,7 @@ impl SettingsApp {
         let mut app = Self {
             db,
             view: Default::default(),
+            monitor: None,
             page: Page::Overview,
             lexicon: LexiconState::default(),
             preview: PreviewState::default(),
@@ -699,6 +702,7 @@ impl App for SettingsApp {
                     self.reload_voice();
                 }
             }
+            self.update_status(ui, previous_page != self.page);
             self.poll_binding_detection(ui);
             ui.column().fill().children(|ui| {
                 if matches!(

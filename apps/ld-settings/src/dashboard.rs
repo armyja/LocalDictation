@@ -58,28 +58,55 @@ impl SettingsApp {
         ui.scroll().fill().children(|ui| {
             ui.column().w_fill().p(24).gap(16).children(|ui| {
                 ui.heading("概览");
+                ui.text(self.runtime_label(false));
                 ui.card().children(|ui| {
                     ui.column().w_fill().gap(10).children(|ui| {
                         ui.text("已保存的听写键").muted().text_sm();
                         ui.heading(&key).text_size(25);
                         ui.text(&action);
-                        ui.row().gap(8).items_center().children(|ui|{
-                            if ui.button("更改听写键").icon(IconName::Keyboard).primary().clicked(){self.page=Page::DictationKeys;}
-                            if ui.button("调整上屏与润色").outline().clicked(){self.page=Page::General;}
+                        ui.row().gap(8).items_center().children(|ui| {
+                            if ui
+                                .button("更改听写键")
+                                .icon(IconName::Keyboard)
+                                .primary()
+                                .clicked()
+                            {
+                                self.page = Page::DictationKeys;
+                            }
+                            if ui.button("调整上屏与润色").outline().clicked() {
+                                self.page = Page::General;
+                            }
                         });
                     });
                 });
                 ui.heading("在文本框里试一试").text_size(17);
-                ui.text("启动 ld-windows.exe 后，打开记事本，把光标放在空白行。用上面的按键说一句话，检查定稿。关闭设置不会退出听写。");
+                ui.text("启动 ld-windows.exe 后，打开记事本，在空白行用听写键说一句话，核对定稿。");
                 ui.card().children(|ui| {
-                    ui.column().w_fill().gap(10).children(|ui|{
-                        for (label,help,page,icon) in [
-                            ("管理词库","让人名、品牌和缩写更容易被识别。",Page::Lexicon,IconName::List),
-                            ("设置替换","把指定的说法换成固定文字。",Page::LiteralRules,IconName::Replace),
-                            ("创建模板","用一句口令插入一段常用内容。",Page::VoiceTemplates,IconName::FileText),
+                    ui.column().w_fill().gap(10).children(|ui| {
+                        for (label, help, page, icon) in [
+                            (
+                                "管理词库",
+                                "让人名、品牌和缩写更容易被识别。",
+                                Page::Lexicon,
+                                IconName::List,
+                            ),
+                            (
+                                "设置替换",
+                                "把指定的说法换成固定文字。",
+                                Page::LiteralRules,
+                                IconName::Replace,
+                            ),
+                            (
+                                "创建模板",
+                                "用一句口令插入一段常用内容。",
+                                Page::VoiceTemplates,
+                                IconName::FileText,
+                            ),
                         ] {
-                            ui.row().items_center().gap(12).children(|ui|{
-                                if ui.button(label).icon(icon).outline().clicked(){self.page=page;}
+                            ui.row().items_center().gap(12).children(|ui| {
+                                if ui.button(label).icon(icon).outline().clicked() {
+                                    self.page = page;
+                                }
                                 ui.text(help).muted();
                             });
                         }

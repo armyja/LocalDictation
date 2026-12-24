@@ -20,6 +20,8 @@ pub const ID_TRAY_CANCEL: usize = 101;
 pub const ID_TRAY_ADMIN: usize = 102;
 pub const ID_TRAY_EXIT: usize = 103;
 pub const ID_TRAY_SETTINGS: usize = 104;
+pub const ID_TRAY_MODE: usize = 105;
+pub const ID_TRAY_DATA: usize = 106;
 
 /// One tray menu row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,12 +40,14 @@ pub struct TrayMenuItem {
 pub enum TrayCommand {
     Cancel,
     Settings,
+    SwitchMode,
+    DataFolder,
     Admin,
     Exit,
 }
 
 /// The tray menu specification in display order (W2's expected layout):
-/// 取消听写 / 设置 / 以管理员身份重新启动 / separator / 退出 LocalDictation.
+/// Keep cancel and settings first, followed by quick actions and lifecycle controls.
 pub fn tray_menu_items() -> Vec<TrayMenuItem> {
     vec![
         TrayMenuItem {
@@ -54,6 +58,16 @@ pub fn tray_menu_items() -> Vec<TrayMenuItem> {
         TrayMenuItem {
             id: ID_TRAY_SETTINGS,
             text: "设置",
+            separator: false,
+        },
+        TrayMenuItem {
+            id: ID_TRAY_MODE,
+            text: "切换录音方式",
+            separator: false,
+        },
+        TrayMenuItem {
+            id: ID_TRAY_DATA,
+            text: "打开数据目录",
             separator: false,
         },
         TrayMenuItem {
@@ -80,6 +94,8 @@ pub fn tray_command(id: usize) -> Option<TrayCommand> {
     match id {
         ID_TRAY_CANCEL => Some(TrayCommand::Cancel),
         ID_TRAY_SETTINGS => Some(TrayCommand::Settings),
+        ID_TRAY_MODE => Some(TrayCommand::SwitchMode),
+        ID_TRAY_DATA => Some(TrayCommand::DataFolder),
         ID_TRAY_ADMIN => Some(TrayCommand::Admin),
         ID_TRAY_EXIT => Some(TrayCommand::Exit),
         _ => None,
@@ -144,6 +160,8 @@ mod tests {
             vec![
                 item(ID_TRAY_CANCEL, "取消听写"),
                 item(ID_TRAY_SETTINGS, "设置"),
+                item(ID_TRAY_MODE, "切换录音方式"),
+                item(ID_TRAY_DATA, "打开数据目录"),
                 item(ID_TRAY_ADMIN, "以管理员身份重新启动"),
                 TrayMenuItem {
                     id: 0,
@@ -181,12 +199,16 @@ mod tests {
         for command in [
             TrayCommand::Cancel,
             TrayCommand::Settings,
+            TrayCommand::SwitchMode,
+            TrayCommand::DataFolder,
             TrayCommand::Admin,
             TrayCommand::Exit,
         ] {
             let id = match command {
                 TrayCommand::Cancel => ID_TRAY_CANCEL,
                 TrayCommand::Settings => ID_TRAY_SETTINGS,
+                TrayCommand::SwitchMode => ID_TRAY_MODE,
+                TrayCommand::DataFolder => ID_TRAY_DATA,
                 TrayCommand::Admin => ID_TRAY_ADMIN,
                 TrayCommand::Exit => ID_TRAY_EXIT,
             };
@@ -195,7 +217,7 @@ mod tests {
                 "command {command:?} (id {id}) has no menu item"
             );
         }
-        assert_eq!(item_ids.len(), 4);
+        assert_eq!(item_ids.len(), 6);
     }
 
     #[test]
@@ -272,5 +294,44 @@ mod tests {
         assert_eq!(tray_command(ID_TRAY_SETTINGS), Some(TrayCommand::Settings));
         assert_eq!(tray_command(ID_TRAY_ADMIN), Some(TrayCommand::Admin));
         assert_eq!(tray_command(ID_TRAY_EXIT), Some(TrayCommand::Exit));
+    }
+}
+
+/// Only offer a mode switch at a session boundary.
+pub fn mode_action(
+    s: ld_core::desktop_status::Status,
+) -> Option<(ld_core::voice_settings::DictationMode, &'static str)> {
+    use ld_core::voice_settings::DictationMode::{Hold, Toggle};
+    if s.phase != ld_core::desktop_status::Phase::Ready {
+        return None;
+    }
+    Some(match s.mode {
+        Hold => (Toggle, "切换为按一次开始"),
+        Toggle => (Hold, "切换为按住说话"),
+    })
+}
+#[test]
+fn only_idle_menu_can_switch_mode() {
+    use ld_core::{
+        desktop_status::{Phase, Status},
+        voice_settings::DictationMode::*,
+    };
+    let mut s = Status {
+        phase: Phase::Ready,
+        binding: Default::default(),
+        mode: Hold,
+        listening: None,
+    };
+    assert_eq!(mode_action(s).unwrap().0, Toggle);
+    s.mode = Toggle;
+    assert_eq!(mode_action(s).unwrap().0, Hold);
+    for phase in [
+        Phase::Recording,
+        Phase::Finishing,
+        Phase::Loading,
+        Phase::Unavailable,
+    ] {
+        s.phase = phase;
+        assert_eq!(mode_action(s), None);
     }
 }

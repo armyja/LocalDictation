@@ -152,6 +152,7 @@ impl EngineCache {
 }
 
 pub struct WsServerHandle {
+    listening: Arc<AtomicBool>,
     idle_seconds: Arc<AtomicU64>,
     #[cfg(test)]
     probe: Arc<Probe>,
@@ -161,6 +162,13 @@ pub struct WsServerHandle {
 }
 
 impl WsServerHandle {
+    pub fn listening_port(&self) -> Option<u16> {
+        (self.listening.load(Ordering::Acquire)
+            && self.thread.as_ref().is_some_and(|job| !job.is_finished())
+            && !self.shutdown.load(Ordering::Relaxed))
+        .then_some(self.port)
+    }
+
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -193,6 +201,8 @@ impl Drop for WsServerHandle {
 /// model loading.
 pub fn spawn(model_dir: PathBuf, port: u16) -> WsServerHandle {
     let shutdown = Arc::new(AtomicBool::new(false));
+    let listening = Arc::new(AtomicBool::new(false));
+    let bound = listening.clone();
     let flag = Arc::clone(&shutdown);
     let idle_seconds = Arc::new(AtomicU64::new(
         ld_core::voice_settings::DEFAULT_SERVER_IDLE_SECONDS,
@@ -204,6 +214,7 @@ pub fn spawn(model_dir: PathBuf, port: u16) -> WsServerHandle {
     let monitor = probe.clone();
     let thread = thread::spawn(move || {
         run_server(
+            bound,
             model_dir,
             port,
             flag,
@@ -213,6 +224,7 @@ pub fn spawn(model_dir: PathBuf, port: u16) -> WsServerHandle {
         )
     });
     WsServerHandle {
+        listening,
         idle_seconds,
         #[cfg(test)]
         probe,
@@ -237,6 +249,7 @@ pub fn reconfigure(
 }
 
 fn run_server(
+    bound: Arc<AtomicBool>,
     model_dir: PathBuf,
     port: u16,
     shutdown: Arc<AtomicBool>,
@@ -272,6 +285,7 @@ fn run_server(
     if listener.set_nonblocking(true).is_err() {
         return;
     }
+    bound.store(true, Ordering::Release);
     note(&format!(
         "diag ws server listening port={port} model={MODEL_ID}"
     ));
@@ -1264,10 +1278,12 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(50));
         }
+        assert_eq!(server.listening_port(), None);
         drop(reservation);
         let mut peers: Vec<_> = (0..MAX_CLIENTS)
             .map(|_| connect_local(addr.port(), "/v1/realtime"))
             .collect();
+        assert_eq!(server.listening_port(), Some(addr.port()));
         while server.probe.model.lock().unwrap().strong_count() < MAX_CLIENTS + 1 {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(20));

@@ -461,6 +461,7 @@ impl SettingsApp {
         ui.scroll().fill().children(|ui| {
             ui.column().w_fill().p(20).gap(12).children(|ui|{
                 ui.heading("本机服务");
+                ui.text(self.runtime_label(true));
                 ui.text("供其他应用调用离线语音识别。日常桌面听写无需开启。");
                 ui.card().children(|ui| {
                     ui.column().gap(8).children(|ui| {
@@ -506,10 +507,15 @@ impl SettingsApp {
                         });
                     });
                 });
-                ui.heading("连接方式").text_size(17);
-                ui.text(format_args!("ws://127.0.0.1:{}/v1/realtime",self.voice.settings.server_port)).mono();
+                let port=self.active_port();
+                ui.heading(if port.is_some() {"当前连接地址"} else {"配置地址 · 未确认监听"}).text_size(17);
+                let endpoint=port.unwrap_or(self.voice.settings.server_port);
+                ui.text(format_args!("ws://127.0.0.1:{endpoint}/v1/realtime")).mono();
+                if port.is_some() && (!self.voice.settings.server_enabled || endpoint!=self.voice.settings.server_port) {
+                    ui.text("当前监听与保存的配置不同。请以运行状态为准，切换可能需要等待听写结束。").text_sm();
+                }
                 ui.text("仅监听本机，跨机请使用 SSH 隧道。服务跳过桌面词库、改口整理与 LLM 润色。").muted();
-                ui.text("以上为已保存的配置。端口被占用时会重试。协议与跨机示例见 docs/rust-asr-tunnel.md。").text_sm().muted();
+                ui.text("端口被占用时会重试。协议与跨机示例见 docs/rust-asr-tunnel.md。").text_sm().muted();
             });
         });
     }

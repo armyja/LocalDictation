@@ -223,6 +223,10 @@ unsafe extern "system" {
     fn CreatePopupMenu() -> Hmenu;
     fn DestroyMenu(menu: Hmenu) -> i32;
     fn AppendMenuW(menu: Hmenu, flags: u32, item: usize, text: *const u16) -> i32;
+    fn SetPropW(hwnd: Hwnd, key: *const u16, value: isize) -> i32;
+    fn RemovePropW(hwnd: Hwnd, key: *const u16) -> isize;
+    fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
+    fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     fn RegisterHotKey(hwnd: Hwnd, id: i32, modifiers: u32, key: u32) -> i32;
@@ -314,7 +318,12 @@ fn post_event(event: UiEvent) {
     }
 }
 
+thread_local! {
+    static RESIDENT: std::cell::Cell<Option<ld_core::desktop_status::Status>> = const { std::cell::Cell::new(None) };
+}
+
 pub struct NativeWindow {
+    published_key: Option<Vec<u16>>,
     hwnd: Hwnd,
     data: NotifyIconDataW,
     idle_icon: Hicon,
@@ -326,7 +335,7 @@ pub struct NativeWindow {
 
 impl NativeWindow {
     pub fn create() -> Result<Self, String> {
-        let class_name = wide("LocalDictationP2Window");
+        let class_name = wide(ld_core::desktop_status::WINDOW_CLASS);
         let instance = unsafe { GetModuleHandleW(null()) };
         if instance == 0 {
             return Err(last_error("GetModuleHandleW"));
@@ -417,6 +426,7 @@ impl NativeWindow {
             },
             idle_icon,
             recording_icon,
+            published_key: None,
             listening: false,
             correction_key: false,
             word_keys: false,
@@ -483,6 +493,25 @@ impl NativeWindow {
                 "选词快捷键冲突",
                 "有快捷键被占用。请释放 Ctrl+Alt+F5 至 F7 后重新开启选词。",
             );
+        }
+    }
+
+    /// Only expose the typed summary. Diagnostics, recognition output and
+    /// window titles must never become readable properties.
+    pub fn publish(&mut self, key: &[u16], status: ld_core::desktop_status::Status) {
+        if RESIDENT.get() == Some(status) {
+            return;
+        }
+        RESIDENT.set(Some(status));
+        if unsafe { SetPropW(self.hwnd, key.as_ptr(), status.pack() as isize) } != 0 {
+            if self.published_key.is_none() {
+                self.published_key = Some(key.to_vec());
+            }
+        } else {
+            unsafe {
+                RemovePropW(self.hwnd, key.as_ptr());
+            }
+            crate::app::note_error("status property unavailable");
         }
     }
 
@@ -556,6 +585,10 @@ impl NativeWindow {
             self.correction_key(false);
             unsafe {
                 Shell_NotifyIconW(NIM_DELETE, &self.data);
+                if let Some(key) = self.published_key.take() {
+                    RemovePropW(self.hwnd, key.as_ptr());
+                }
+                RESIDENT.set(None);
                 KillTimer(self.hwnd, 1);
                 DestroyWindow(self.hwnd);
             }
@@ -706,7 +739,6 @@ unsafe extern "system" fn window_proc(
             // One open per physical right-click (release only); see
             // `tray_menu::tray_menu_event` for why button-down is excluded.
             if tray_menu_event(event) {
-                post_event(UiEvent::Cancel);
                 show_menu(hwnd);
             }
             return 0;
@@ -736,6 +768,8 @@ unsafe extern "system" fn window_proc(
             match tray_command(w_param & 0xFFFF) {
                 Some(TrayCommand::Cancel) => post_event(UiEvent::Cancel),
                 Some(TrayCommand::Settings) => post_event(UiEvent::OpenSettings),
+                // These new actions only accept a choice returned by TrackPopupMenu.
+                Some(TrayCommand::SwitchMode | TrayCommand::DataFolder) => {}
                 Some(TrayCommand::Admin) => post_event(UiEvent::Admin),
                 Some(TrayCommand::Exit) => post_event(UiEvent::Exit),
                 None => {}
@@ -780,23 +814,47 @@ unsafe fn show_menu(hwnd: Hwnd) {
     if menu == 0 {
         return;
     }
-    // Build every row from the pure tray-menu specification so the item list
-    // can never drift from the dispatcher's ID mapping (and the Mac tests
-    // pin it): 取消听写 / 设置 / 以管理员身份重新启动 / separator / 退出.
+    let status = RESIDENT.get();
+    if let Some(state) = status {
+        let text = wide(&state.summary());
+        AppendMenuW(menu, 1, 0, text.as_ptr()); // MF_GRAYED
+        AppendMenuW(menu, 0x0800, 0, null());
+    }
+    let action = status.and_then(ld_windows::tray_menu::mode_action);
     for entry in tray_menu_items() {
         if entry.separator {
             AppendMenuW(menu, 0x0800, 0, null());
         } else {
-            let text = wide(entry.text);
-            AppendMenuW(menu, 0, entry.id, text.as_ptr());
+            let is_mode = matches!(tray_command(entry.id), Some(TrayCommand::SwitchMode));
+            let label = if is_mode {
+                action.map_or(entry.text, |(_, label)| label)
+            } else {
+                entry.text
+            };
+            let text = wide(label);
+            AppendMenuW(
+                menu,
+                u32::from(is_mode && action.is_none()),
+                entry.id,
+                text.as_ptr(),
+            );
         }
     }
     let mut point = Point { x: 0, y: 0 };
     GetCursorPos(&mut point);
     SetForegroundWindow(hwnd);
     let command = TrackPopupMenu(menu, 0x0100 | 0x0002, point.x, point.y, 0, hwnd, null());
-    if command != 0 {
-        PostMessageW(hwnd, WM_COMMAND, command as usize, 0);
+    match tray_command(command as usize) {
+        Some(TrayCommand::SwitchMode) => {
+            if let Some((mode, _)) = action {
+                post_event(UiEvent::SwitchMode(mode));
+            }
+        }
+        Some(TrayCommand::DataFolder) => post_event(UiEvent::DataFolder),
+        Some(_) => {
+            PostMessageW(hwnd, WM_COMMAND, command as usize, 0);
+        }
+        None => {}
     }
     PostMessageW(hwnd, 0, 0, 0); // WM_NULL lets the menu dismiss normally.
     DestroyMenu(menu);
@@ -1019,6 +1077,10 @@ pub fn replace_selection_em_replace(hwnd: Hwnd, text: &[u16]) -> Result<(), Stri
 }
 
 pub fn gui_thread_focus() -> Option<(Hwnd, Hwnd)> {
+    foreground_info().map(|info| (info.active, info.focus))
+}
+
+fn foreground_info() -> Option<GuiThreadInfo> {
     let foreground = unsafe { GetForegroundWindow() };
     if foreground == 0 {
         return None;
@@ -1043,7 +1105,39 @@ pub fn gui_thread_focus() -> Option<(Hwnd, Hwnd)> {
             bottom: 0,
         },
     };
-    (unsafe { GetGUIThreadInfo(thread_id, &mut info) } != 0).then_some((info.active, info.focus))
+    (unsafe { GetGUIThreadInfo(thread_id, &mut info) } != 0).then_some(info)
+}
+
+/// A placement hint only. Never use a rectangle to authorize a write.
+pub fn correction_anchor(active: Hwnd, control: Hwnd) -> Option<[i32; 4]> {
+    let info = foreground_info()?;
+    if control == 0 || info.active != active || info.focus != control {
+        return None;
+    }
+    let rc = info.caret_rect;
+    if info.caret == control && rc.bottom > rc.top {
+        let mut a = Point {
+            x: rc.left,
+            y: rc.top,
+        };
+        let mut b = Point {
+            x: rc.right,
+            y: rc.bottom,
+        };
+        if unsafe { ClientToScreen(control, &mut a) != 0 && ClientToScreen(control, &mut b) != 0 } {
+            return Some([a.x, a.y, b.x, b.y]);
+        }
+    }
+    let mut bounds = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { GetWindowRect(control, &mut bounds) } == 0 || bounds.bottom <= bounds.top {
+        return None;
+    }
+    Some([bounds.left, bounds.top, bounds.right, bounds.bottom])
 }
 
 /// Process id owning `hwnd`, or `None` when the query fails.

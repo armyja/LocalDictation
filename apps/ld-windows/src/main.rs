@@ -75,6 +75,9 @@ pub(crate) mod app {
         Exit,
         Admin,
         OpenSettings,
+        DataFolder,
+        SwitchMode(DictationMode),
+        ModeSaved(Result<(), String>),
         CorrectionReady(Box<PendingCorrection>),
         CorrectLast,
         VadUnavailable,
@@ -965,7 +968,26 @@ pub(crate) mod app {
         let mut quit = false;
         let mut loop_error = None;
 
+        let mut saving_mode = false;
+        let status_key = ld_core::desktop_status::property_key(&settings_path);
         while !quit {
+            use ld_core::desktop_status::{Phase, Status};
+            let phase = match &session {
+                Some(live) if live.finalizing => Phase::Finishing,
+                Some(_) => Phase::Recording,
+                None if ready => Phase::Ready,
+                None if model_loading => Phase::Loading,
+                None => Phase::Unavailable,
+            };
+            window.publish(
+                &status_key,
+                Status {
+                    phase,
+                    binding: voice_settings.hotkey,
+                    mode: voice_settings.mode,
+                    listening: ws_server.as_ref().and_then(|s| s.listening_port()),
+                },
+            );
             match window.pump_messages() {
                 Ok(true) => {}
                 Ok(false) => break,
@@ -1180,6 +1202,59 @@ pub(crate) mod app {
                                 window.quit_message_loop();
                             }
                             Err(error) => window.notify("管理员重启失败", &error),
+                        }
+                    }
+                    UiEvent::SwitchMode(mode) => {
+                        if session.is_some() || !ready || saving_mode {
+                            window.notify("录音方式未更改", "请在听写空闲时切换。");
+                        } else {
+                            let path = settings_path.clone();
+                            let ui = ui_sender.clone();
+                            let job = std::thread::Builder::new()
+                                .name("ld-save-mode".into())
+                                .spawn(move || {
+                                    let result =
+                                        ld_core::voice_settings::save_dictation_mode(&path, mode)
+                                            .map_err(|e| e.to_string());
+                                    let _ = ui.send(UiEvent::ModeSaved(result));
+                                });
+                            saving_mode = job.is_ok();
+                            if !saving_mode {
+                                window.notify("录音方式未更改", "无法启动设置保存任务。");
+                            }
+                        }
+                    }
+                    UiEvent::ModeSaved(result) => {
+                        saving_mode = false;
+                        match result {
+                            Ok(()) => {
+                                settings_reload.applied = None;
+                                window.notify(
+                                    "录音方式已保存",
+                                    "在听写空闲时应用，可在设置概览核对。",
+                                );
+                            }
+                            Err(e) => window.notify("保存录音方式失败", &e),
+                        }
+                    }
+                    UiEvent::DataFolder => {
+                        if let (Some(dir), Some(root)) = (
+                            settings_path
+                                .parent()
+                                .filter(|d| d.is_absolute() && d.is_dir()),
+                            std::env::var_os("SystemRoot")
+                                .map(PathBuf::from)
+                                .filter(|p| p.is_absolute()),
+                        ) {
+                            if std::process::Command::new(root.join("explorer.exe"))
+                                .arg(dir)
+                                .spawn()
+                                .is_err()
+                            {
+                                window.notify("无法打开数据目录", "请在设置的关于页查看位置。");
+                            }
+                        } else {
+                            window.notify("数据目录尚未创建", "首次保存设置后再试。");
                         }
                     }
                     UiEvent::OpenSettings => {
@@ -2343,18 +2418,24 @@ pub(crate) mod app {
         // gate35: the keyboard tier's apply state is captured once, after the
         // commit write, and travels owned into the correction-bar thread.
         let apply_state = target.capture_apply_state();
+        let rect = win32::correction_anchor(active, control);
         let init = ld_core::correction_protocol::CorrectionInit {
             wrong: suggestion.wrong.clone(),
             right: String::new(),
             candidates: suggestion.candidates.clone(),
-            personal_terms: profile.personal_terms().to_vec(),
+            personal_terms: suggestion
+                .candidates
+                .iter()
+                .filter(|term| profile.personal_terms().contains(term))
+                .cloned()
+                .collect(),
             notice: String::new(),
             replace_mode: "native".into(),
             title_prefix: "刚才".into(),
             hide_expand: true,
             auto_dismiss_ms: 4500,
-            rect: None,
-            has_rect: false,
+            rect,
+            has_rect: rect.is_some(),
         };
         let channel = spawn_correction_session(
             settings_path.to_path_buf(),
@@ -2740,6 +2821,9 @@ pub(crate) mod app {
                 }
             }
             forward_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+            // Wake even if another debug sender still owns a channel clone.
+            // EOF is not a user rejection and must not train the dictionary.
+            let _ = forward_tx.send(String::new());
         });
         let thread_alive = std::sync::Arc::clone(&alive);
         std::thread::spawn(move || {
@@ -2760,6 +2844,9 @@ pub(crate) mod app {
                 db.remember_reading(wrong, right, &app_id, tokens)
             };
             while let Ok(line) = line_rx.recv() {
+                if line.is_empty() && !thread_alive.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 let request =
                     match ld_core::correction_protocol::parse_correction_request(line.trim()) {
                         Ok(request) => request,
