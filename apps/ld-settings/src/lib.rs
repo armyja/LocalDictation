@@ -58,6 +58,7 @@ pub struct LexiconState {
     pub learning_enabled: bool,
     correction_shortcut: bool,
     word_shortcuts: bool,
+    context_hotwords: bool,
     pub learning_status: String,
     reveal_saved: bool,
     saved_group: Option<String>,
@@ -159,6 +160,12 @@ impl SettingsApp {
         app.lexicon.word_shortcuts =
             ld_core::settings_write::read_boolean_setting(&settings_path, "word_shortcuts", false)
                 .unwrap_or(false);
+        app.lexicon.context_hotwords = ld_core::settings_write::read_boolean_setting(
+            &settings_path,
+            "context_hotwords",
+            false,
+        )
+        .unwrap_or(false);
         // Load the saved learning choice.
         match ld_core::read_learning_enabled(&settings_path) {
             Ok(value) => app.lexicon.learning_enabled = value,
@@ -803,6 +810,7 @@ impl SettingsApp {
         let mut query = self.lexicon.query.clone();
         let mut new_term = self.lexicon.new_term.clone();
         let mut learning_enabled = self.lexicon.learning_enabled;
+        let mut context_words = self.lexicon.context_hotwords;
         let mut word_keys = self.lexicon.word_shortcuts;
         let mut shortcut = self.lexicon.correction_shortcut;
         let mut add = false;
@@ -815,6 +823,8 @@ impl SettingsApp {
                 "让听写更容易识别姓名、专有词和缩写。要改写已经识别出来的文字，请用「文本替换」。",
             )
             .text_sm();
+            ui.checkbox(&mut context_words,"按光标附近内容和当前应用的近期听写优先选词");
+            if context_words {ui.text("在支持的输入框本地取词。近期两句仅启用个人学习时使用，切换应用清空。").text_sm();}
             ui.checkbox(&mut word_keys, "选中短词后用 Ctrl+Alt+F7 加入个人词库");
             if word_keys {
                 ui.text("Ctrl+Alt+F6 仅本次应用使用，切换听写应用或 30 分钟后失效。Ctrl+Alt+F5 忘记快捷添加的词。").text_sm();
@@ -826,7 +836,7 @@ impl SettingsApp {
                 )
                 .text_sm();
                 ui.text(
-                    "两次独立听写改成同一近音词，且无冲突，才可能自动替换。可在词库中编辑或移除。",
+                    "同一应用两次把同一读音改为新英文专名，只作候选。汉字近音词无冲突时才可能自动替换。",
                 )
                 .text_sm();
                 ui.checkbox(&mut shortcut, "有候选时允许 Ctrl+Alt+F8 纠正上一句");
@@ -928,6 +938,14 @@ impl SettingsApp {
         }
         if learning_enabled != self.lexicon.learning_enabled {
             self.set_learning_enabled(learning_enabled);
+        }
+        if context_words != self.lexicon.context_hotwords {
+            if let Some(path) = &self.settings_path {
+                match ld_core::save_boolean_setting(path, "context_hotwords", context_words) {
+                    Ok(()) => self.lexicon.context_hotwords = context_words,
+                    Err(e) => self.lexicon.learning_status = format!("上下文热词保存失败：{e}"),
+                }
+            }
         }
         if word_keys != self.lexicon.word_shortcuts {
             if let Some(path) = &self.settings_path {

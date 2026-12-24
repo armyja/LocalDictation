@@ -486,6 +486,7 @@ pub struct RuntimeProfile {
     pub(crate) settings: RuntimeSettings,
     compiled: CompiledCorrections,
     learned_hotwords: Vec<String>,
+    pinned: Vec<String>,
     personal_terms: Vec<String>,
     uses_hotwords: bool,
     // finalize::Profile payloads (own the terms for this profile).
@@ -639,9 +640,16 @@ impl RuntimeProfile {
             term_last_used.insert(entry.term.clone(), entry.last_used_at);
         }
 
+        let mut pinned: Vec<_> = entries
+            .iter()
+            .filter(|e| e.disabled == 0 && e.domain == "shortcut" && e.source == "manual")
+            .collect();
+        pinned.sort_by_key(|e| std::cmp::Reverse(e.last_used_at));
+        let pinned = pinned.into_iter().take(8).map(|e| e.term.clone()).collect();
         Ok(Self {
             settings,
             compiled,
+            pinned,
             learned_hotwords,
             personal_terms: personal_terms.into_iter().collect(),
             uses_hotwords,
@@ -834,13 +842,67 @@ impl RuntimeProfile {
     /// `session_terms_for_app(context, process_name)`: the exact list W2
     /// passes to `engine.open(hotwords)`.
     /// gate18+: the runtime learning gate callers check before learning writes.
+    pub fn dynamic_words_enabled(&self) -> bool {
+        self.settings.context_hotwords
+    }
+
     pub fn learning_enabled(&self) -> bool {
         self.settings.learning_enabled
     }
 
     pub fn session_terms_for_app(&self, context: &str, process_name: &str) -> Vec<String> {
         let process = process_name.trim().to_lowercase();
-        let mut terms = self.ranked_terms(context, CODE_PROCESSES.contains(&process.as_str()));
+        let terms = self.ranked_terms(context, CODE_PROCESSES.contains(&process.as_str()));
+        self.with_letters(terms)
+    }
+
+    /// Each stream gets a fresh list. Keep the acoustic budget independent
+    /// from the size of the personal dictionary and the built-in letter list.
+    pub fn desktop_terms(
+        &self,
+        context: &str,
+        recent: &str,
+        process_name: &str,
+        temporary: &[String],
+    ) -> Vec<String> {
+        let process = process_name.trim().to_lowercase();
+        let dynamic = self.settings.context_hotwords && !process.is_empty();
+        let mut terms = Vec::new();
+        let mut seen = BTreeSet::new();
+        Self::push_terms(&mut terms, &mut seen, temporary.iter().cloned(), 8);
+        Self::push_terms(&mut terms, &mut seen, self.pinned.iter().cloned(), 8);
+        if dynamic {
+            // A recognition error in a previous sentence must not invent a new term.
+            // Only the verified caret context may introduce an unseen technical name.
+            let technical = context
+                .split(|c: char| c.is_whitespace() || !c.is_ascii() || ",;()[]".contains(c))
+                .rev()
+                .filter(|s| {
+                    crate::lexicon_store::is_short_word(s)
+                        && s.len() <= 20
+                        && s.bytes().any(|b| b.is_ascii_uppercase())
+                })
+                .map(str::to_owned);
+            Self::push_terms(&mut terms, &mut seen, technical, 4);
+            if self.settings.learning_enabled && !recent.is_empty() {
+                let hint = recent.to_lowercase();
+                let matches = self
+                    .learned_hotwords
+                    .iter()
+                    .filter(|s| hint.contains(&s.to_lowercase()))
+                    .cloned();
+                Self::push_terms(&mut terms, &mut seen, matches, 4);
+            }
+        }
+        let rest = self.ranked_terms(
+            if dynamic { context } else { "" },
+            CODE_PROCESSES.contains(&process.as_str()),
+        );
+        Self::push_terms(&mut terms, &mut seen, rest.into_iter(), 24);
+        self.with_letters(terms)
+    }
+
+    fn with_letters(&self, mut terms: Vec<String>) -> Vec<String> {
         if self.settings.letter_hotwords {
             let extra: Vec<&str> = self
                 .settings
@@ -1431,6 +1493,34 @@ impl RuntimeProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_terms_limit_context_and_prioritize_explicit_words() {
+        let (_dir, db) = temp_suggest_db("desktop-terms");
+        db.selected_word("Lovox", "editor", false).unwrap();
+        db.add_hotword("Silero", "", "", "", "manual", "", "", "")
+            .unwrap();
+        let mut cfg = suggest_settings();
+        cfg.letter_hotwords = false;
+        cfg.learning_enabled = true;
+        cfg.hotwords = (0..24).map(|i| format!("pkg{i}")).collect();
+        let get = |cfg: RuntimeSettings| {
+            RuntimeProfile::build(cfg, &db, &[]).unwrap().desktop_terms(
+                "这次用Qwen3-ASR 参考 abc@Site.com C:/Private Github/Repo",
+                "Silero Unknown",
+                "editor",
+                &["Lovox".into(), "NPU".into()],
+            )
+        };
+        cfg.context_hotwords = false;
+        let off = get(cfg.clone());
+        assert_eq!(&off[..3], ["Lovox", "NPU", "pkg0"]);
+        cfg.context_hotwords = true;
+        let terms = get(cfg);
+        assert_eq!(&terms[..5], ["Lovox", "NPU", "Qwen3-ASR", "Silero", "pkg0"]);
+        assert_eq!(terms.len(), 24);
+        assert_eq!(terms.iter().collect::<BTreeSet<_>>().len(), 24);
+    }
 
     #[test]
     fn personal_terms_survive_invalid_config_and_duplicate_context() {

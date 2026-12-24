@@ -3427,29 +3427,36 @@ pub(crate) mod app {
                                     }
                                 }
                             }
-                            let allowed = !template
-                                && profile.learning_enabled()
+                            let eligible = !template
+                                && !process_name.is_empty()
                                 && !profile
                                     .db()
                                     .is_app_history_disabled(&process_name)
                                     .unwrap_or(true);
+                            let allowed = eligible && profile.learning_enabled();
                             rolling_context.select_application(allowed.then_some(&process_name));
                             let hotwords = if template {
                                 Vec::new()
                             } else {
-                                let mut terms =
-                                    profile.session_terms_for_app(&context, &process_name);
-                                if !temporary.is_empty()
+                                let temp = if eligible
+                                    && !temporary.is_empty()
                                     && words::enabled(settings_path)
-                                    && !profile
-                                        .db()
-                                        .is_app_history_disabled(&process_name)
-                                        .unwrap_or(true)
                                 {
-                                    terms.retain(|s| !temporary.contains(s));
-                                    terms.splice(0..0, temporary);
-                                }
-                                terms
+                                    &temporary[..]
+                                } else {
+                                    &[]
+                                };
+                                let recent = if allowed && profile.dynamic_words_enabled() {
+                                    rolling_context.candidate_hint()
+                                } else {
+                                    String::new()
+                                };
+                                profile.desktop_terms(
+                                    if eligible { &context } else { "" },
+                                    &recent,
+                                    &process_name,
+                                    temp,
+                                )
                             };
                             let mut stream = engine.open(&hotwords);
                             let stock_desktop = !template
