@@ -66,6 +66,7 @@ fn cancel_during_first_packet(worker: &Worker, pcm: &[i16]) {
     worker
         .commands
         .send(WorkerCommand::Start {
+            origin: None,
             probe: None,
             session_id: 1,
             audio,
@@ -311,7 +312,7 @@ fn pause_replay() {
     let configure = |on: bool| {
         std::fs::write(
             worker.directory.join("settings.toml"),
-            format!("learning_enabled = false\npause_precompute = {on}\n"),
+            format!("learning_enabled = false\nspeech_repair = true\npause_precompute = {on}\n"),
         )
         .unwrap()
     };
@@ -332,7 +333,7 @@ fn pause_replay() {
     let b = replay(&worker, 2, &restart, mode);
     configure(false);
     let a = replay(&worker, 3, &restart, mode);
-    assert!(a.result == b.result && a.endpoints == b.endpoints);
+    assert!(a.result == b.result && a.endpoints == b.endpoints && a.retraction == b.retraction);
     assert!(b.row["pause"][1].as_u64().unwrap() > 0);
     eprintln!("pause_restart={}", b.row);
     let mut runs = [vec![], vec![]];
@@ -359,11 +360,98 @@ fn pause_replay() {
             }
             let a = runs[0].last().unwrap();
             let b = runs[1].last().unwrap();
-            assert!(a.result == b.result && a.endpoints == b.endpoints);
+            assert!(
+                a.result == b.result && a.endpoints == b.endpoints && a.retraction == b.retraction
+            );
         }
     }
     assert!(runs[1].iter().any(|v| v.row["pause"][2] == 1));
     for arm in runs {
         eprintln!("pause_summary={}", summarize(&arm));
     }
+}
+
+/// Audio from known synthetic utterances only. Never read a live field. The
+/// optional replacement is observed immediately before the focus gate.
+#[test]
+#[ignore = "offline 16kHz mono synthetic fixture, requires LD_REPAIR_SAMPLES and LD_MODEL_DIR"]
+fn retraction_acoustic_probe() {
+    let dir = PathBuf::from(std::env::var_os("LD_REPAIR_SAMPLES").unwrap());
+    let model = PathBuf::from(std::env::var_os("LD_MODEL_DIR").unwrap());
+    let mut worker = Worker::new(&model);
+    worker.app = "offline-fixture.exe".into();
+    let path = worker.directory.join("settings.toml");
+    std::fs::write(
+        &path,
+        "learning_enabled = false\nspeech_repair = true\npause_precompute = true\n",
+    )
+    .unwrap();
+    let profile = load_runtime_profile(&path).unwrap();
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, '%' | '％' | '.' | ':'))
+            .collect::<String>()
+            .to_lowercase()
+    };
+    let (
+        mut total,
+        mut needed,
+        mut edited,
+        mut correct,
+        mut before_ok,
+        mut after_ok,
+        mut over,
+        mut lost,
+    ) = (0, 0, 0, 0, 0, 0, 0, 0);
+    for (i, row) in include_str!("../repair/cases.tsv")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .enumerate()
+    {
+        let fields: Vec<_> = row.split('\t').collect();
+        let expected = if fields[2] == "=" {
+            fields[1]
+        } else {
+            needed += 1;
+            fields[2]
+        };
+        let reference = pause::Draft::build(&profile, expected, &worker.app, &[], false).text;
+        let mut samples = ld_core::load_wav(&dir.join(format!("{i}.wav")))
+            .unwrap()
+            .samples;
+        samples.resize(samples.len() + RATE / 2, 0);
+        let run = replay(
+            &worker,
+            100 + i as u64,
+            &samples,
+            Mode {
+                queued: true,
+                audit: true,
+                omit: false,
+            },
+        );
+        let input = &run.result.1;
+        let changed = run.retraction.is_some();
+        let equal_before = norm(input) == norm(&reference);
+        let candidate = run.retraction.as_deref().unwrap_or(input);
+        let equal_after = norm(candidate) == norm(&reference);
+        if changed && !equal_after && fields[0] == "time" {
+            let same = norm(&candidate.replace('点', ":").replace('分', "")) == norm(&reference);
+            eprintln!("time_miss_index={i} same_after_unit_normalization={same}");
+        }
+        before_ok += usize::from(equal_before);
+        after_ok += usize::from(equal_after);
+        over += usize::from(changed && fields[2] == "=");
+        lost += usize::from(equal_before && !equal_after);
+        edited += usize::from(changed);
+        correct += usize::from(changed && equal_after && fields[2] != "=");
+        total += 1;
+        eprintln!(
+            "acoustic_case={i} group={} edit={changed} before={equal_before} after={equal_after}",
+            fields[0]
+        );
+    }
+    eprintln!("acoustic_summary total={total} need={needed} edits={edited} exact_edits={correct} before={before_ok} after={after_ok} over={over} lost={lost}");
+    assert_eq!((lost, over), (0, 0));
+    assert!(after_ok >= before_ok && correct > 0);
 }

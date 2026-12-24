@@ -112,6 +112,10 @@ pub fn read_runtime_settings(
     settings.number_style = toml_string(&document, "number_style", &settings.number_style)?;
     settings.final_punctuation =
         toml_bool(&document, "final_punctuation", settings.final_punctuation)?;
+    // Optional desktop-only passes. A malformed opt-in must not authorize
+    // text changes or stop the rest of dictation.
+    settings.pause_precompute = toml_bool(&document, "pause_precompute", false).unwrap_or(false);
+    settings.speech_repair = toml_bool(&document, "speech_repair", false).unwrap_or(false);
     settings.context_hotwords =
         toml_bool(&document, "context_hotwords", settings.context_hotwords)?;
     settings.context_terms = toml_string_list(&document, "context_terms", &[])?;
@@ -297,6 +301,8 @@ join_spaced_uppercase = true
 number_style = \"arabic\"
 final_punctuation = false
 context_hotwords = true
+pause_precompute = true
+speech_repair = true
 context_terms = [\"云端\", \"天梯\"]
 hotwords = [\"云梯\", \"云梯\"]
 letter_hotwords = false
@@ -318,6 +324,7 @@ hotword_score = 0.25
         assert_eq!(settings.number_style, "arabic");
         assert!(!settings.final_punctuation);
         assert!(settings.context_hotwords);
+        assert!(settings.pause_precompute && settings.speech_repair);
         assert_eq!(
             settings.context_terms,
             vec!["云端".to_string(), "天梯".to_string()]
@@ -343,6 +350,7 @@ hotword_score = 0.25
         assert_eq!(settings.number_style, "math");
         assert!(settings.final_punctuation);
         assert!(!settings.context_hotwords);
+        assert!(!settings.pause_precompute && !settings.speech_repair);
         assert!(settings.context_terms.is_empty());
         assert!(settings.letter_hotwords);
         assert!(!settings.learning_enabled);

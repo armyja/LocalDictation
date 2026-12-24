@@ -28,6 +28,7 @@ fn main() {
 pub(crate) mod app {
     mod pause;
     mod polish;
+    mod repair;
     #[cfg(test)]
     mod stream_probe;
     pub mod words;
@@ -271,6 +272,7 @@ pub(crate) mod app {
             probe: Option<Box<stream_probe::Probe>>,
             session_id: u64,
             audio: Receiver<CapturePacket>,
+            origin: Option<(FocusTarget, u64)>,
             input_rate: u32,
             channels: usize,
             context: String,
@@ -638,6 +640,8 @@ pub(crate) mod app {
         session_id: u64,
         dictation: Dictation<XasrSession<'a>>,
         pause: Option<pause::Pause>,
+        repair: bool,
+        origin: Option<(FocusTarget, u64)>,
         audio: Receiver<CapturePacket>,
         resampler: MonoResampler,
         channels: usize,
@@ -1312,7 +1316,15 @@ pub(crate) mod app {
                                     if worker_sender
                                         .send(WorkerCommand::FinalAccepted {
                                             session_id,
-                                            formatted: text,
+                                            // A machine-retracted value is not evidence
+                                            // for either the old term or the new one.
+                                            formatted: if polished
+                                                && polish.as_ref().is_some_and(|p| p.repair)
+                                            {
+                                                String::new()
+                                            } else {
+                                                text
+                                            },
                                         })
                                         .is_err()
                                     {
@@ -1658,6 +1670,7 @@ pub(crate) mod app {
                                 probe: None,
                                 session_id,
                                 audio: packets,
+                                origin: (!template).then(current_output_focus).flatten(),
                                 input_rate: format.sample_rate,
                                 channels: format.channels,
                                 temporary: words.active(&process_name, Instant::now()),
@@ -3206,6 +3219,7 @@ pub(crate) mod app {
             let (send, recv) = mpsc::channel();
             commands
                 .send(WorkerCommand::Start {
+                    origin: None,
                     probe: None,
                     session_id: 2,
                     audio: recv,
@@ -3419,6 +3433,7 @@ pub(crate) mod app {
                         probe,
                         session_id,
                         audio,
+                        origin,
                         input_rate,
                         channels,
                         context,
@@ -3572,14 +3587,10 @@ pub(crate) mod app {
                                 probe,
                                 session_id,
                                 dictation,
-                                pause: (eligible
-                                    && ld_core::settings_write::read_boolean_setting(
-                                        settings_path,
-                                        "pause_precompute",
-                                        false,
-                                    )
-                                    .unwrap_or(false))
-                                .then(pause::Pause::default),
+                                origin,
+                                repair: eligible && profile.speech_repair_enabled(),
+                                pause: (eligible && profile.pause_precompute_enabled())
+                                    .then(pause::Pause::default),
                                 audio,
                                 resampler,
                                 channels,
@@ -3647,6 +3658,9 @@ pub(crate) mod app {
                             .unwrap_or(false)
                         {
                             rolling_context.clear();
+                            continue;
+                        }
+                        if formatted.is_empty() {
                             continue;
                         }
                         rolling_context.push_final(&formatted);
@@ -3783,26 +3797,9 @@ pub(crate) mod app {
                 }
             } else if item.finalizing {
                 let session_id = item.session_id;
-                let outcome = finish_decode(item, &profile, &rolling_context);
-                match outcome {
-                    Ok((raw_text, text)) => {
-                        if ui
-                            .send(UiEvent::Worker(WorkerEvent::Finalized {
-                                session_id,
-                                polish: polish::desktop(
-                                    settings_path,
-                                    &profile,
-                                    &item.process_name,
-                                    item.template,
-                                    &text,
-                                ),
-                                text,
-                                raw_text,
-                                candidate_hint: rolling_context.candidate_hint(),
-                            }))
-                            .is_ok()
-                            && !item.template
-                        {
+                match finish_event(item, &profile, &rolling_context, settings_path) {
+                    Ok(event) => {
+                        if ui.send(UiEvent::Worker(event)).is_ok() && !item.template {
                             pending_final_acceptance = Some(session_id);
                         }
                     }
@@ -3876,21 +3873,9 @@ pub(crate) mod app {
                     note(&format!(
                         "diag worker disconnect resolved as finish: session {session_id}"
                     ));
-                    match finish_decode(item, profile, rolling_context) {
-                        Ok((raw_text, text)) => {
-                            let _ = ui.send(UiEvent::Worker(WorkerEvent::Finalized {
-                                session_id,
-                                polish: polish::desktop(
-                                    settings_path,
-                                    profile,
-                                    &item.process_name,
-                                    item.template,
-                                    &text,
-                                ),
-                                text,
-                                raw_text,
-                                candidate_hint: rolling_context.candidate_hint(),
-                            }));
+                    match finish_event(item, profile, rolling_context, settings_path) {
+                        Ok(event) => {
+                            let _ = ui.send(UiEvent::Worker(event));
                             return if item.template {
                                 DisconnectOutcome::Closed
                             } else {
@@ -3987,7 +3972,15 @@ pub(crate) mod app {
                     raw,
                     history.len(),
                     active.finalizing || active.silent_auto_stop,
-                    || pause::Draft::build(profile, raw, &active.process_name, history),
+                    || {
+                        pause::Draft::build(
+                            profile,
+                            raw,
+                            &active.process_name,
+                            history,
+                            active.repair,
+                        )
+                    },
                 );
             }
             if let Some(update) = update {
@@ -4038,17 +4031,50 @@ pub(crate) mod app {
         Ok(())
     }
 
+    fn finish_event(
+        item: &mut ActiveDecode<'_>,
+        profile: &RuntimeProfile,
+        rolling_context: &RollingContext,
+        settings: &Path,
+    ) -> Result<WorkerEvent, String> {
+        let (raw_text, draft) = finish_decode(item, profile, rolling_context)?;
+        let polish = match draft.repair {
+            repair::Decision::Unchanged => polish::desktop(
+                settings,
+                profile,
+                &item.process_name,
+                item.template,
+                &draft.text,
+            ),
+            repair::Decision::Preserve => None,
+            repair::Decision::Remove(replacement) => polish::retraction(
+                settings,
+                profile,
+                &item.process_name,
+                item.origin,
+                replacement,
+            ),
+        };
+        Ok(WorkerEvent::Finalized {
+            session_id: item.session_id,
+            polish,
+            text: draft.text,
+            raw_text,
+            candidate_hint: rolling_context.candidate_hint(),
+        })
+    }
+
     fn finish_decode(
         active: &mut ActiveDecode<'_>,
         profile: &RuntimeProfile,
         rolling_context: &RollingContext,
-    ) -> Result<(String, String), String> {
+    ) -> Result<(String, pause::Draft), String> {
         #[cfg(test)]
         if let Some(probe) = &mut active.probe {
             probe.drained();
         }
         if active.silent_auto_stop {
-            return Ok((String::new(), String::new()));
+            return Ok((String::new(), pause::Draft::default()));
         }
         if !active.pending.is_empty() {
             let tail = take_tail(&mut active.pending);
@@ -4079,7 +4105,7 @@ pub(crate) mod app {
             probe.decoded();
         }
         if active.template {
-            return Ok((raw_text, String::new()));
+            return Ok((raw_text, pause::Draft::default()));
         }
         let history = rolling_context.as_slice();
         let draft = active
@@ -4087,18 +4113,23 @@ pub(crate) mod app {
             .as_mut()
             .and_then(|state| state.take(&raw_text, history.len()))
             .unwrap_or_else(|| {
-                pause::Draft::build(profile, &raw_text, &active.process_name, history)
+                pause::Draft::build(
+                    profile,
+                    &raw_text,
+                    &active.process_name,
+                    history,
+                    active.repair,
+                )
             });
-        let formatted = draft.text;
         #[cfg(test)]
         if let (Some(probe), Some(state)) = (&mut active.probe, &active.pause) {
-            probe.pause(state.counts);
+            probe.pause(state);
         }
         #[cfg(test)]
         if let Some(probe) = &mut active.probe {
-            probe.formatted();
+            probe.formatted(&draft.repair);
         }
-        Ok((raw_text, formatted))
+        Ok((raw_text, draft))
     }
 
     // The stock model can emit its first text at 1110 or 1590 ms.
@@ -4724,6 +4755,7 @@ hotword_score = 2.25
                 let (audio_tx, audio_rx) = mpsc::channel();
                 commands
                     .send(WorkerCommand::Start {
+                        origin: None,
                         probe: None,
                         session_id: 77,
                         audio: audio_rx,

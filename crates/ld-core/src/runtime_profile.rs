@@ -439,6 +439,8 @@ pub struct RuntimeSettings {
     pub final_punctuation: bool,
     pub remove_fillers: bool,
     pub context_hotwords: bool,
+    pub pause_precompute: bool,
+    pub speech_repair: bool,
     pub context_terms: Vec<String>,
     pub hotwords: Vec<String>,
     pub letter_hotwords: bool,
@@ -457,6 +459,8 @@ impl Default for RuntimeSettings {
             final_punctuation: true,
             remove_fillers: false,
             context_hotwords: false,
+            pause_precompute: false,
+            speech_repair: false,
             context_terms: Vec::new(),
             hotwords: Vec::new(),
             letter_hotwords: true,
@@ -867,6 +871,14 @@ impl RuntimeProfile {
     /// `session_terms_for_app(context, process_name)`: the exact list W2
     /// passes to `engine.open(hotwords)`.
     /// gate18+: the runtime learning gate callers check before learning writes.
+    pub fn pause_precompute_enabled(&self) -> bool {
+        self.settings.pause_precompute
+    }
+
+    pub fn speech_repair_enabled(&self) -> bool {
+        self.settings.speech_repair
+    }
+
     pub fn dynamic_words_enabled(&self) -> bool {
         self.settings.context_hotwords
     }

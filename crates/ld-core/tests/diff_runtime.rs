@@ -29,6 +29,8 @@ fn settings_from(value: &Value) -> RuntimeSettings {
         number_style: value["number_style"].as_str().unwrap().to_string(),
         final_punctuation: value["final_punctuation"].as_bool().unwrap(),
         context_hotwords: value["context_hotwords"].as_bool().unwrap(),
+        pause_precompute: false,
+        speech_repair: false,
         context_terms: value["context_terms"]
             .as_array()
             .unwrap()

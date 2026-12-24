@@ -1600,7 +1600,7 @@ mod tests {
         ));
         std::fs::write(
             &settings,
-            format!("server_enabled = true\nserver_port = {port}\npolish_enabled = {polish}\n"),
+            format!("server_enabled = true\nserver_port = {port}\npolish_enabled = {polish}\nspeech_repair = {polish}\npause_precompute = {polish}\n"),
         )
         .unwrap();
         let voice = ld_core::voice_settings::read_voice_settings(&settings).unwrap();

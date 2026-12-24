@@ -15,6 +15,7 @@ const PORT: u16 = 11434;
 pub(crate) struct Attempt {
     pub focus: (FocusTarget, u64),
     pub replacement: Option<String>,
+    pub repair: bool,
 }
 
 /// Keep the learned context on the deterministic branch. An output offset
@@ -65,7 +66,40 @@ pub(super) fn desktop(
         return None;
     }
     let replacement = request(text, PORT, BUDGET, &permitted).filter(|_| permitted());
-    Some(Attempt { focus, replacement })
+    Some(Attempt {
+        focus,
+        replacement,
+        repair: false,
+    })
+}
+
+/// A retraction has no inference or network side effects here. It can
+/// only be applied to the original bound field, before crossing targets.
+pub(super) fn retraction(
+    settings: &Path,
+    profile: &RuntimeProfile,
+    app: &str,
+    origin: Option<(FocusTarget, u64)>,
+    replacement: String,
+) -> Option<Attempt> {
+    let focus = origin?;
+    if focus.0.focus == 0
+        || app.is_empty()
+        || !ld_core::settings_write::read_boolean_setting(settings, "speech_repair", false)
+            .unwrap_or(false)
+        || profile.db().is_app_history_disabled(app).unwrap_or(true)
+        || current_output_focus() != Some(focus)
+        || crate::input::is_native_password_edit(focus.0.focus)
+        || !win32::foreground_process_name(focus.0.active)
+            .is_ok_and(|name| name.eq_ignore_ascii_case(app))
+    {
+        return None;
+    }
+    Some(Attempt {
+        focus,
+        replacement: Some(replacement),
+        repair: true,
+    })
 }
 
 fn han(c: char) -> bool {
@@ -204,6 +238,7 @@ mod tests {
         let mut result = Attempt {
             focus,
             replacement: Some("到了。".into()),
+            repair: false,
         };
         assert_eq!(
             select(Some(&result), Some(focus), 0, "到了"),
@@ -221,6 +256,33 @@ mod tests {
             Ok(("到了", false))
         );
         assert_eq!(select(None, None, 0, "到了"), Ok(("到了", false)));
+    }
+
+    #[test]
+    fn retraction_only_applies_to_one_unchanged_target() {
+        let focus = (
+            FocusTarget {
+                active: 4,
+                focus: 9,
+            },
+            21,
+        );
+        let result = Attempt {
+            focus,
+            replacement: Some("周四见。".into()),
+            repair: true,
+        };
+        let original = "周三，不对，周四见。";
+        assert_eq!(
+            select(Some(&result), Some(focus), 0, original),
+            Ok(("周四见。", true))
+        );
+        assert_eq!(
+            select(Some(&result), Some(focus), 1, original),
+            Ok((original, false))
+        );
+        assert!(select(Some(&result), Some((focus.0, 22)), 0, original).is_err());
+        assert!(select(Some(&result), None, 0, original).is_err());
     }
 
     #[test]

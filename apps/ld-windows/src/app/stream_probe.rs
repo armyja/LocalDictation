@@ -11,6 +11,8 @@ const WAIT: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct Stages {
     pause: [usize; 3],
+    pause_work: Duration,
+    retraction: Option<String>,
     packet: Option<Instant>,
     first_text: Option<Instant>,
     finish: Option<Instant>,
@@ -105,12 +107,16 @@ impl Probe {
         self.stages.decoded = Some(Instant::now());
     }
 
-    pub(super) fn pause(&mut self, counts: [usize; 3]) {
-        self.stages.pause = counts;
+    pub(super) fn pause(&mut self, state: &pause::Pause) {
+        self.stages.pause = state.counts;
+        self.stages.pause_work = state.work;
     }
 
-    pub(super) fn formatted(&mut self) {
+    pub(super) fn formatted(&mut self, decision: &repair::Decision) {
         self.stages.formatted = Some(Instant::now());
+        if let repair::Decision::Remove(candidate) = decision {
+            self.stages.retraction = Some(candidate.clone());
+        }
     }
 }
 
@@ -245,6 +251,7 @@ fn distribution(mut values: Vec<f64>) -> Value {
 
 struct Run {
     row: Value,
+    retraction: Option<String>,
     // Only used for equality checks. Never include these strings in reports.
     result: (String, String),
     endpoints: Vec<usize>,
@@ -291,6 +298,7 @@ fn replay_with_startup(
     worker
         .commands
         .send(WorkerCommand::Start {
+            origin: None,
             probe: Some(Box::new(Probe {
                 stages: Stages {
                     capture: mode.audit.then(Vec::new),
@@ -401,7 +409,7 @@ fn replay_with_startup(
     let delivery_latency = (sink.missed == 0).then_some(delivered - release);
     let row = json!({
         "session":id,"clock":"simulated_trigger_ms","sink":"memory","samples":sent,
-        "pause":t.pause,
+        "pause":t.pause,"pause_work_us":t.pause_work.as_micros() as u64,
         "queued":mode.queued,"omit":mode.omit,"endpoints":t.endpoints.len(),
         "samples_after_finish":sent-t.samples_at_finish,"eligible":t.eligible,
         "preview_sent_after_finish":t.sent,"preview_work_us":t.preview_time.as_micros() as u64,
@@ -417,6 +425,7 @@ fn replay_with_startup(
     });
     Run {
         row,
+        retraction: t.retraction,
         result,
         endpoints: t.endpoints,
         raw,
