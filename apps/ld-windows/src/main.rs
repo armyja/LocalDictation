@@ -3306,7 +3306,7 @@ pub(crate) mod app {
                 if let Err(error) = db.prune_stale_auto_hotwords(30, None) {
                     note_error(&format!("diag hotword maintenance failed: {error}"));
                 }
-                if let Err(error) = db.demote_stale_rules(180, None) {
+                if let Err(error) = db.demote_stale_auto_rules(180, None) {
                     note_error(&format!("diag rule maintenance failed: {error}"));
                 }
             }

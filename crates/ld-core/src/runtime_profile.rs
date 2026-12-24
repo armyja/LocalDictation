@@ -487,6 +487,7 @@ pub struct RuntimeProfile {
     compiled: CompiledCorrections,
     learned_hotwords: Vec<String>,
     pinned: Vec<String>,
+    quiet_terms: BTreeSet<String>,
     personal_terms: Vec<String>,
     uses_hotwords: bool,
     // finalize::Profile payloads (own the terms for this profile).
@@ -640,6 +641,21 @@ impl RuntimeProfile {
             term_last_used.insert(entry.term.clone(), entry.last_used_at);
         }
 
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as i64;
+        let quiet_terms = entries
+            .iter()
+            .filter(|e| {
+                e.source == "windows-edit-watch"
+                    && (suppressed_map.get(&e.term).copied().unwrap_or(0) >= 3
+                        || (e.last_used_at > 0
+                            && now.saturating_sub(e.last_used_at)
+                                >= 30 * 86400_i64 * 1_000_000_000))
+            })
+            .map(|e| e.term.clone())
+            .collect();
         let mut pinned: Vec<_> = entries
             .iter()
             .filter(|e| e.disabled == 0 && e.domain == "shortcut" && e.source == "manual")
@@ -650,6 +666,7 @@ impl RuntimeProfile {
             settings,
             compiled,
             pinned,
+            quiet_terms,
             learned_hotwords,
             personal_terms: personal_terms.into_iter().collect(),
             uses_hotwords,
@@ -794,8 +811,16 @@ impl RuntimeProfile {
     }
 
     fn ranked_terms(&self, context: &str, code: bool) -> Vec<String> {
-        let mut terms = Vec::new();
-        let mut seen = BTreeSet::new();
+        self.rank_into(context, code, Vec::new(), BTreeSet::new())
+    }
+
+    fn rank_into(
+        &self,
+        context: &str,
+        code: bool,
+        mut terms: Vec<String>,
+        mut seen: BTreeSet<String>,
+    ) -> Vec<String> {
         Self::push_terms(
             &mut terms,
             &mut seen,
@@ -871,6 +896,21 @@ impl RuntimeProfile {
         let mut seen = BTreeSet::new();
         Self::push_terms(&mut terms, &mut seen, temporary.iter().cloned(), 8);
         Self::push_terms(&mut terms, &mut seen, self.pinned.iter().cloned(), 8);
+        // Explicit selections win. Stale automatic boosts step aside before
+        // counting the remaining quota. Three rejections veto even recent hints.
+        let nearby = if dynamic {
+            context.to_lowercase()
+        } else {
+            String::new()
+        };
+        for term in &self.quiet_terms {
+            if !self.settings.hotwords.contains(term)
+                && (self.suppressed_map.get(term).copied().unwrap_or(0) >= 3
+                    || !nearby.contains(&term.to_lowercase()))
+            {
+                seen.insert(term.clone());
+            }
+        }
         if dynamic {
             // A recognition error in a previous sentence must not invent a new term.
             // Only the verified caret context may introduce an unseen technical name.
@@ -894,12 +934,12 @@ impl RuntimeProfile {
                 Self::push_terms(&mut terms, &mut seen, matches, 4);
             }
         }
-        let rest = self.ranked_terms(
+        self.with_letters(self.rank_into(
             if dynamic { context } else { "" },
             CODE_PROCESSES.contains(&process.as_str()),
-        );
-        Self::push_terms(&mut terms, &mut seen, rest.into_iter(), 24);
-        self.with_letters(terms)
+            terms,
+            seen,
+        ))
     }
 
     fn with_letters(&self, mut terms: Vec<String>) -> Vec<String> {
@@ -1494,6 +1534,50 @@ impl RuntimeProfile {
 mod tests {
     use super::*;
 
+    #[test]
+    fn desktop_aging_blocks_rejected_names_and_revives_only_in_context() {
+        let (_dir, db) = temp_suggest_db("aging");
+        let mut cfg = suggest_settings();
+        cfg.letter_hotwords = false;
+        cfg.context_hotwords = true;
+        db.add_hotword(
+            "Silero",
+            "希罗",
+            "",
+            "editor",
+            "windows-edit-watch",
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+        let load = || RuntimeProfile::build(cfg.clone(), &db, &[]).unwrap();
+        assert!(load()
+            .desktop_terms("", "", "editor", &[])
+            .contains(&"Silero".into()));
+        rusqlite::Connection::open(db.path())
+            .unwrap()
+            .execute("UPDATE personal_entries SET last_used_at=1", [])
+            .unwrap();
+        let aged = load();
+        assert!(!aged
+            .desktop_terms("", "", "editor", &[])
+            .contains(&"Silero".into()));
+        assert!(aged
+            .desktop_terms("Silero", "", "editor", &[])
+            .contains(&"Silero".into()));
+        for _ in 0..3 {
+            db.record_candidate_ignore("Silero", "editor", "test", None)
+                .unwrap();
+        }
+        let rejected = load();
+        assert!(!rejected
+            .desktop_terms("Silero", "Silero", "editor", &[])
+            .contains(&"Silero".into()));
+        assert!(rejected
+            .desktop_terms("", "", "editor", &["Silero".into()])
+            .contains(&"Silero".into()));
+    }
     #[test]
     fn desktop_terms_limit_context_and_prioritize_explicit_words() {
         let (_dir, db) = temp_suggest_db("desktop-terms");

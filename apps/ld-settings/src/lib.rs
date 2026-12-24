@@ -823,11 +823,13 @@ impl SettingsApp {
                 "让听写更容易识别姓名、专有词和缩写。要改写已经识别出来的文字，请用「文本替换」。",
             )
             .text_sm();
-            ui.checkbox(&mut context_words,"按光标附近内容和当前应用的近期听写优先选词");
-            if context_words {ui.text("在支持的输入框本地取词。近期两句仅启用个人学习时使用，切换应用清空。").text_sm();}
+            ui.checkbox(&mut context_words, "按光标附近内容和当前应用的近期听写优先选词");
+            if context_words {
+                ui.text("在支持的输入框本地取词。近期两句仅启用个人学习时使用，切换听写应用清空。").text_sm();
+            }
             ui.checkbox(&mut word_keys, "选中短词后用 Ctrl+Alt+F7 加入个人词库");
             if word_keys {
-                ui.text("Ctrl+Alt+F6 仅本次应用使用，切换听写应用或 30 分钟后失效。Ctrl+Alt+F5 忘记快捷添加的词。").text_sm();
+                ui.text("Ctrl+Alt+F6 仅本次应用使用，切换听写应用或 30 分钟后失效。Ctrl+Alt+F5 移除临时词、快捷词，或撤销单一自动读法。").text_sm();
             }
             ui.checkbox(&mut learning_enabled, "启用个人学习（静默）");
             if learning_enabled {
@@ -2200,6 +2202,19 @@ mod tests {
 
         context.frame(&mut screen, &mut app);
         context.frame(&mut screen, &mut app);
+        for (label, key) in [
+            ("选中短词后用 Ctrl+Alt+F7 加入个人词库", "word_shortcuts"),
+            (
+                "按光标附近内容和当前应用的近期听写优先选词",
+                "context_hotwords",
+            ),
+        ] {
+            click(label, &mut context, &mut screen, &mut app);
+            assert!(
+                ld_core::settings_write::read_boolean_setting(&settings_path, key, false).unwrap()
+            );
+        }
+        assert!(!ld_core::read_learning_enabled(&settings_path).unwrap());
         click("展开试句预览", &mut context, &mut screen, &mut app);
         assert!(app.preview.expanded);
         assert!(context
@@ -2226,6 +2241,8 @@ mod tests {
             "按住说话，松开定稿",
             "按一次开始，再按一次定稿",
             "静音后自动结束",
+            "使用 CPU 人声检测（Silero）",
+            "长篇听写（按自然停顿分段，手动结束）",
             "保存时长",
             "录音时在鼠标旁显示动态图标",
             "保存不透明度",
@@ -2259,6 +2276,28 @@ mod tests {
             app.run_preview();
             assert_eq!(app.preview.output, expected);
         }
+        click(
+            "使用 CPU 人声检测（Silero）",
+            &mut context,
+            &mut screen,
+            &mut app,
+        );
+        assert!(
+            ld_core::voice_settings::read_voice_settings(&settings_path)
+                .unwrap()
+                .speech_stop
+        );
+        click(
+            "长篇听写（按自然停顿分段，手动结束）",
+            &mut context,
+            &mut screen,
+            &mut app,
+        );
+        assert!(
+            ld_core::voice_settings::read_voice_settings(&settings_path)
+                .unwrap()
+                .long_dictation
+        );
         click("语音模板", &mut context, &mut screen, &mut app);
         assert_eq!(app.page, Page::VoiceTemplates);
         let template_tree = context.accessibility();

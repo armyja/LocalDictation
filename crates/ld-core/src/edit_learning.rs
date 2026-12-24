@@ -1167,6 +1167,13 @@ impl RuntimeProfile {
             return Ok(outcome);
         };
 
+        if self
+            .db
+            .vetoed_reading(&wrong, &right)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(outcome);
+        }
         let pos_tokens = tokens_for(req.edited_text, &right);
         if !pos_tokens.is_empty() {
             self.db

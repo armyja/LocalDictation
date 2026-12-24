@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 
@@ -331,6 +332,71 @@ impl LexiconDb {
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
+
+    /// Revoke one unambiguous inferred spelling. Do not cascade through a
+    /// manual entry or use a spelling as a key to remove unrelated rules.
+    pub fn undo_auto_word(&self, term: &str, app: &str) -> Result<bool, StoreError> {
+        if !self.exists() || app.is_empty() || !is_short_word(term) {
+            return Ok(false);
+        }
+        let mut db = self.connect(true)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if is_app_ignored(&tx, app)? {
+            return Ok(false);
+        }
+        let aliases: Option<String> = tx
+            .query_row(
+                "SELECT aliases_json FROM personal_entries p
+            WHERE term=?1 AND source='windows-edit-watch' AND disabled=0
+            AND NOT EXISTS(SELECT 1 FROM correction_events WHERE right_span=?1
+                AND event_type IN ('hotword','confirm') AND source!='windows-edit-watch')
+            AND NOT EXISTS(SELECT 1 FROM corrections WHERE original=?1)",
+                [term],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(aliases) = aliases else {
+            return Ok(false);
+        };
+        let aliases = parse_aliases(&aliases);
+        let [wrong] = aliases.as_slice() else {
+            return Ok(false);
+        };
+        let unsafe_rule:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM corrections c WHERE replacement=?1
+            AND (original!=?2 OR NOT EXISTS(SELECT 1 FROM correction_events WHERE event_type='confirm'
+            AND source='windows-edit-watch' AND wrong_span=?2 AND right_span=?1 AND created_at=c.confirmed_at)))",
+            params![term,wrong],|r|r.get(0))?;
+        if unsafe_rule {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM corrections WHERE original=?1 AND replacement=?2",
+            params![wrong, term],
+        )?;
+        tx.execute("DELETE FROM personal_entries WHERE term=?", [term])?;
+        let now = time_ns();
+        for event in ["undo", "remove_alias", "remove_term"] {
+            tx.execute("INSERT INTO correction_events(event_type,original,revised,wrong_span,right_span,app_id,source,created_at)
+                VALUES(?1,?2,?3,?2,?3,'','shortcut-undo',?4)",params![event,wrong,term,now])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub(crate) fn vetoed_reading(&self, wrong: &str, right: &str) -> Result<bool, StoreError> {
+        if !self.exists() {
+            return Ok(false);
+        }
+        self.connect(false)?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM correction_events
+            WHERE event_type IN ('undo','forget') AND wrong_span=?1 AND right_span=?2)",
+                params![wrong, right],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+    }
+
     /// Only standalone words created by this shortcut can be deleted here.
     /// Editor-managed groups, learned variants and substitutions are protected.
     pub fn selected_word(&self, word: &str, app: &str, forget: bool) -> Result<bool, StoreError> {
@@ -2060,11 +2126,27 @@ impl LexiconDb {
         Ok(out)
     }
 
-    /// `demote_stale_rules`.
+    /// The compatibility API retains its historic behavior. Windows
+    /// maintenance only demotes rules traceable to automatic observations.
     pub fn demote_stale_rules(
+        &self,
+        days: i64,
+        now_ns: Option<i64>,
+    ) -> Result<Vec<RuleRow>, StoreError> {
+        self.demote_matching(days, now_ns, false)
+    }
+    pub fn demote_stale_auto_rules(
+        &self,
+        days: i64,
+        now_ns: Option<i64>,
+    ) -> Result<Vec<RuleRow>, StoreError> {
+        self.demote_matching(days, now_ns, true)
+    }
+    fn demote_matching(
         &self,
         ttl_days: i64,
         now_ns: Option<i64>,
+        auto_only: bool,
     ) -> Result<Vec<RuleRow>, StoreError> {
         if !self.exists() || ttl_days <= 0 {
             return Ok(Vec::new());
@@ -2080,10 +2162,13 @@ impl LexiconDb {
             "SELECT c.original, c.replacement, c.confirmed_at, COALESCE(p.last_used_at, c.confirmed_at) AS active_at
              FROM corrections c
              LEFT JOIN personal_entries p ON p.term = c.replacement
-             WHERE c.confirmed_at < ? AND COALESCE(p.last_used_at, c.confirmed_at) < ?",
+             WHERE c.confirmed_at < ? AND COALESCE(p.last_used_at, c.confirmed_at) < ?
+             AND (NOT ? OR EXISTS(SELECT 1 FROM correction_events WHERE event_type='confirm'
+                 AND wrong_span=c.original AND right_span=c.replacement AND created_at=c.confirmed_at
+                 AND source IN ('windows-edit-watch','edit-watch','cyime-field-edit','cyime-commit-watch')))",
         )?;
         let rows = statement
-            .query_map(params![cutoff, cutoff], |row| {
+            .query_map(params![cutoff, cutoff, auto_only], |row| {
                 Ok(RuleRow {
                     original: row.get(0)?,
                     replacement: row.get(1)?,
@@ -2652,6 +2737,59 @@ mod tests {
             .to_string()
             .contains("很长的句子"));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn shortcut_undo_checks_provenance_and_preserves_manual_rules() {
+        let (db, _) = temp_db("name-undo");
+        db.confirm("错词甲", "正词甲", "editor", "manual", "", "", "")
+            .unwrap();
+        db.confirm(
+            "错词乙",
+            "正词乙",
+            "editor",
+            "windows-edit-watch",
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+        assert!(!db.undo_auto_word("正词甲", "editor").unwrap());
+        assert!(db.undo_auto_word("正词乙", "editor").unwrap());
+        assert!(db.vetoed_reading("错词乙", "正词乙").unwrap());
+        assert!(!db.undo_auto_word("正词乙", "editor").unwrap());
+        db.confirm(
+            "错词丙",
+            "正词丙",
+            "editor",
+            "windows-edit-watch",
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            db.demote_stale_auto_rules(180, Some(time_ns() + 181 * DAY_NS))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.load_corrections().unwrap(),
+            vec![("错词甲".to_string(), "正词甲".to_string())]
+        );
+        db.add_hotword(
+            "正词甲",
+            "新读音",
+            "",
+            "editor",
+            "windows-edit-watch",
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+        assert!(!db.undo_auto_word("正词甲", "editor").unwrap());
     }
 
     #[test]
