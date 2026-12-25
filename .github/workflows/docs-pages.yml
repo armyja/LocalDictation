@@ -2,7 +2,7 @@ name: Build Rust documentation and optionally deploy
 
 on:
   push:
-    branches: [feature/windows-focused-target-support-20261209]
+    branches: [main]
     paths:
       - "docs/**"
       - "README.md"
@@ -80,13 +80,13 @@ jobs:
           grep -q '/LocalDictation/images/recording-mode.gif' public/docs/start/index.html
 
       - name: Upload GitHub Pages Artifact
-        if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/feature/windows-focused-target-support-20261209'
+        if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v3
         with:
           path: site/public
 
   deploy:
-    if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/feature/windows-focused-target-support-20261209'
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main'
     permissions:
       contents: read
       pages: write

@@ -41,17 +41,17 @@ cascade:
 
 ## 历史资料归档（Python / Go 旧版）
 
-旧版 [Python 和 Go 文档](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/legacy/README.md) 保留在仓库的 `legacy/` 目录中。以下设计记录保留作背景参考，部分命令与架构仅适用于历史版本。
+旧版 [Python 和 Go 文档](https://github.com/armyja/LocalDictation/blob/main/legacy/README.md) 保留在仓库的 `legacy/` 目录中。以下设计记录保留作背景参考，部分命令与架构仅适用于历史版本。
 
-- [顶层设计与权衡](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/design-decisions.md)
-- [历史系统架构（Python / Go）](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/architecture.md)
-- [家庭语音服务](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/home-service.md)
-- [手机 CyIME 接入](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/clients/cyime-lua/README.md)
-- [Windows 便携包](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/windows-portable.md)
-- [Windows 听写交互](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/windows-dictation.md)
-- [离线个性化与稳字](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/offline-personalization.md)
-- [手机优先路线图](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/mobile-first-roadmap.md)
-- [产品路线图](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/mouse-first.md)
-- [托盘与设置界面](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/tray-and-settings.md)
-- [英文缩写](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/english-letters.md)
-- [数字与算式转写](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/numbers.md)
+- [顶层设计与权衡](https://github.com/armyja/LocalDictation/blob/main/docs/design-decisions.md)
+- [历史系统架构（Python / Go）](https://github.com/armyja/LocalDictation/blob/main/docs/architecture.md)
+- [家庭语音服务](https://github.com/armyja/LocalDictation/blob/main/docs/home-service.md)
+- [手机 CyIME 接入](https://github.com/armyja/LocalDictation/blob/main/clients/cyime-lua/README.md)
+- [Windows 便携包](https://github.com/armyja/LocalDictation/blob/main/docs/windows-portable.md)
+- [Windows 听写交互](https://github.com/armyja/LocalDictation/blob/main/docs/windows-dictation.md)
+- [离线个性化与稳字](https://github.com/armyja/LocalDictation/blob/main/docs/offline-personalization.md)
+- [手机优先路线图](https://github.com/armyja/LocalDictation/blob/main/docs/mobile-first-roadmap.md)
+- [产品路线图](https://github.com/armyja/LocalDictation/blob/main/docs/mouse-first.md)
+- [托盘与设置界面](https://github.com/armyja/LocalDictation/blob/main/docs/tray-and-settings.md)
+- [英文缩写](https://github.com/armyja/LocalDictation/blob/main/docs/english-letters.md)
+- [数字与算式转写](https://github.com/armyja/LocalDictation/blob/main/docs/numbers.md)

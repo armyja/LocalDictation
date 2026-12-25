@@ -1,6 +1,6 @@
 # 构建和核验 Windows x64 测试包
 
-开发分支面向 Windows x64。已经发布的 [Beta.1](https://github.com/armyja/LocalDictation/releases/tag/v0.1.0-beta.1) 只有原版便携包。下文介绍后续构建。
+主分支 `main` 维护面向 Windows x64 的 Rust 版。已经发布的 [Beta.1](https://github.com/armyja/LocalDictation/releases/tag/v0.1.0-beta.1) 只有原版便携包。下文介绍后续构建。
 
 | 文件名结尾 | 包中内容 | 用法 |
 | --- | --- | --- |
@@ -10,7 +10,7 @@
 
 ## 本地构建
 
-在干净的 Rust 分支使用 MSVC x64 工具链、Rust 1.100.0 和 Python 3.12。Python 只参与构建与检查。录音动画来自 `apps/ld-windows/assets/recording_indicator`，输入样例来自 `apps/ld-edit-harness/fixtures`。Rust 工作区不需要安装历史版或恢复旧测试目录。
+在干净的 `main` 工作区使用 MSVC x64 工具链、Rust 1.100.0 和 Python 3.12。Python 只参与构建与检查。录音动画来自 `apps/ld-windows/assets/recording_indicator`，输入样例来自 `apps/ld-edit-harness/fixtures`。Rust 工作区不需要安装历史版或恢复旧测试目录。
 
 ```powershell
 $target = 'x86_64-pc-windows-msvc'
@@ -35,6 +35,6 @@ python -B scripts/windows/package_beta.py --build "target/$target/release" --see
 
 ## 自动检查和发布边界
 
-- Rust 分支推送相关代码时，Windows 工作流运行回归、构建及打包读回。普通推送没有 Release 写权限。手动构建可保留 7 天的构建附件。
-- 仅来自本仓库、属于 Rust 分支提交的 `vX.Y.Z-beta.N` 标签推送可以生成 GitHub **预发布草稿**。工作流复核标签仍指向本次提交、两个包及校验文件齐全，不覆盖已有版本。正式公开前由维护者核对后手动发布。普通分支、稳定版标签和手动运行都不会创建草稿。
-- 文档构建使用 `scripts/build_oink_docs.py` 和 OINK。Rust 分支推送只检查站点。只有在支持该工作流的仓库上手动选择 Rust 分支、勾选部署并通过 Pages 环境检查才会更新线上站点。
+- 向 `main` 推送相关代码时，Windows 工作流运行回归、构建及打包读回。普通推送没有 Release 写权限。手动构建可保留 7 天的构建附件。
+- 仅当本仓库推送的 `vX.Y.Z-beta.N` 标签指向 `main` 历史中的提交时，工作流才可以生成 GitHub **预发布草稿**。工作流复核标签仍指向本次提交、两个包及校验文件齐全，不覆盖已有版本。正式公开前由维护者核对后手动发布。普通分支、稳定版标签和手动运行都不会创建草稿。
+- 文档构建使用 `scripts/build_oink_docs.py` 和 OINK。向 `main` 推送文档时只检查站点。构建与测试通过后，在 GitHub Actions 打开 `docs-pages.yml`，手动选择 `main` 并勾选 `deploy`。站点重新构建并通过 `github-pages` 环境检查后才会发布。

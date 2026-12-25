@@ -2,7 +2,7 @@
 
 在 Windows x64 的文本框中按住鼠标侧键 5 说话，松开后完成听写。没有侧键时，在「听写键」里换成 F1–F12 或右 Ctrl。第一次使用请先按[安装指南](../README.md)启动常驻程序。
 
-本文对应 Rust 开发分支。[Beta.1](https://github.com/armyja/LocalDictation/releases/tag/v0.1.0-beta.1) 的设置从「个人词库」开始，本机服务选项位于「听写键」底部。下文的「概览」和独立「本机服务」页面属于后续源码版。
+本文对应 `main` 上的 Rust 版。[Beta.1](https://github.com/armyja/LocalDictation/releases/tag/v0.1.0-beta.1) 的设置从「个人词库」开始，本机服务选项位于「听写键」底部。下文的「概览」和独立「本机服务」页面属于后续源码版。
 
 ## 先试这三件事
 

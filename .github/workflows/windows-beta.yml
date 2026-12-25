@@ -2,7 +2,7 @@ name: Windows x64 Rust verification and Beta packages
 
 on:
   push:
-    branches: [feature/windows-focused-target-support-20261209]
+    branches: [main]
     tags: ['v*-beta.*']
     paths:
       - 'apps/**'
@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 env:
-  RUST_BRANCH: feature/windows-focused-target-support-20261209
+  RUST_BRANCH: main
   RUST_TARGET: x86_64-pc-windows-msvc
   RUSTUP_TOOLCHAIN: 1.100.0
   SEED: LocalDictation-v0.1.0-beta.1-windows-x64.zip
