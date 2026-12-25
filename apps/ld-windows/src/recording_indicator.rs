@@ -1,4 +1,4 @@
-//! The recording animation shared with the Python client.
+//! Embedded Windows recording indicator. No runtime asset directory is required.
 
 use std::ptr::{null, null_mut};
 use std::time::Instant;
@@ -19,12 +19,12 @@ const SIZE_PX: i32 = 72;
 const PIXEL_BYTES: usize = (SIZE_PX * SIZE_PX * 4) as usize;
 const FRAME_MS: u128 = 120;
 const FRAMES: [&[u8]; 6] = [
-    include_bytes!("../../../local_dictation/assets/recording_indicator/frame-00.png"),
-    include_bytes!("../../../local_dictation/assets/recording_indicator/frame-01.png"),
-    include_bytes!("../../../local_dictation/assets/recording_indicator/frame-02.png"),
-    include_bytes!("../../../local_dictation/assets/recording_indicator/frame-03.png"),
-    include_bytes!("../../../local_dictation/assets/recording_indicator/frame-04.png"),
-    include_bytes!("../../../local_dictation/assets/recording_indicator/frame-05.png"),
+    include_bytes!("../assets/recording_indicator/frame-00.png"),
+    include_bytes!("../assets/recording_indicator/frame-01.png"),
+    include_bytes!("../assets/recording_indicator/frame-02.png"),
+    include_bytes!("../assets/recording_indicator/frame-03.png"),
+    include_bytes!("../assets/recording_indicator/frame-04.png"),
+    include_bytes!("../assets/recording_indicator/frame-05.png"),
 ];
 
 pub(crate) struct RecordingIndicator {
@@ -277,6 +277,21 @@ fn indicator_position(cursor: POINT) -> POINT {
 
 fn last_error(operation: &str) -> String {
     format!("{operation}: {}", std::io::Error::last_os_error())
+}
+
+#[test]
+fn embedded_recording_frames_decode_to_the_original_pulse() {
+    let mut frames = Vec::new();
+    for png in FRAMES {
+        let bitmap = decode_frame(png).unwrap();
+        assert_eq!(bitmap.len(), PIXEL_BYTES);
+        assert!(bitmap.chunks_exact(4).any(|px| px[3] != 0));
+        assert!(bitmap.chunks_exact(4).any(|px| px[3] == 0));
+        frames.push(bitmap);
+    }
+    assert!(frames.windows(2).all(|pair| pair[0] != pair[1]));
+    assert_eq!(frames[1], frames[5]);
+    assert_eq!(frames[2], frames[4]);
 }
 
 #[test]

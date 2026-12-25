@@ -28,8 +28,6 @@ jobs:
 
       - name: Build unsigned Windows x64 executables
         run: |
-          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'localdictation-target'
-          "CARGO_TARGET_DIR=$env:CARGO_TARGET_DIR" >> $env:GITHUB_ENV
           rustup toolchain install stable --profile minimal --target $env:RUST_TARGET
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable build --locked --target $env:RUST_TARGET -p ld-windows -p ld-settings -p ld-edit-harness
@@ -38,7 +36,7 @@ jobs:
       - name: Package executables and runtime DLLs
         id: package
         run: |
-          $buildDir = Join-Path $env:CARGO_TARGET_DIR "$env:RUST_TARGET/debug"
+          $buildDir = Join-Path $env:GITHUB_WORKSPACE "target/$env:RUST_TARGET/debug"
           $packageDir = Join-Path $env:RUNNER_TEMP 'localdictation-debug-package'
           $name = "LocalDictation-windows-x64-debug-$($env:GITHUB_SHA.Substring(0, 12)).zip"
           $zip = Join-Path $env:RUNNER_TEMP $name
@@ -63,7 +61,7 @@ jobs:
 
           $fixturesDir = Join-Path $packageDir 'fixtures'
           New-Item -ItemType Directory -Path $fixturesDir | Out-Null
-          Copy-Item -LiteralPath 'tests/fixtures/input-targets.html' -Destination $fixturesDir
+          Copy-Item -LiteralPath 'apps/ld-edit-harness/fixtures/input-targets.html' -Destination $fixturesDir
 
           @(
             "Source commit: $env:GITHUB_SHA"

@@ -207,7 +207,7 @@ Edge omnibox 已验证（A 通道 3/10）；Explorer 保留未验证；textarea 
 注入前比对真正焦点的可验证元素标识（UIA AutomationId；网页控件暴露 DOM id），身份不符
 或不可核验即写前拒绝（`diag fixture child focus:`）；Chrome 顶层 class/PID 不能区分
 omnibox 与网页字段。**正常生产听写继续遵循用户实际焦点**，安全门不宽放。离线测试页
-`tests/fixtures/input-targets.html`：独立 input/textarea/contenteditable（id
+`apps/ld-edit-harness/fixtures/input-targets.html`：独立 input/textarea/contenteditable（id
 ld-input-1/ld-textarea-1/ld-ce-1）+ 页内焦点/值状态条，可可靠观察真实焦点与值。
 回归：纯 `child_focus_verdict`（omnibox 焦点时期望网页字段=Mismatch；无期望=Skip）。
 
