@@ -547,6 +547,6 @@ mod learning;
 mod maintenance;
 mod portable;
 mod rules;
-mod vocabulary;
 #[cfg(test)]
 mod tests;
+mod vocabulary;

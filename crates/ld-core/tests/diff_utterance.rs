@@ -1,7 +1,7 @@
 //! Differential test: Rust `utterance_store` vs CPython `utterances.py`
 //! storage semantics (Lead contract 2026-12-08).
 //!
-//! The corpus (`/tmp/ld-utt-ops.jsonl` + `/tmp/ld-utt-expected.json`) is
+//! The bundled synthetic fixtures (four invented sentences, no recording) are
 //! produced by a CPython script that monkeypatches `utterances.time_ns` and
 //! `utterances.uuid4` with the same deterministic counters the Rust fake seams
 //! use. The test replays the same operation sequence through
@@ -13,17 +13,25 @@
 //! * the audio file set on disk (relpaths with the date directory normalized,
 //!   plus byte sizes).
 //!
-//! Run: `LD_UTTERANCES_OPS=/tmp/ld-utt-ops.jsonl LD_UTTERANCES_EXPECT=/tmp/ld-utt-expected.json cargo test -p ld-core --test diff_utterance`
+//! To replay another pair, set LD_UTTERANCES_OPS and LD_UTTERANCES_EXPECT.
+//! Explicit paths must exist. CI runs the reference cases without a Python checkout.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+fn fixture(key: &str, file: &str) -> String {
+    let path = std::env::var_os(key).map(PathBuf::from).unwrap_or_else(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(file)
+    });
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("missing corpus {}: {err}", path.display()))
+}
+
 fn load_ops() -> Vec<Value> {
-    let path =
-        std::env::var("LD_UTTERANCES_OPS").unwrap_or_else(|_| "/tmp/ld-utt-ops.jsonl".to_string());
-    let text =
-        std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("missing corpus {path}: {err}"));
+    let text = fixture("LD_UTTERANCES_OPS", "ld-utt-ops.jsonl");
     text.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).expect("corpus line is valid JSON"))
@@ -31,10 +39,7 @@ fn load_ops() -> Vec<Value> {
 }
 
 fn load_expected() -> Value {
-    let path = std::env::var("LD_UTTERANCES_EXPECT")
-        .unwrap_or_else(|_| "/tmp/ld-utt-expected.json".to_string());
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|err| panic!("missing expected {path}: {err}"));
+    let text = fixture("LD_UTTERANCES_EXPECT", "ld-utt-expected.json");
     serde_json::from_str(&text).expect("expected JSON")
 }
 

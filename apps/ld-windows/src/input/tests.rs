@@ -96,8 +96,7 @@ fn standard_edit_selection_is_replaced_then_only_own_preview_is_revised() {
         win32::set_selection(hwnd, 4, 6)?;
         let class = win32::window_class(hwnd)?;
         let style = win32::window_style(hwnd);
-        let (initial, start, end) =
-            with_readable_edit_snapshot(&class, style, || snapshot(hwnd))?;
+        let (initial, start, end) = with_readable_edit_snapshot(&class, style, || snapshot(hwnd))?;
         assert_eq!(String::from_utf16_lossy(&initial), "🙂前缀选词后缀🚀");
         assert_eq!((start, end), (4, 6));
 
@@ -163,8 +162,7 @@ fn standard_edit_empty_selection_inserts_at_caret_and_preserves_suffix() {
         win32::set_selection(hwnd, 2, 2)?;
         let class = win32::window_class(hwnd)?;
         let style = win32::window_style(hwnd);
-        let (initial, start, end) =
-            with_readable_edit_snapshot(&class, style, || snapshot(hwnd))?;
+        let (initial, start, end) = with_readable_edit_snapshot(&class, style, || snapshot(hwnd))?;
         assert_eq!((start, end), (2, 2));
 
         let mut target = SafeEditTarget::from_initial_snapshot(

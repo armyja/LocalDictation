@@ -7,7 +7,7 @@
 #
 # Usage:
 #   scripts/gate_pipeline.sh --gate NAME --head SHA [--archive-sha SHA]
-#       [--host bb_wj] [--root D:\project\localdictation-rust-check]
+#       --host HOST --root DRIVE:/path/to/windows-checkout
 #       [--parallel auto|yes|no] [--skip-windows]
 #
 # Rules covered: bat/ERRORLEVEL propagation, 14-minute per-step cap with
@@ -17,8 +17,8 @@
 # free RAM; otherwise serialized (Windows first, it is the long pole).
 set -euo pipefail
 
-GATE="" HEAD="" ARCHIVE_SHA="" HOST="bb_wj"
-ROOT='D:\project\localdictation-rust-check'
+GATE="" HEAD="" ARCHIVE_SHA="" HOST="${LD_GATE_HOST:-}"
+ROOT="${LD_GATE_ROOT:-}"
 PARALLEL="auto" SKIP_WINDOWS=0
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 while [ $# -gt 0 ]; do
@@ -36,7 +36,13 @@ done
 [ -n "$GATE" ] && [ -n "$HEAD" ] || { echo "usage: gate_pipeline.sh --gate NAME --head SHA" >&2; exit 2; }
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
-STAGE="D:\\project\\ld-sync-staging\\${STAMP}-${GATE}"
+[[ "$GATE" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "invalid gate name"; exit 2; }
+ROOT="${ROOT//\\//}"
+if [ "$SKIP_WINDOWS" -eq 0 ]; then
+  [[ "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9_.@-]*$ && "$ROOT" =~ ^[A-Za-z]:/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+$ ]] ||
+    { echo "set --host and --root to a dedicated Windows checkout (forward slashes, no spaces)"; exit 2; }
+  STAGE="${ROOT%/*}/ld-sync-staging/${STAMP}-${GATE}"
+fi
 LOGS="${REPO}/logs/${GATE}"
 mkdir -p "$LOGS"
 EVID="${LOGS}/evidence.txt"
@@ -52,7 +58,10 @@ say "P0 uncommitted:"; sed 's/^/    /' "${LOGS}/uncommitted.txt" | tee -a "$EVID
 
 # ---- resource probe -----------------------------------------------------------
 MAC_FREE_MB="$(vm_stat | awk '/^Pages free/ {gsub(/\./,"",$3); printf "%d", $3*4096/1048576}')"
-WIN_FREE_MB="$(ssh -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -Command \"(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory/1024\"" 2>/dev/null | tr -d '\r' || echo 0)"
+WIN_FREE_MB=0
+if [ "$SKIP_WINDOWS" -eq 0 ]; then
+  WIN_FREE_MB="$(ssh -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -Command \"(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory/1024\"" 2>/dev/null | tr -d '\r' || echo 0)"
+fi
 say "resource: mac_free=${MAC_FREE_MB}MB win_free=${WIN_FREE_MB}MB"
 RUN_PARALLEL=0
 if [ "$PARALLEL" = "yes" ]; then RUN_PARALLEL=1
@@ -66,9 +75,9 @@ say "resource: parallel=$RUN_PARALLEL"
 sync_snapshot() {
   say "SYNC tar from HEAD=$HEAD -> $HOST:$ROOT (stage $STAGE for logs)"
   ssh -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path '${STAGE}' | Out-Null\""
-  git archive --format=tar "$HEAD" > /tmp/ld-gate-src.tar
-  scp -q /tmp/ld-gate-src.tar "${HOST}:D:/project/ld-sync-staging/ld-gate-src.tar"
-  ssh -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -Command \"tar -x -f D:\\project\\ld-sync-staging\\ld-gate-src.tar -C '${ROOT}'\"" 
+  git archive --format=tar "$HEAD" > "${LOGS}/ld-gate-src.tar"
+  scp -q "${LOGS}/ld-gate-src.tar" "${HOST}:${STAGE}/ld-gate-src.tar"
+  ssh -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -Command \"tar -x -f ${STAGE}/ld-gate-src.tar -C '${ROOT}'\""
   if [ -n "$ARCHIVE_SHA" ]; then
     LOCAL_TAR_SHA="$(git archive --format=tar "$HEAD" | shasum -a 256 | cut -d' ' -f1)"
     say "P0 archive-sha local=$LOCAL_TAR_SHA recorded=$ARCHIVE_SHA"
@@ -78,7 +87,7 @@ sync_snapshot() {
 # ---- windows gate (remote, parameterized runner) ------------------------------
 run_windows() {
   say "WIN start $(date +%H:%M:%S)"
-  ssh -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File D:\\project\\ld-packaging\\ld-gate-run.ps1 -Gate ${GATE} -Stage ${STAGE} -Root ${ROOT} -StepTimeoutMinutes 14" > "${LOGS}/win-gate.log" 2>&1
+  ssh -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File ${ROOT}/scripts/windows/ld-gate-run.ps1 -Gate ${GATE} -Stage ${STAGE} -Root ${ROOT} -StepTimeoutMinutes 14" > "${LOGS}/win-gate.log" 2>&1
   local rc=$?
   say "WIN rc=$rc $(date +%H:%M:%S)"
   ssh -o ConnectTimeout=10 "$HOST" "type ${STAGE}\\logs-${GATE}\\status.txt" 2>/dev/null | tee -a "${LOGS}/win-status.txt" || true
@@ -92,7 +101,6 @@ run_mac() {
   export LD_CORE_DIFF_JSONL=/tmp/ld-core-diff.jsonl LD_FUZZ_JSONL=/tmp/ld-formatting-fuzz.jsonl \
     LD_LETTERS_FUZZ_JSONL=/tmp/ld-letters-fuzz.jsonl LD_PHONETIC_FUZZ_JSONL=/tmp/ld-phonetic-fuzz.jsonl \
     LD_LEXICON_OPS=/tmp/ld-lexicon-ops.jsonl LD_LEXICON_EXPECT=/tmp/ld-lexicon-diff-expected.json \
-    LD_UTTERANCES_OPS=/tmp/ld-utt-ops.jsonl LD_UTTERANCES_EXPECT=/tmp/ld-utt-expected.json \
     LD_UTTERANCES_HTML=/tmp/ld-utt-html-expected.txt LD_LEXICON_EDITOR_OPS=/tmp/ld-lexicon-editor-diff.jsonl \
     LD_CROSS_BUNDLE=/tmp/ld-cross-bundle.json LD_RUST_EXPORT_OUT=/tmp/ld-rust-export.json \
     LD_MIGRATE_EXPECT=/tmp/ld-migrate-diff-expected.json LD_RUNTIME_EXPECT=/tmp/ld-runtime-diff-expected.json \
@@ -126,12 +134,13 @@ say "RESULT mac_rc=$MAC_RC win_rc=$WIN_RC"
 [ "$MAC_RC" -eq 0 ] && [ "$WIN_RC" -eq 0 ] || { say "FINAL_FAIL (no packaging)"; exit 4; }
 
 # ---- packaging + delivery on all-green ---------------------------------------
+[ "$SKIP_WINDOWS" -eq 0 ] || { say "Mac checks passed. Windows packaging skipped."; exit 0; }
 say "PACK start"
-ssh -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File D:\\project\\ld-packaging\\ld-package.ps1 -Gate ${GATE} -Head ${HEAD}" > "${LOGS}/pack.log" 2>&1 || { say "PACK FAIL"; exit 5; }
+ssh -o ConnectTimeout=10 "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File ${ROOT%/*}/ld-packaging/ld-package.ps1 -Gate ${GATE} -Head ${HEAD}" > "${LOGS}/pack.log" 2>&1 || { say "PACK FAIL"; exit 5; }
 ZIP_PATH="$(grep -o 'ZIP_PATH=.*' "${LOGS}/pack.log" | tail -1 | cut -d= -f2- | tr -d '\r' | sed 's|\\\\|/|g')"
 ZIP_SHA="$(grep -o 'ZIP_SHA256=.*' "${LOGS}/pack.log" | tail -1 | cut -d= -f2- | tr -d '\r')"
 LOCAL_ZIP="/tmp/LocalDictation-${GATE}-debug.zip"
-scp -q "${HOST}:D:/project/localdictation-rust-check/packages/LocalDictation-${GATE}-debug.zip" "$LOCAL_ZIP"
+scp -q "${HOST}:${ROOT}/packages/LocalDictation-${GATE}-debug.zip" "$LOCAL_ZIP"
 LOCAL_SHA="$(shasum -a 256 "$LOCAL_ZIP" | cut -d' ' -f1)"
 [ "$LOCAL_SHA" = "$(echo "$ZIP_SHA" | tr 'A-F' 'a-f')" ] || { say "SHA_MISMATCH remote=$ZIP_SHA local=$LOCAL_SHA"; exit 6; }
 say "PACK sha=$LOCAL_SHA"

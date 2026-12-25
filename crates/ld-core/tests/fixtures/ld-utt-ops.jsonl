@@ -1,0 +1,21 @@
+{"op": "save", "i": 0, "id": "000000000000000000000000000000aa"}
+{"op": "save", "i": 1, "id": "000000000000000000000000000000ab"}
+{"op": "save", "i": 2, "id": "000000000000000000000000000000ac"}
+{"op": "save", "i": 3, "id": "000000000000000000000000000000ad"}
+{"op": "label", "i": 0, "status": "corrected", "cat": "missing_or_extra_char", "cer": 0.6667, "tags": ["missing_or_extra_char"], "revised": "十四四", "teacher": "", "source": ""}
+{"op": "label", "i": 1, "status": "teacher_diff", "cat": "punctuation_or_number", "cer": 0.0, "tags": ["punctuation_or_number"], "revised": "", "teacher": "打开 Redis 连接", "source": "doubao"}
+{"op": "label", "i": 2, "status": "matched", "cat": "matched", "cer": 0.0, "tags": [], "revised": "你好世界", "teacher": "", "source": ""}
+{"op": "list", "name": "all", "ids": ["000000000000000000000000000000ad", "000000000000000000000000000000ac", "000000000000000000000000000000ab", "000000000000000000000000000000aa"], "statuses": ["unreviewed", "matched", "teacher_diff", "corrected"]}
+{"op": "list", "name": "errors", "ids": ["000000000000000000000000000000ab", "000000000000000000000000000000aa"], "statuses": ["teacher_diff", "corrected"]}
+{"op": "list", "name": "matched", "ids": ["000000000000000000000000000000ac"], "statuses": ["matched"]}
+{"op": "list", "name": "unreviewed", "ids": ["000000000000000000000000000000ad"], "statuses": ["unreviewed"]}
+{"op": "get", "i": 0, "status": "corrected", "cat": "missing_or_extra_char", "label": "漏字/吞字/多字", "tags": ["missing_or_extra_char"], "cer": 0.6667, "has_audio": true, "relpath": "2000-01-01/000000000000000000000000000000aa.wav", "bytes": 364}
+{"op": "get", "i": 1, "status": "teacher_diff", "cat": "punctuation_or_number", "label": "标点/数字格式", "tags": ["punctuation_or_number"], "cer": 0.0, "has_audio": true, "relpath": "2000-01-01/000000000000000000000000000000ab.wav", "bytes": 364}
+{"op": "get", "i": 2, "status": "matched", "cat": "matched", "label": "完全一致", "tags": [], "cer": 0.0, "has_audio": false, "relpath": "", "bytes": 0}
+{"op": "get", "i": 3, "status": "unreviewed", "cat": "", "label": "", "tags": [], "cer": 0.0, "has_audio": false, "relpath": "", "bytes": 0}
+{"op": "stats", "total": 4, "by_status": {"corrected": 1, "matched": 1, "teacher_diff": 1, "unreviewed": 1}, "audio_mb": 0.0, "by_cat": [{"category": "punctuation_or_number", "label": "标点/数字格式", "count": 1}, {"category": "missing_or_extra_char", "label": "漏字/吞字/多字", "count": 1}], "channels": []}
+{"op": "attach_id", "status": "corrected", "revised": "十四四四", "cer": 0.5}
+{"op": "attach_text", "status": "corrected", "expected": "000000000000000000000000000000ad"}
+{"op": "attach_stale", "is_none": true}
+{"op": "delete_app", "deleted": 1}
+{"op": "stats2", "total": 3, "by_status": {"corrected": 2, "matched": 1}, "audio_mb": 0.0, "by_cat": [{"category": "other_mismatch", "label": "其他/语义改写", "count": 1}, {"category": "missing_or_extra_char", "label": "漏字/吞字/多字", "count": 1}], "channels": []}
