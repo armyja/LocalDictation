@@ -1,0 +1,96 @@
+name: Windows x64 Rust verification and Beta packages
+
+on:
+  push:
+    branches: [feature/windows-focused-target-support-20261209]
+    tags: ['v*-beta.*']
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'benchmarks/rust-port/**'
+      - 'Cargo.*'
+      - 'scripts/tests/**'
+      - 'scripts/windows/package_beta.py'
+      - '.github/workflows/windows-beta.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_BRANCH: feature/windows-focused-target-support-20261209
+  RUST_TARGET: x86_64-pc-windows-msvc
+  RUSTUP_TOOLCHAIN: 1.100.0
+  SEED: LocalDictation-v0.1.0-beta.1-windows-x64.zip
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check source and package tests
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[1-9][0-9]*$') { throw 'Invalid Beta tag' }
+            git merge-base --is-ancestor HEAD "origin/$env:RUST_BRANCH"
+            if ($LASTEXITCODE) { throw 'Tag must be on the Rust branch' }
+          }
+          python -B -m unittest discover -s scripts/tests
+      - name: Install the compiler covered by the bundled notices
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target $env:RUST_TARGET
+      - name: Test the Rust workspace
+        timeout-minutes: 14
+        run: cargo test --release --locked --workspace --target $env:RUST_TARGET --no-fail-fast
+      - name: Compile the three release programs
+        timeout-minutes: 14
+        run: cargo build --release --locked --target $env:RUST_TARGET -p ld-windows -p ld-settings -p ld-replay --bins
+      - name: Build and read back both ZIPs
+        run: |
+          $seed = Join-Path $env:RUNNER_TEMP $env:SEED
+          Invoke-WebRequest "https://github.com/armyja/LocalDictation/releases/download/v0.1.0-beta.1/$env:SEED" -OutFile $seed
+          python -B scripts/windows/package_beta.py --build "target/$env:RUST_TARGET/release" --seed $seed --out dist --ref $env:GITHUB_REF
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        with:
+          name: windows-beta
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  draft:
+    if: github.repository == 'armyja/LocalDictation' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-beta
+          path: dist
+      - name: Stage a draft pre-release for the existing Beta tag
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          packages=()
+          for kind in portable light; do
+            file="LocalDictation-$GITHUB_REF_NAME-windows-x64-$kind.zip"
+            sha256sum --check "$file.sha256"
+            packages+=("$file" "$file.sha256")
+          done
+          gh release create "$GITHUB_REF_NAME" "${packages[@]}" --repo "$GITHUB_REPOSITORY" \
+            --draft --prerelease --verify-tag --latest=false --title "LocalDictation $GITHUB_REF_NAME" \
+            --notes "Windows x64。portable 含本地模型，light 需要单独准备模型。请核对 SHA-256。未签名测试版。源码 $GITHUB_SHA"

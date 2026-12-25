@@ -1,0 +1,24 @@
+# Workspace for the LocalDictation Rust rewrite (P1: X-ASR replay baseline).
+#
+# Scope discipline: only `core` (session/audio boundaries, pure Rust),
+# `asr-sherpa` (sherpa-onnx adapter) and the replay CLI live here.
+# `apps/ld-windows` (W2, P2) and `apps/ld-settings` (W1, P3 CPUI settings slice).
+[workspace]
+resolver = "2"
+members = [
+    "crates/ld-core",
+    "crates/ld-asr-sherpa",
+    "apps/ld-replay",
+    "apps/ld-windows",
+    "apps/ld-settings",
+    "apps/ld-edit-harness",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/armyja/LocalDictation"
+
+[profile.release]
+# P4 will tune binary size; keep defaults for the P1 baseline.
+lto = false

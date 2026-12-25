@@ -1,20 +1,24 @@
-name: Deploy OINK Docs to GitHub Pages
+name: Build Rust documentation and optionally deploy
 
 on:
   push:
-    branches: [main]
+    branches: [feature/windows-focused-target-support-20261209]
     paths:
       - "docs/**"
-      - "clients/cyime-lua/README.md"
+      - "README.md"
       - "scripts/build_oink_docs.py"
       - "site/**"
       - ".github/workflows/docs-pages.yml"
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: Publish the verified Rust documentation to Pages
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: "pages"
@@ -34,6 +38,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -53,11 +58,7 @@ jobs:
           hugo-version: "latest"
           extended: true
 
-      - name: Configure GitHub Pages
-        id: pages
-        uses: actions/configure-pages@v5
-
-      - name: Download OINK Theme Module
+      - name: Download pinned OINK module
         working-directory: site
         run: go mod download github.com/pgsty/oink
 
@@ -72,15 +73,24 @@ jobs:
             --gc \
             --minify \
             --environment production \
-            --printPathWarnings \
-            --baseURL "${{ steps.pages.outputs.base_url }}/"
+            --printPathWarnings
+          test -s public/docs/start/index.html
+          test -s public/images/recording-mode.gif
+          grep -q 'ld-windows.exe' public/docs/start/index.html
+          grep -q '/LocalDictation/images/recording-mode.gif' public/docs/start/index.html
 
       - name: Upload GitHub Pages Artifact
+        if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/feature/windows-focused-target-support-20261209'
         uses: actions/upload-pages-artifact@v3
         with:
           path: site/public
 
   deploy:
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/feature/windows-focused-target-support-20261209'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     name: Deploy to GitHub Pages
     environment:
       name: github-pages

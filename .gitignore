@@ -28,3 +28,9 @@ site/resources/
 site/.hugo_build.lock
 site/content/docs/*.md
 !site/content/docs/_index.md
+
+# Rust build output
+/target/
+
+# per-gate orchestrator logs (local evidence, not source)
+logs/

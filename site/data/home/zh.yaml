@@ -2,48 +2,48 @@ sections: [hero, cards, cta]
 
 hero:
   align: center
-  eyebrow: Windows 侧键 · 手机 CyIME · 离线语音输入法
+  eyebrow: Windows x64 · 中英文听写 · 开源
   title_lines:
     - words: [{ text: LocalDictation }]
-    - words: [{ text: 按住说话，越用越准。 }]
-  lead: 本地离线 X-ASR 流式解码 + 个人词库两级自学习 + 轻量本地小模型上下文消歧，不把生肉词污染进永久规则。
+    - words: [{ text: 按住说话，松手定稿。 }]
+  lead: 把光标放进文本框，用鼠标侧键或键盘开始听写。语音由电脑上的 X-ASR 模型识别，无需联网。常用专名可以随手加入个人词库。
   actions:
-    - { label: 顶层设计与权衡, url: docs/design-decisions/, icon: fa-solid fa-compass, style: primary }
-    - { label: 全部技术文档, url: docs/, icon: fa-solid fa-book, style: ghost }
+    - { label: 快速开始, url: docs/start/, icon: fa-solid fa-rocket, style: primary }
+    - { label: 下载 Windows Beta, url: "https://github.com/armyja/LocalDictation/releases/tag/v0.1.0-beta.1", icon: fa-solid fa-download, style: ghost }
 
 cards:
-  eyebrow: 核心文档索引
-  title: 从架构设计到双端部署
+  eyebrow: 文档导航
+  title: 从听写入门到源码
   columns: 3
   items:
-    - title: 顶层设计与架构权衡
-      desc: 四层解耦管线、短句防截断、两级自学习状态机，以及中英同音（心底/Cindy）本地小模型裁判取舍。
-      icon: fa-solid fa-compass
-      url: docs/design-decisions/
-    - title: 系统架构与原理
-      desc: X-ASR INT8 流式引擎、尾部 1.2s 静音收尾、TSF/UIA 边界与离线验证记录。
+    - title: 安装与快速开始
+      desc: 下载并校验便携包，启动常驻程序，把第一句话写进记事本。
+      icon: fa-solid fa-keyboard
+      url: docs/start/
+    - title: 功能总览
+      desc: 试用数字转换、长篇听写和语音模板，了解个人词库怎样学习新词。
+      icon: fa-solid fa-layer-group
+      url: docs/features/
+    - title: 技术架构
+      desc: 沿着流程图找到识别、查词和写入的 Rust 源码，看看切换窗口时如何防止写错位置。
       icon: fa-solid fa-sitemap
       url: docs/architecture/
-    - title: 家庭语音服务
-      desc: Mac / Windows 局域网语音网关、鉴权与 `/lexicon-transfer` 词库安全导出。
-      icon: fa-solid fa-server
-      url: docs/home-service/
-    - title: 手机 CyIME 插件接入
-      desc: 语音插件 + 工具审核卡片（0.5.7），单屏无滚动处理待审候选、规则与 30 天清理。
-      icon: fa-solid fa-mobile-screen
-      url: docs/cyime-lua/
-    - title: Windows 离线便携包
-      desc: 零联网单机 CPU 运行、鼠标侧键听写、原生选区学习与离线词库导入。
-      icon: fa-solid fa-laptop
-      url: docs/windows-portable/
-    - title: 手机优先路线图
-      desc: A 候选排序与 B 拼音双 CTC 留出集对照实验数据、豆包语料对照与收敛里程碑。
-      icon: fa-solid fa-road
-      url: docs/mobile-first-roadmap/
+    - title: 配置与快捷键
+      desc: 按需求查找设置和快捷键，核对默认值、命令行参数与环境变量。
+      icon: fa-solid fa-sliders
+      url: docs/configuration/
+    - title: 应用兼容性与隐私
+      desc: 查看测试过的输入框、密码框保护和本地保存的数据，了解升级前如何备份。
+      icon: fa-solid fa-shield-halved
+      url: docs/compatibility/
+    - title: 构建与校验
+      desc: 从 Rust 源码编译，比较便携包与轻量包，核对程序和模型来源。
+      icon: fa-solid fa-box
+      url: docs/packaging/
 
 cta:
-  title: 先看顶层设计，再按场景部署。
-  text: 想理解每条功能为什么这样取舍，从设计文档开始；想直接跑起来，进入 Windows 便携包或家庭服务指南。
-  label: 浏览全部 12 篇文档
-  url: docs/
+  title: 想了解一句话如何变成文字？
+  text: 从麦克风采样到光标处的定稿，沿着架构图找到每一步对应的 Rust 源码。
+  label: 阅读技术架构
+  url: docs/architecture/
   style: primary

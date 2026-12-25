@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>LocalDictation 输入目标离线测试页</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; }
+  fieldset { margin: 16px 0; padding: 12px; }
+  legend { font-weight: 600; }
+  #ld-focus-state { font-family: monospace; padding: 8px; border: 1px solid #999; margin-bottom: 16px; }
+  .echo { font-family: monospace; color: #444; margin-top: 4px; white-space: pre-wrap; }
+  [contenteditable] { min-height: 48px; border: 1px solid #999; padding: 6px; }
+  input, textarea { width: 60ch; }
+</style>
+</head>
+<body>
+<div id="ld-focus-state">focus=none</div>
+
+<fieldset>
+  <legend>input（id=ld-input-1）</legend>
+  <input id="ld-input-1" type="text" autocomplete="off">
+  <div class="echo" id="ld-input-1-echo">value=</div>
+</fieldset>
+
+<fieldset>
+  <legend>textarea（id=ld-textarea-1）</legend>
+  <textarea id="ld-textarea-1" rows="3"></textarea>
+  <div class="echo" id="ld-textarea-1-echo">value=</div>
+</fieldset>
+
+<fieldset>
+  <legend>contenteditable（id=ld-ce-1）</legend>
+  <div id="ld-ce-1" contenteditable="true"></div>
+  <div class="echo" id="ld-ce-1-echo">value=</div>
+</fieldset>
+
+<script>
+  "use strict";
+  const state = document.getElementById("ld-focus-state");
+  const ids = ["ld-input-1", "ld-textarea-1", "ld-ce-1"];
+  function echo(id, value) {
+    document.getElementById(id + "-echo").textContent = "value=" + value;
+  }
+  function reportFocus() {
+    const active = document.activeElement;
+    state.textContent = "focus=" + (active && ids.includes(active.id) ? active.id : "none");
+  }
+  for (const id of ids) {
+    const element = document.getElementById(id);
+    element.addEventListener("focus", reportFocus);
+    element.addEventListener("input", () => echo(id, element.textContent ?? element.value));
+    element.addEventListener("blur", () => setTimeout(reportFocus, 0));
+  }
+</script>
+</body>
+</html>

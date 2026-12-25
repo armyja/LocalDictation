@@ -1,5 +1,7 @@
 # Local Dictation 架构
 
+> 本页记录历史版本。从 [旧版目录](../legacy/README.md) 执行 Python / Go 命令。当前 Rust 版见 [Windows 听写说明](../README.md)。
+
 本文说明 Windows 单机离线听写。家庭服务和手机入口见 [家庭语音服务](home-service.md)，两端的数据分工见 [手机优先路线图](mobile-first-roadmap.md)。
 
 ## 做什么与为什么
