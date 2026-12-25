@@ -1,6 +1,6 @@
 //! P1 replay CLI: run the X-ASR streaming Transducer over fixed WAV fixtures
 //! and emit machine-readable JSONL for comparison against the Python
-//! baseline (`scripts/eval_replay.py`, `benchmarks/rust-port/inputs.json`).
+//! baseline (`legacy/scripts/eval_replay.py`, `benchmarks/rust-port/inputs.json`).
 //!
 //! Usage:
 //!   ld-replay --model-dir <dir> --audio <file.wav> [--audio <file.wav> ...]

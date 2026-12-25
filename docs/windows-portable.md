@@ -1,5 +1,7 @@
 # Windows x64 便携包
 
+> 本页记录历史版本。从 [旧版目录](../legacy/README.md) 执行 Python / Go 命令。当前 Rust 版见 [Windows 听写说明](../README.md)。
+
 ## 启动
 
 便携包以本机离线听写为默认入口。解压后直接启动桌面听写，语音服务、手机和 Mac 都不是运行依赖。

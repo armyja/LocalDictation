@@ -37,3 +37,5 @@ Windows 的峰值内存由 `PROCESS_MEMORY_COUNTERS_EX.PeakWorkingSetSize` 采�
 [`python-macos-2.0.3.json`](python-macos-2.0.3.json) 使用 Mac 开发环境的 Sherpa-ONNX 2.0.3，仅作补充。它不与 Windows 数据直接比较。
 
 Rust 侧的 partial 事件、最终文本、解码耗时与首个 partial 时间已归档于上方比较报告；Rust 峰值内存仍待记录（见上节说明）。不要提交模型、音频、个人录音或词库。
+
+历史 Python 基线入口已移到 [legacy/scripts/bench_rust_port_python.py](../../legacy/scripts/bench_rust_port_python.py)。输入校验、Rust 回放和结果比对保留在主工作区。历史 JSON 内的文件名记录采样时的路径。

@@ -35,8 +35,8 @@ try {
     }
 
     Copy-Item -LiteralPath $ModelDir -Destination (Join-Path $Bundle 'model') -Recurse
-    Copy-Item -LiteralPath (Join-Path $Root 'docs') -Destination $Bundle -Recurse
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'licenses') -Destination $Bundle -Recurse
+    Copy-Item -LiteralPath (Join-Path $Root '..\docs') -Destination $Bundle -Recurse
+    Copy-Item -LiteralPath (Join-Path $Root '..\packaging\windows\licenses') -Destination $Bundle -Recurse
     $MyGoLicense = Join-Path $Bundle 'licenses\MyGo.txt'
     Copy-Item -LiteralPath (Join-Path $MyGoDir 'LICENSE') -Destination $MyGoLicense
     (Get-Item -LiteralPath $MyGoLicense).IsReadOnly = $false

@@ -42,6 +42,6 @@ cargo test --locked -p ld-settings -p ld-core
 cargo build --release --locked -p ld-windows -p ld-settings -p ld-replay
 ```
 
-详见[识别回放与测量](docs/rust-dictation-benchmarks.md)。[历史 Python / Go 文档](README-legacy.md)仅适用于旧版。
+详见[识别回放与测量](docs/rust-dictation-benchmarks.md)。[历史 Python / Go 文档](legacy/README.md)仅适用于旧版。
 
 Rust 工作区的自有代码采用 [MIT](LICENSE) 许可。X-ASR、Silero VAD、sherpa-onnx、ONNX Runtime 与其他第三方组件保留各自许可，详见发布包中的 `licenses/` 和 [X-ASR 许可](packaging/windows/licenses/X-ASR.txt)。

@@ -1,5 +1,7 @@
 # 家庭语音服务
 
+> 本页记录历史版本。从 [旧版目录](../legacy/README.md) 执行 Python / Go 命令。当前 Rust 版见 [Windows 听写说明](../README.md)。
+
 在家用手机 CyIME 听写时，可以让同一局域网内的 Mac 或 Windows 运行 LocalDictation。服务器负责识别和词库，手机负责录音和上屏。公司单机离线使用见 [Windows 便携包](windows-portable.md)。
 
 ## 启动本地识别
