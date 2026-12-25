@@ -18,6 +18,7 @@ class DocSpec:
 DOCS: tuple[DocSpec, ...] = (
     DocSpec("README.md", "start", 10, "安装与听写"),
     DocSpec("docs/windows-personal-dictation.md", "personal", 20, "个人词库与停顿"),
+    DocSpec("docs/windows-compatibility.md", "compatibility", 25, "应用兼容性与隐私"),
     DocSpec("docs/windows-speech-repair.md", "repair", 30, "改口与试算"),
     DocSpec("docs/rust-asr-tunnel.md", "service", 40, "本机服务与隧道"),
     DocSpec("docs/rust-dictation-benchmarks.md", "benchmarks", 50, "识别回放与测量"),
