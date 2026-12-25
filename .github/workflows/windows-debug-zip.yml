@@ -52,7 +52,10 @@ jobs:
             'sherpa-onnx-cxx-api.dll'
           )
           foreach ($file in $files) {
-            $source = Join-Path $buildDir $file
+            $base = if ($file.EndsWith('.dll') -and $env:SHERPA_ONNX_LIB_DIR) {
+              $env:SHERPA_ONNX_LIB_DIR
+            } else { $buildDir }
+            $source = Join-Path $base $file
             if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
               throw "Missing build output: $source"
             }
@@ -78,6 +81,14 @@ jobs:
             } | Set-Content -LiteralPath (Join-Path $packageDir 'SHA256SUMS.txt') -Encoding ascii
 
           Compress-Archive -Path (Join-Path $packageDir '*') -DestinationPath $zip
+          $unpacked = Join-Path $env:RUNNER_TEMP 'debug-zip-verify'
+          Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
+          $expected = $files + @('fixtures/input-targets.html', 'README.txt', 'SHA256SUMS.txt')
+          foreach ($file in $expected) {
+            $before = (Get-FileHash -LiteralPath (Join-Path $packageDir $file)).Hash
+            $after = (Get-FileHash -LiteralPath (Join-Path $unpacked $file)).Hash
+            if ($after -ne $before) { throw "ZIP mismatch: $file" }
+          }
           $zipSha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "zip=$zip" >> $env:GITHUB_OUTPUT
           "### Windows Debug ZIP" >> $env:GITHUB_STEP_SUMMARY

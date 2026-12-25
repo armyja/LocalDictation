@@ -16,22 +16,17 @@ class DocSpec:
 
 
 DOCS: tuple[DocSpec, ...] = (
-    DocSpec("docs/design-decisions.md", "design-decisions", 10, "顶层设计与权衡"),
-    DocSpec("docs/architecture.md", "architecture", 20, "系统架构"),
-    DocSpec("docs/home-service.md", "home-service", 30, "家庭语音服务"),
-    DocSpec("clients/cyime-lua/README.md", "cyime-lua", 35, "手机 CyIME 接入"),
-    DocSpec("docs/windows-portable.md", "windows-portable", 40, "Windows 便携包"),
-    DocSpec("docs/windows-dictation.md", "windows-dictation", 50, "Windows 听写交互"),
-    DocSpec("docs/offline-personalization.md", "offline-personalization", 60, "离线个性化与稳字"),
-    DocSpec("docs/mobile-first-roadmap.md", "mobile-first-roadmap", 70, "手机优先路线图"),
-    DocSpec("docs/mouse-first.md", "mouse-first", 80, "产品路线图"),
-    DocSpec("docs/tray-and-settings.md", "tray-and-settings", 90, "托盘与设置界面"),
-    DocSpec("docs/english-letters.md", "english-letters", 100, "英文缩写"),
-    DocSpec("docs/numbers.md", "numbers", 110, "数字与算式转写"),
+    DocSpec("README.md", "start", 10, "安装与听写"),
+    DocSpec("docs/windows-personal-dictation.md", "personal", 20, "个人词库与停顿"),
+    DocSpec("docs/windows-speech-repair.md", "repair", 30, "改口与试算"),
+    DocSpec("docs/rust-asr-tunnel.md", "service", 40, "本机服务与隧道"),
+    DocSpec("docs/rust-dictation-benchmarks.md", "benchmarks", 50, "识别回放与测量"),
+    DocSpec("docs/rust-windows-packaging.md", "packaging", 60, "构建与校验"),
+    DocSpec("docs/windows-settings-tasklist.md", "development", 70, "开发清单"),
 )
 
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
-_REPO_BLOB = "https://github.com/armyja/LocalDictation/blob/main"
+_REPO_BLOB = "https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209"
 
 
 def _extract_title_and_description(raw: str, fallback_title: str) -> tuple[str, str, str]:
@@ -71,6 +66,9 @@ def _rewrite_links(body: str, src_path: Path, repo_root: Path, doc_map: dict[Pat
             return match.group(0)
         path_part, _, frag = url.partition("#")
         target = (src_path.parent / path_part).resolve() if path_part else src_path.resolve()
+        public = (repo_root / "site" / "static").resolve()
+        if target.is_relative_to(public):
+            return f"[{label}]({target.relative_to(public).as_posix()})"
         slug = _slug_for_target(target, repo_root, doc_map)
         if slug:
             suffix = f"#{frag}" if frag else ""

@@ -14,7 +14,7 @@ languages:
     title: *siteTitle
     hasCJKLanguage: true
     params:
-      description: Windows 侧键与手机 CyIME 的本地离线语音输入法：顶层设计、架构原理、自学习与部署指南。
+      description: Windows x64 离线听写，使用 Rust 和 X-ASR。了解安装、侧键听写、个人词库与测量方法。
 
 markup:
   goldmark:
@@ -35,7 +35,7 @@ outputs:
 params:
   offline_search: true
   github_repo: https://github.com/armyja/LocalDictation
-  github_branch: main
+  github_branch: feature/windows-focused-target-support-20261209
   copyright:
     authors: LocalDictation
     from_year: 2026

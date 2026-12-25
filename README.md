@@ -13,6 +13,12 @@
 3. 在记事本空白页按住 **鼠标侧键 5** 试说一句。没有侧键时打开 **ld-settings.exe → 听写键 → 按键识别**，按下并松开 F1–F12、右 Ctrl 或侧键，保存。已有配置沿用原键。
 4. 若系统缺少 `VCRUNTIME140.dll`，请从[微软](https://aka.ms/vc14/vc_redist.x64.exe)获取 x64 运行库。Beta 尚未签名，遇到安全提示请核对来源、校验值和系统检测结果，保留系统防护。
 
+### 试试按一次开始听写
+
+打开「听写键」，选择「按一次开始，再按一次定稿」。想让它在停顿后自动结束，再勾选「静音后自动结束」。下图取自开发分支的设置窗口，最后一帧是重新打开设置后的状态。已发布的 Beta.1 界面可能不同。
+
+![从按住说话切换为按次听写，再开启静音自动结束](site/static/images/recording-mode.gif)
+
 ### 常用操作
 
 | 想做什么 | 在哪里设置 |
@@ -42,6 +48,6 @@ cargo test --locked -p ld-settings -p ld-core
 cargo build --release --locked -p ld-windows -p ld-settings -p ld-replay
 ```
 
-详见[识别回放与测量](docs/rust-dictation-benchmarks.md)。[历史 Python / Go 文档](legacy/README.md)仅适用于旧版。
+详见[识别回放与测量](docs/rust-dictation-benchmarks.md)和 [Windows 构建与 Beta 包校验](docs/rust-windows-packaging.md)。[历史 Python / Go 文档](legacy/README.md)仅适用于旧版。
 
 Rust 工作区的自有代码采用 [MIT](LICENSE) 许可。X-ASR、Silero VAD、sherpa-onnx、ONNX Runtime 与其他第三方组件保留各自许可，详见发布包中的 `licenses/` 和 [X-ASR 许可](packaging/windows/licenses/X-ASR.txt)。
