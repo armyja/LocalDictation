@@ -58,7 +58,6 @@ pub struct LexiconState {
     /// Persisted personal-learning choice, which defaults to off.
     pub learning_enabled: bool,
     correction_shortcut: bool,
-    word_shortcuts: bool,
     context_hotwords: bool,
     pub learning_status: String,
     show_options: bool,
@@ -96,7 +95,7 @@ pub struct GeneralState {
     pub polish_status: String,
     /// Raw text of the binding input box.
     pub binding_input: String,
-    /// Canonical form of the live binding, for display.
+    /// Display projection of the last saved binding. Live status comes from the resident.
     pub current: String,
     /// Status line: save confirmations or validation errors.
     pub status: String,
@@ -155,36 +154,13 @@ impl SettingsApp {
                 live_output: true,
                 ..GeneralState::default()
             },
-            voice: voice_pages::VoicePages::load(&settings_path),
+            voice: voice_pages::VoicePages::default(),
             literal_rules: None,
             settings_path: Some(settings_path.clone()),
             debug_log: ld_core::debug_log::DebugLog::open("ld-settings-debug.log"),
         };
         app.refresh();
         app.refresh_general();
-        app.lexicon.correction_shortcut = ld_core::settings_write::read_boolean_setting(
-            &settings_path,
-            "correction_shortcut",
-            false,
-        )
-        .unwrap_or(false);
-        app.lexicon.word_shortcuts =
-            ld_core::settings_write::read_boolean_setting(&settings_path, "word_shortcuts", false)
-                .unwrap_or(false);
-        app.lexicon.context_hotwords = ld_core::settings_write::read_boolean_setting(
-            &settings_path,
-            "context_hotwords",
-            false,
-        )
-        .unwrap_or(false);
-        // Load the saved learning choice.
-        match ld_core::read_learning_enabled(&settings_path) {
-            Ok(value) => app.lexicon.learning_enabled = value,
-            Err(error) => {
-                app.lexicon.learning_status =
-                    format_args!("学习设置读取失败：{}", error).to_string();
-            }
-        }
         // First-open detection: surface an old config that still carries
         // personal entries (Python's migrate_config is an explicit action, so
         // we only report here and migrate from the transfer page).
@@ -207,48 +183,69 @@ impl SettingsApp {
         app
     }
 
-    /// Reload the dictation key binding from `settings.toml` for display.
-    /// A missing file shows the runtime default (MOUSE5); an invalid value
-    /// surfaces verbatim in the status line without clobbering the input.
+    /// Refresh from a single file version, retaining dirty input fields.
     pub fn refresh_general(&mut self) {
-        let Some(path) = self.settings_path.as_ref() else {
-            self.general.current = ld_core::DEFAULT_HOTKEY.to_string();
+        if self.settings_path.is_none() {
+            self.general.current = ld_core::DEFAULT_HOTKEY.into();
             return;
+        }
+        self.reload_voice();
+    }
+
+    fn refresh_switches(
+        &mut self,
+        document: Result<&ld_core::voice_settings::SettingsDocument, &StoreError>,
+    ) {
+        let g = &mut self.general;
+        let l = &mut self.lexicon;
+        g.live_output_status.clear();
+        g.polish_status.clear();
+        l.learning_status.clear();
+        let d = match document {
+            Ok(d) => d,
+            Err(error) => {
+                g.status = format!("听写键读取失败：{error}");
+                g.polish_status = format!("设置读取失败：{error}");
+                l.learning_status.clone_from(&g.polish_status);
+                return;
+            }
         };
-        match ld_core::settings_write::read_boolean_setting(path, "polish_enabled", false) {
-            Ok(enabled) => {
-                self.general.polish_enabled = enabled;
-                self.general.polish_status.clear();
-            }
-            Err(error) => {
-                self.general.polish_enabled = false;
-                self.general.polish_status = format!("润色设置读取失败：{error}");
-            }
-        }
-        self.general.speech_repair =
-            ld_core::settings_write::read_boolean_setting(path, "speech_repair", false)
-                .unwrap_or(false);
-        self.general.pause_precompute =
-            ld_core::settings_write::read_boolean_setting(path, "pause_precompute", false)
-                .unwrap_or(false);
-        match ld_core::settings_write::read_boolean_setting(path, "live_output", true) {
-            Ok(enabled) => self.general.live_output = enabled,
-            Err(error) => {
-                self.general.live_output_status = format!("实时上屏设置读取失败：{error}")
-            }
-        }
-        match ld_core::read_hotkey_binding(path) {
-            Ok(binding) => {
-                let canonical = binding.canonical();
-                self.general.current = canonical.clone();
-                if self.general.binding_input.is_empty() {
-                    self.general.binding_input = canonical;
+        // An invalid switch must not hide unrelated, valid settings.
+        for (key, slot) in [
+            ("correction_shortcut", &mut l.correction_shortcut),
+            ("word_shortcuts", &mut self.voice.settings.word_shortcuts),
+            ("context_hotwords", &mut l.context_hotwords),
+            ("learning_enabled", &mut l.learning_enabled),
+            ("polish_enabled", &mut g.polish_enabled),
+            ("speech_repair", &mut g.speech_repair),
+            ("pause_precompute", &mut g.pause_precompute),
+            ("live_output", &mut g.live_output),
+        ] {
+            match d.boolean(key, key == "live_output") {
+                Ok(value) => *slot = value,
+                Err(error) => {
+                    let message = format!("开关 {key} 读取失败：{error}");
+                    match key {
+                        "polish_enabled" | "speech_repair" | "pause_precompute" => {
+                            g.polish_status = message
+                        }
+                        "live_output" => g.live_output_status = message,
+                        _ => l.learning_status = message,
+                    }
                 }
             }
-            Err(error) => {
-                self.general.current = ld_core::DEFAULT_HOTKEY.to_string();
-                self.general.status = format!("听写键读取失败：{error}");
+        }
+        // A bad port or template must not make a valid hotkey disappear.
+        match d.binding() {
+            Ok(binding) => {
+                if g.binding_input == g.current {
+                    g.binding_input = binding.canonical();
+                }
+                g.current = binding.canonical();
+                self.voice.settings.hotkey = binding;
+                g.status.clear();
             }
+            Err(error) => g.status = format!("听写键读取失败：{error}"),
         }
     }
 
@@ -569,26 +566,19 @@ impl SettingsApp {
         }
     }
 
-    /// Persist the `learning_enabled` switch to the settings file (Python
-    /// `save_boolean_setting` mechanism) and report the result.
     pub fn set_learning_enabled(&mut self, value: bool) {
-        self.lexicon.learning_enabled = value;
-        match self.settings_path.clone() {
-            Some(path) => match ld_core::save_boolean_setting(&path, "learning_enabled", value) {
-                Ok(()) => {
-                    self.lexicon.learning_status = format_args!(
-                        "已保存：个人学习{}。",
-                        if value { "已启用" } else { "已暂停" }
-                    )
-                    .to_string();
-                }
-                Err(error) => {
-                    self.lexicon.learning_status = format_args!("保存失败：{}", error).to_string();
-                }
-            },
-            None => {
-                self.lexicon.learning_status = "没有配置文件路径，未保存。".to_string();
-            }
+        let l = &mut self.lexicon;
+        if save_switch(
+            self.settings_path.as_deref(),
+            "learning_enabled",
+            value,
+            &mut l.learning_enabled,
+            &mut l.learning_status,
+        ) {
+            l.learning_status = format!(
+                "已保存：个人学习{}。",
+                if value { "已启用" } else { "已暂停" }
+            );
         }
     }
 
@@ -806,7 +796,7 @@ impl SettingsApp {
         let mut new_term = self.lexicon.new_term.clone();
         let mut learning_enabled = self.lexicon.learning_enabled;
         let mut context_words = self.lexicon.context_hotwords;
-        let mut word_keys = self.lexicon.word_shortcuts;
+        let mut word_keys = self.voice.settings.word_shortcuts;
         let mut shortcut = self.lexicon.correction_shortcut;
         let mut add = false;
         let mut edit = None;
@@ -973,28 +963,24 @@ impl SettingsApp {
         if learning_enabled != self.lexicon.learning_enabled {
             self.set_learning_enabled(learning_enabled);
         }
-        if context_words != self.lexicon.context_hotwords {
-            if let Some(path) = &self.settings_path {
-                match ld_core::save_boolean_setting(path, "context_hotwords", context_words) {
-                    Ok(()) => self.lexicon.context_hotwords = context_words,
-                    Err(e) => self.lexicon.learning_status = format!("上下文热词保存失败：{e}"),
-                }
-            }
-        }
-        if word_keys != self.lexicon.word_shortcuts {
-            if let Some(path) = &self.settings_path {
-                match ld_core::save_boolean_setting(path, "word_shortcuts", word_keys) {
-                    Ok(()) => self.lexicon.word_shortcuts = word_keys,
-                    Err(e) => self.lexicon.learning_status = format!("选词快捷键保存失败：{e}"),
-                }
-            }
-        }
-        if shortcut != self.lexicon.correction_shortcut {
-            if let Some(path) = &self.settings_path {
-                match ld_core::save_boolean_setting(path, "correction_shortcut", shortcut) {
-                    Ok(()) => self.lexicon.correction_shortcut = shortcut,
-                    Err(e) => self.lexicon.learning_status = format!("纠错快捷键保存失败：{e}"),
-                }
+        let l = &mut self.lexicon;
+        for (key, value, saved) in [
+            ("context_hotwords", context_words, &mut l.context_hotwords),
+            (
+                "word_shortcuts",
+                word_keys,
+                &mut self.voice.settings.word_shortcuts,
+            ),
+            ("correction_shortcut", shortcut, &mut l.correction_shortcut),
+        ] {
+            if value != *saved {
+                save_switch(
+                    self.settings_path.as_deref(),
+                    key,
+                    value,
+                    saved,
+                    &mut l.learning_status,
+                );
             }
         }
     }
@@ -1256,17 +1242,14 @@ impl SettingsApp {
     }
 
     fn set_polish(&mut self, enabled: bool) {
-        let Some(path) = self.settings_path.as_deref() else {
-            self.general.polish_status = "没有设置文件路径，未保存。".into();
-            return;
-        };
-        match ld_core::save_boolean_setting(path, "polish_enabled", enabled) {
-            Ok(()) => {
-                self.general.polish_enabled = enabled;
-                self.general.polish_status.clear();
-            }
-            Err(error) => self.general.polish_status = format!("润色设置保存失败：{error}"),
-        }
+        let g = &mut self.general;
+        save_switch(
+            self.settings_path.as_deref(),
+            "polish_enabled",
+            enabled,
+            &mut g.polish_enabled,
+            &mut g.polish_status,
+        );
     }
 
     fn general_page(&mut self, ui: &mut Ui<'_>) {
@@ -1302,45 +1285,48 @@ impl SettingsApp {
                 if !self.general.polish_status.is_empty(){ui.text(&self.general.polish_status);}
             });
         });
-        for (key, value, saved) in [
-            (
-                "pause_precompute",
-                pause,
-                &mut self.general.pause_precompute,
-            ),
-            ("speech_repair", repair, &mut self.general.speech_repair),
-        ] {
-            if value != *saved {
-                if let Some(path) = self.settings_path.as_deref() {
-                    match ld_core::save_boolean_setting(path, key, value) {
-                        Ok(()) => {
-                            *saved = value;
-                            self.general.polish_status.clear();
-                        }
-                        Err(error) => {
-                            self.general.polish_status = format!("整理选项保存失败：{error}")
-                        }
-                    }
-                } else {
-                    self.general.polish_status = "没有设置文件路径，未保存。".into();
-                }
-            }
-        }
         if polish != self.general.polish_enabled {
             self.set_polish(polish);
         }
-        if live_output != self.general.live_output {
-            match self.settings_path.as_deref() {
-                Some(path) => match ld_core::save_boolean_setting(path, "live_output", live_output)
-                {
-                    Ok(()) => {
-                        self.general.live_output = live_output;
-                        self.general.live_output_status.clear();
-                    }
-                    Err(error) => self.general.live_output_status = format!("保存失败：{error}"),
-                },
-                None => self.general.live_output_status = "没有设置文件路径，未保存。".to_string(),
+        let g = &mut self.general;
+        for (key, value, saved) in [
+            ("pause_precompute", pause, &mut g.pause_precompute),
+            ("speech_repair", repair, &mut g.speech_repair),
+            ("live_output", live_output, &mut g.live_output),
+        ] {
+            if value != *saved {
+                let status = if key == "live_output" {
+                    &mut g.live_output_status
+                } else {
+                    &mut g.polish_status
+                };
+                save_switch(self.settings_path.as_deref(), key, value, saved, status);
             }
+        }
+    }
+}
+
+// The checkbox reflects committed state, including when an opt-out fails.
+fn save_switch(
+    path: Option<&Path>,
+    key: &str,
+    value: bool,
+    saved: &mut bool,
+    status: &mut String,
+) -> bool {
+    let Some(path) = path else {
+        *status = "没有设置文件路径，未保存。".into();
+        return false;
+    };
+    match ld_core::save_boolean_setting(path, key, value) {
+        Ok(()) => {
+            *saved = value;
+            status.clear();
+            true
+        }
+        Err(error) => {
+            *status = format!("保存失败：{error}");
+            false
         }
     }
 }
@@ -1954,6 +1940,58 @@ mod tests {
         let app2 = SettingsApp::open_with_settings(&db_path, &settings);
         assert!(app2.lexicon.learning_enabled);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failed_learning_writes_keep_the_last_confirmed_value() {
+        let dir = temp_mig_dir("learning-failure");
+        let path = dir.join("settings.toml");
+        let mut app = SettingsApp::open_with_settings(ld_core::lexicon_path(&path), &path);
+        app.set_learning_enabled(true);
+        assert!(app.lexicon.learning_enabled);
+        std::fs::write(&path, "learning_enabled = [").unwrap();
+        app.set_learning_enabled(false);
+        assert!(app.lexicon.learning_enabled);
+        assert!(app.lexicon.learning_status.contains("保存失败"));
+        app.settings_path = None;
+        app.set_learning_enabled(false);
+        assert!(app.lexicon.learning_enabled);
+        assert!(app.lexicon.learning_status.contains("未保存"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "learning_enabled = ["
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_reads_json_switches_and_binding_without_overwriting_a_draft() {
+        let dir = temp_mig_dir("refresh-json");
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"hotkey":"F7","word_shortcuts":true,"speech_repair":true}"#,
+        )
+        .unwrap();
+        let mut app = SettingsApp::open_with_settings(ld_core::lexicon_path(&path), &path);
+        assert_eq!(app.general.binding_input, "F7");
+        assert!(app.voice.settings.word_shortcuts && app.general.speech_repair);
+        app.general.binding_input = "F4".into();
+        std::fs::write(
+            &path,
+            r#"{"hotkey":"F9","live_output":false,"context_hotwords":true}"#,
+        )
+        .unwrap();
+        app.refresh_general();
+        assert_eq!(app.general.binding_input, "F4");
+        assert_eq!(app.general.current, "F9");
+        assert!(app.lexicon.context_hotwords);
+        assert!(
+            !app.voice.settings.word_shortcuts
+                && !app.general.speech_repair
+                && !app.general.live_output
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -172,12 +172,41 @@ impl Default for StoredVoiceSettings {
     }
 }
 
-enum SettingsDocument {
+/// One parsed view for a settings refresh. Writes re-read under the file lock.
+pub enum SettingsDocument {
     Toml(DocumentMut),
     Json(Value),
 }
 
 impl SettingsDocument {
+    pub fn read(path: &Path) -> Result<Self, StoreError> {
+        if !path.try_exists().map_err(parse_error)? {
+            return Ok(Self::Toml(DocumentMut::new()));
+        }
+        Self::load(path)
+    }
+
+    pub fn boolean(&self, key: &str, default: bool) -> Result<bool, StoreError> {
+        let value = match self {
+            Self::Toml(doc) => doc.get(key).filter(|v| !v.is_none()).map(Item::as_bool),
+            Self::Json(doc) => doc.get(key).map(Value::as_bool),
+        };
+        value
+            .unwrap_or(Some(default))
+            .ok_or_else(|| StoreError("相关开关设置必须是布尔值".into()))
+    }
+
+    pub fn binding(&self) -> Result<DictationBinding, StoreError> {
+        let raw = match self {
+            Self::Toml(doc) => doc.get("hotkey").map(Item::as_str),
+            Self::Json(doc) => doc.get("hotkey").map(Value::as_str),
+        };
+        parse_binding(
+            raw.unwrap_or(Some(DEFAULT_HOTKEY))
+                .ok_or_else(|| StoreError("听写键必须是字符串".into()))?,
+        )
+    }
+
     fn load(path: &Path) -> Result<Self, StoreError> {
         let text = read_text_utf8_sig(path)?;
         if uses_json(path) {
@@ -200,7 +229,7 @@ impl SettingsDocument {
         }
     }
 
-    fn set(&mut self, key: &str, value: Value) -> Result<(), StoreError> {
+    pub(crate) fn set(&mut self, key: &str, value: Value) -> Result<(), StoreError> {
         match self {
             Self::Toml(document) => {
                 let mut item = json_to_toml_item(&value)?;
@@ -352,38 +381,41 @@ fn validate_templates(templates: &BTreeMap<String, String>) -> Result<(), StoreE
 }
 
 pub fn read_voice_settings(path: &Path) -> Result<VoiceSettings, StoreError> {
-    if !path.exists() {
-        return Ok(VoiceSettings::default());
-    }
-    let stored = SettingsDocument::load(path)?.settings()?;
-    let hotkey = parse_binding(&stored.hotkey)?;
-    let snippet_hotkey = optional_binding(&stored.snippet_hotkey)?;
-    validate_silence_ms(stored.toggle_silence_ms)?;
-    validate_opacity(stored.recording_indicator_opacity)?;
-    validate_server_port(stored.server_port)?;
-    validate_idle_seconds(stored.server_idle_seconds)?;
-    validate_templates(&stored.snippets)?;
-    Ok(VoiceSettings {
-        hotkey,
-        snippet_hotkey,
-        mode: stored.dictation_mode,
-        toggle_silence_auto_stop: stored.toggle_silence_auto_stop,
-        toggle_silence_ms: stored.toggle_silence_ms,
-        speech_stop: stored.speech_stop,
-        word_shortcuts: stored.word_shortcuts,
-        long_dictation: stored.long_dictation,
-        recording_indicator: stored.recording_indicator,
-        recording_indicator_opacity: stored.recording_indicator_opacity,
-        join_spaced_uppercase: stored.join_spaced_uppercase,
-        number_style: stored.number_style,
-        server_enabled: stored.server_enabled,
-        server_port: stored.server_port,
-        server_idle_seconds: stored.server_idle_seconds,
-        snippets: stored.snippets,
-    })
+    SettingsDocument::read(path)?.voice()
 }
 
-fn update(
+impl SettingsDocument {
+    pub fn voice(&self) -> Result<VoiceSettings, StoreError> {
+        let stored = self.settings()?;
+        let hotkey = parse_binding(&stored.hotkey)?;
+        let snippet_hotkey = optional_binding(&stored.snippet_hotkey)?;
+        validate_silence_ms(stored.toggle_silence_ms)?;
+        validate_opacity(stored.recording_indicator_opacity)?;
+        validate_server_port(stored.server_port)?;
+        validate_idle_seconds(stored.server_idle_seconds)?;
+        validate_templates(&stored.snippets)?;
+        Ok(VoiceSettings {
+            hotkey,
+            snippet_hotkey,
+            mode: stored.dictation_mode,
+            toggle_silence_auto_stop: stored.toggle_silence_auto_stop,
+            toggle_silence_ms: stored.toggle_silence_ms,
+            speech_stop: stored.speech_stop,
+            word_shortcuts: stored.word_shortcuts,
+            long_dictation: stored.long_dictation,
+            recording_indicator: stored.recording_indicator,
+            recording_indicator_opacity: stored.recording_indicator_opacity,
+            join_spaced_uppercase: stored.join_spaced_uppercase,
+            number_style: stored.number_style,
+            server_enabled: stored.server_enabled,
+            server_port: stored.server_port,
+            server_idle_seconds: stored.server_idle_seconds,
+            snippets: stored.snippets,
+        })
+    }
+}
+
+pub(crate) fn update(
     path: &Path,
     modify: impl FnOnce(&mut SettingsDocument) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {

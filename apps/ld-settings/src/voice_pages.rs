@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 use cpui::Ui;
 use ld_core::hotkey_binding::DictationBinding;
 use ld_core::voice_settings::{
-    read_voice_settings, save_dictation_mode, save_indicator_opacity, save_number_style,
-    save_silence_duration, save_snippet_hotkey, save_voice_template, update_server, DictationMode,
-    NumberStyle, VoiceSettings,
+    save_dictation_mode, save_indicator_opacity, save_number_style, save_silence_duration,
+    save_snippet_hotkey, save_voice_template, update_server, DictationMode, NumberStyle,
+    SettingsDocument, VoiceSettings,
 };
 use ld_core::{save_boolean_setting, StoreError};
 
@@ -92,12 +92,10 @@ pub(super) struct VoicePages {
     detection: Option<(BindingTarget, detect::Capture)>,
 }
 
-impl VoicePages {
-    pub(super) fn load(path: &Path) -> Self {
-        let (settings, status) = match read_voice_settings(path) {
-            Ok(settings) => (settings, String::new()),
-            Err(error) => (VoiceSettings::default(), format!("读取设置失败：{error}")),
-        };
+impl Default for VoicePages {
+    fn default() -> Self {
+        let settings = VoiceSettings::default();
+        let status = String::new();
         Self {
             snippet_binding_input: settings
                 .snippet_hotkey
@@ -145,7 +143,9 @@ impl SettingsApp {
         let Some(path) = self.settings_path.as_deref() else {
             return false;
         };
-        let settings = match read_voice_settings(path) {
+        let document = SettingsDocument::read(path);
+        self.refresh_switches(document.as_ref());
+        let settings = match document.and_then(|doc| doc.voice()) {
             Ok(v) => v,
             Err(error) => {
                 self.voice.status = format!("读取设置失败：{error}");
@@ -187,12 +187,6 @@ impl SettingsApp {
             snippet(old.snippet_hotkey),
             snippet(settings.snippet_hotkey),
         );
-        sync(
-            &mut self.general.binding_input,
-            old.hotkey.canonical(),
-            settings.hotkey.canonical(),
-        );
-        self.general.current = settings.hotkey.canonical();
         self.voice.settings = settings;
         true
     }
@@ -870,7 +864,12 @@ fn unrelated_save_preserves_drafts_and_invalid_idle_is_not_written() {
         assert!(app.voice.saved_until.is_none());
         assert_eq!(std::fs::read(&path).unwrap(), original);
     }
-    assert_eq!(read_voice_settings(&path).unwrap().server_idle_seconds, 400);
+    assert_eq!(
+        ld_core::voice_settings::read_voice_settings(&path)
+            .unwrap()
+            .server_idle_seconds,
+        400
+    );
     assert_eq!(app.voice.server_port_input, "8822");
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -1,27 +1,11 @@
-//! Port of the Python settings write path (`settings.save_boolean_setting` +
-//! `settings.initialize_settings`) for the Rust settings window.
-//!
-//! Writing goes through the same document-preserving mechanism as CPython:
-//! the settings file is parsed with `toml_edit` (or `serde_json` for `.json`),
-//! the single key is replaced, and the document is written back atomically so
-//! every other key, table and comment survives. When the file is missing it is
-//! created from `DEFAULT_SETTINGS_TOML` first, exactly like
-//! `clear_manual_corrections` does.
-//!
-//! Divergence (P2 backlog): Python's allowlist is
-//! `{"join_spaced_uppercase", "recording_indicator"}` and rejects everything
-//! else with 「不支持的布尔设置」; CPython has no write path for
-//! `learning_enabled` yet (users edit `settings.toml` by hand). This module
-//! extends the allowlist for the Rust settings window.
+//! Validated single-key edits share the voice settings lock and atomic writer.
 
 use std::path::Path;
 
-use serde_json::Value as JsonValue;
-use toml_edit::{DocumentMut, Item, Value as TomlValue};
-
-use crate::config_migration::{initialize_settings, replace_settings, uses_json};
 use crate::hotkey_binding::DictationBinding;
 use crate::lexicon_store::StoreError;
+use crate::voice_settings::{update, SettingsDocument};
+use serde_json::Value as JsonValue;
 
 /// Boolean settings this module is allowed to write. The first two mirror
 /// Python's `save_boolean_setting` allowlist; `learning_enabled` is the new
@@ -52,39 +36,7 @@ pub fn save_boolean_setting(path: &Path, key: &str, value: bool) -> Result<(), S
     if !BOOLEAN_SETTING_KEYS.contains(&key) {
         return Err(store_error("不支持的布尔设置"));
     }
-    let _lock = crate::config_migration::lock_settings(path)?;
-    initialize_settings(path)?;
-    if uses_json(path) {
-        let text = crate::config_migration::read_text_utf8_sig(path)?;
-        let mut document: JsonValue = serde_json::from_str(&text)
-            .map_err(|e| store_error(&format!("配置文件解析失败：{e}")))?;
-        let obj = document
-            .as_object_mut()
-            .ok_or_else(|| store_error("配置文件必须包含键值设置"))?;
-        obj.insert(key.to_string(), JsonValue::Bool(value));
-        let mut text = serde_json::to_string_pretty(&document)
-            .map_err(|e| store_error(&format!("配置序列化失败：{e}")))?;
-        text.push('\n');
-        replace_settings(path, &text)?;
-        return Ok(());
-    }
-    let text = crate::config_migration::read_text_utf8_sig(path)?;
-    let mut document: DocumentMut = text
-        .parse()
-        .map_err(|e| store_error(&format!("配置文件解析失败：{e}")))?;
-    // Python's `document[field] = key` replaces the value in place, keeping
-    // the key's leading comments; toml_edit's `insert` would drop them, so
-    // mutate the existing item when present and only insert when missing.
-    match document.get_mut(key) {
-        Some(item) => {
-            *item = Item::Value(TomlValue::from(value));
-        }
-        None => {
-            document.insert(key, Item::Value(TomlValue::from(value)));
-        }
-    }
-    replace_settings(path, &document.to_string())?;
-    Ok(())
+    update(path, |doc| doc.set(key, JsonValue::Bool(value)))
 }
 
 /// Port of the Python `settings.save_hotkey` write path, restricted to the
@@ -105,28 +57,7 @@ pub fn read_learning_enabled(path: &Path) -> Result<bool, StoreError> {
 
 /// Read a settings switch, using its default when the file or key is missing.
 pub fn read_boolean_setting(path: &Path, key: &str, default: bool) -> Result<bool, StoreError> {
-    if !path.is_file() {
-        return Ok(default);
-    }
-    let text = crate::config_migration::read_text_utf8_sig(path)?;
-    if uses_json(path) {
-        let value: JsonValue = serde_json::from_str(&text)
-            .map_err(|e| store_error(&format!("配置文件解析失败：{e}")))?;
-        return match value.get(key) {
-            None => Ok(default),
-            Some(JsonValue::Bool(b)) => Ok(*b),
-            Some(_) => Err(store_error("相关开关设置必须是布尔值")),
-        };
-    }
-    let document: DocumentMut = text
-        .parse()
-        .map_err(|e| store_error(&format!("配置文件解析失败：{e}")))?;
-    match document.get(key) {
-        None => Ok(default),
-        Some(Item::Value(TomlValue::Boolean(b))) => Ok(*b.value()),
-        Some(Item::None) => Ok(default),
-        Some(_) => Err(store_error("相关开关设置必须是布尔值")),
-    }
+    SettingsDocument::read(path)?.boolean(key, default)
 }
 
 #[cfg(test)]
@@ -146,6 +77,36 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn switches_and_voice_share_a_snapshot_but_edits_read_the_latest_document() {
+        let dir = temp_dir("snapshot");
+        for (name, text) in [
+            (
+                "settings.toml",
+                "hotkey = \"F9\"\nlearning_enabled = false # keep\n",
+            ),
+            (
+                "settings.json",
+                r#"{"hotkey":"F9","learning_enabled":false}"#,
+            ),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            let before = SettingsDocument::read(&path).unwrap();
+            save_hotkey_setting(&path, "F10").unwrap();
+            save_boolean_setting(&path, "learning_enabled", true).unwrap();
+            assert!(!before.boolean("learning_enabled", true).unwrap());
+            assert_eq!(before.binding().unwrap().canonical(), "F9");
+            let after = SettingsDocument::read(&path).unwrap();
+            assert_eq!(after.voice().unwrap().hotkey.canonical(), "F10");
+            assert!(after.boolean("learning_enabled", false).unwrap());
+            if name.ends_with(".toml") {
+                assert!(std::fs::read_to_string(&path).unwrap().contains("# keep"));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
