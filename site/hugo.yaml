@@ -14,7 +14,7 @@ languages:
     title: *siteTitle
     hasCJKLanguage: true
     params:
-      description: Windows x64 离线听写，使用 Rust 和 X-ASR。了解安装、侧键听写、个人词库与测量方法。
+      description: 开源的 Windows x64 离线中英文流式语音输入法（Rust + X-ASR）。涵盖快速上手、核心功能、配置参考、技术架构与可复现评测。
 
 markup:
   goldmark:
@@ -39,7 +39,7 @@ params:
   copyright:
     authors: LocalDictation
     from_year: 2026
-  footer_center_info: "LocalDictation · 离线语音输入法技术文档"
+  footer_center_info: "LocalDictation · MIT 许可的 Windows 离线语音输入法"
   ui:
     preset: paper
     preset_menu: [paper, slate, ink, terminal]

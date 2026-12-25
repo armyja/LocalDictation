@@ -2,48 +2,48 @@ sections: [hero, cards, cta]
 
 hero:
   align: center
-  eyebrow: Windows x64 · Rust · 离线听写
+  eyebrow: Windows x64 · 中英文听写 · 开源
   title_lines:
     - words: [{ text: LocalDictation }]
     - words: [{ text: 按住说话，松手定稿。 }]
-  lead: 用鼠标侧键或键盘说出中英文。语音由电脑上的 X-ASR 识别，基础听写无需联网。也可切换按次录音，自己决定何时结束。
+  lead: 把光标放进文本框，用鼠标侧键或键盘开始听写。语音由电脑上的 X-ASR 模型识别，无需联网。常用专名可以随手加入个人词库。
   actions:
-    - { label: 下载 Windows Beta, url: "https://github.com/armyja/LocalDictation/releases/tag/v0.1.0-beta.1", icon: fa-solid fa-download, style: primary }
-    - { label: 第一次使用, url: docs/start/, icon: fa-solid fa-book, style: ghost }
+    - { label: 快速开始, url: docs/start/, icon: fa-solid fa-rocket, style: primary }
+    - { label: 下载 Windows Beta, url: "https://github.com/armyja/LocalDictation/releases/tag/v0.1.0-beta.1", icon: fa-solid fa-download, style: ghost }
 
 cards:
-  eyebrow: 使用指南
-  title: 从第一句听写到个人词库
+  eyebrow: 文档导航
+  title: 从听写入门到源码
   columns: 3
   items:
-    - title: 安装与听写
-      desc: 校验 ZIP，启动托盘程序，给自己选个顺手的听写键。
+    - title: 安装与快速开始
+      desc: 下载并校验便携包，启动常驻程序，把第一句话写进记事本。
       icon: fa-solid fa-keyboard
       url: docs/start/
-    - title: 个人词库与停顿
-      desc: 选中短词记入词库，或设置停顿多久结束录音。
-      icon: fa-solid fa-book
-      url: docs/personal/
-    - title: 改口与试算
-      desc: 看懂实验开关，了解哪些内容会保留原话。
-      icon: fa-solid fa-pen
-      url: docs/repair/
-    - title: 本机服务与隧道
-      desc: 了解回环监听、跨机访问以及桌面润色的使用范围。
-      icon: fa-solid fa-link
-      url: docs/service/
-    - title: 识别回放与测量
-      desc: 用相同的样例对照首字、定稿和热词误插。
-      icon: fa-solid fa-stopwatch
-      url: docs/benchmarks/
+    - title: 功能总览
+      desc: 试用数字转换、长篇听写和语音模板，了解个人词库怎样学习新词。
+      icon: fa-solid fa-layer-group
+      url: docs/features/
+    - title: 技术架构
+      desc: 沿着流程图找到识别、查词和写入的 Rust 源码，看看切换窗口时如何防止写错位置。
+      icon: fa-solid fa-sitemap
+      url: docs/architecture/
+    - title: 配置与快捷键
+      desc: 按需求查找设置和快捷键，核对默认值、命令行参数与环境变量。
+      icon: fa-solid fa-sliders
+      url: docs/configuration/
+    - title: 应用兼容性与隐私
+      desc: 查看测试过的输入框、密码框保护和本地保存的数据，了解升级前如何备份。
+      icon: fa-solid fa-shield-halved
+      url: docs/compatibility/
     - title: 构建与校验
-      desc: 从 Rust 源码构建，区分便携包和轻量包。
+      desc: 从 Rust 源码编译，比较便携包与轻量包，核对程序和模型来源。
       icon: fa-solid fa-box
       url: docs/packaging/
 
 cta:
-  title: 了解开发分支的变化
-  text: 查看各项改动的验证范围。已发布的 Beta 不会随分支自动更新。
-  label: 查看开发清单
-  url: docs/development/
+  title: 想了解一句话如何变成文字？
+  text: 从麦克风采样到光标处的定稿，沿着架构图找到每一步对应的 Rust 源码。
+  label: 阅读技术架构
+  url: docs/architecture/
   style: primary

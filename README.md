@@ -2,9 +2,16 @@
 
 按住听写键，在当前文本框说话，松开定稿。Rust 桌面版在本机 CPU 上运行中英流式识别，可选择个人词库、数字格式和自动停录。
 
-**[下载 Windows x64 Beta](https://github.com/armyja/LocalDictation/releases/tag/v0.1.0-beta.1)** · [选词和停顿](docs/windows-personal-dictation.md) · [问题反馈](https://github.com/armyja/LocalDictation/issues) · [开发清单](docs/windows-settings-tasklist.md)
+**[下载 Windows x64 Beta](https://github.com/armyja/LocalDictation/releases/tag/v0.1.0-beta.1)** · [功能总览](docs/rust-features.md) · [配置参考](docs/rust-configuration.md) · [技术架构](docs/rust-architecture.md) · [问题反馈](https://github.com/armyja/LocalDictation/issues) · [开发清单](docs/windows-settings-tasklist.md)
 
 **English** · Offline Chinese and English dictation for Windows x64. Download the portable ZIP from the pre-release, extract it fully, quit any older copy and run `ld-windows.exe`. Hold mouse button 5 while speaking. Open `ld-settings.exe` to change the shortcut. The ZIP includes CPU models. No Python or cloud account is needed for dictation.
+
+## 你可以这样用
+
+- **日常输入**　按住听写或按次录音。可以边说边看预览，也可以只在结束时写入定稿。
+- **专名和常用话术**　选中改对的词，用快捷键加入个人词库。需要重复输入整段内容时，用独立的语音模板键。
+- **数字和缩写**　可选择保留汉字、转换数字与百分比，或同时转换算式。英文缩写可按词表拼接。
+- **接入其他程序**　可单独开启本机回环语音服务。它与桌面听写使用独立的识别器，不调用桌面润色。
 
 ## 第一次使用
 

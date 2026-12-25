@@ -1,10 +1,9 @@
 ---
-title: 技术文档与设计手册
+title: 文档中心
 linkTitle: 文档
-description: Rust 版的安装、常用设置、回放测量、构建和校验。
+description: LocalDictation（Rust 版）的安装使用、功能总览、配置参考、技术架构、本机服务、评测与构建指南。
 aliases:
   - /docs/design-decisions/
-  - /docs/architecture/
   - /docs/home-service/
   - /docs/cyime-lua/
   - /docs/windows-portable/
@@ -28,16 +27,24 @@ cascade:
   footer_style: slim
 ---
 
-从 [安装与听写]({{< relref "docs/start" >}}) 开始。下载页提供已发布的版本，开发清单记录分支上的后续修改。
+## 从这里开始
 
-[历史 Python 和 Go 文档](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/legacy/README.md) 保留在仓库的历史目录。
+- **第一次听写**。按[安装与快速开始]({{< relref "docs/start" >}})把一句话写进记事本，再试试[功能总览]({{< relref "docs/features" >}})里的三个练习。
+- **经常说到的名字总是识别错**。查看[个人词库与停顿]({{< relref "docs/personal" >}})，按[配置与快捷键]({{< relref "docs/configuration" >}})设置选词快捷键。
+- **输入框里没有出现结果**。先核对[应用兼容性与隐私]({{< relref "docs/compatibility" >}})中的目标保护条件。想了解停顿与改口如何处理，可读[改口与试算]({{< relref "docs/repair" >}})。
 
-## 历史资料
+## 接入与开发
 
-以下链接保留旧站原有的主题，部分操作仅适用于 Python 和 Go 版本。
+- 想在另一台电脑使用识别服务，请先看[本机服务与隧道]({{< relref "docs/service" >}})。
+- 想读源码，从[技术架构]({{< relref "docs/architecture" >}})的流程图和源码入口开始，再看[开发清单]({{< relref "docs/development" >}})。
+- 要比较不同版本，请查看[识别回放与评测]({{< relref "docs/benchmarks" >}})和[构建与校验]({{< relref "docs/packaging" >}})。
+
+## 历史资料归档（Python / Go 旧版）
+
+旧版 [Python 和 Go 文档](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/legacy/README.md) 保留在仓库的 `legacy/` 目录中。以下设计记录保留作背景参考，部分命令与架构仅适用于历史版本。
 
 - [顶层设计与权衡](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/design-decisions.md)
-- [系统架构](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/architecture.md)
+- [历史系统架构（Python / Go）](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/architecture.md)
 - [家庭语音服务](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/home-service.md)
 - [手机 CyIME 接入](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/clients/cyime-lua/README.md)
 - [Windows 便携包](https://github.com/armyja/LocalDictation/blob/feature/windows-focused-target-support-20261209/docs/windows-portable.md)
