@@ -78,6 +78,9 @@ jobs:
           test -s public/images/recording-mode.gif
           grep -q 'ld-windows.exe' public/docs/start/index.html
           grep -q '/LocalDictation/images/recording-mode.gif' public/docs/start/index.html
+          grep -Fq '/edit/main/site/content/docs/_index.md' public/docs/index.html
+          grep -Fq '/edit/main/README.md' public/docs/start/index.html
+          grep -Fq '/commits/main/docs/rust-architecture.md' public/docs/architecture/index.html
 
       - name: Upload GitHub Pages Artifact
         if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main'

@@ -124,6 +124,11 @@ def build_site_docs(repo_root: Path) -> list[Path]:
             f'linkTitle: "{esc(spec.link_title)}"\n'
             f'description: "{esc(spec.description)}"\n'
             f"weight: {spec.weight}\n"
+            # OINK should edit the tracked source, not the generated Hugo copy.
+            "params:\n"
+            "  path_base_for_github_subdir:\n"
+            "    from: '^content/docs/[^/]+[.]md$'\n"
+            f'    to: "{esc(spec.source)}"\n'
             "---\n\n"
         )
         dest = out_dir / f"{spec.slug}.md"
